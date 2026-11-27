@@ -1,4 +1,4 @@
-import React, { useState, useRef } from 'react';
+import React, { useState, useRef, useEffect } from 'react';
 import {
   View,
   Text,
@@ -21,6 +21,10 @@ import { colors } from '../../theme/colors';
 import { typography, fontFamily } from '../../theme/typography';
 import WaitingForApprovalModal from '../../components/Approval';
 import { API_BASE_URL } from '../../config';
+import { useAuth } from '../../context/AuthContext';
+
+const STATUS_POLL_MS = 8000;
+const STATUS_TIMEOUT_MS = 10000;
 
 // ─── Types ───────────────────────────────────────────────────────────────────
 
@@ -168,6 +172,10 @@ export default function RescuerVerificationScreen({ navigation, route }: any) {
   const [idNumberFocused, setIdNumberFocused] = useState(false);
   const [modalVisible, setModalVisible] = useState(false);
   const [showWaitingModal, setShowWaitingModal] = useState(false);
+  const [approved, setApproved] = useState(false);
+  const [statusExpired, setStatusExpired] = useState(false);
+  const statusInFlight = useRef(false);
+  const { beginEmailVerification, cancelPendingAuth } = useAuth();
   const [activeSide, setActiveSide] = useState<IdSide | null>(null);
   const [isSliding, setIsSliding] = useState(false);
   const slideAnim = useRef(new Animated.Value(0)).current;
@@ -262,6 +270,70 @@ export default function RescuerVerificationScreen({ navigation, route }: any) {
     );
   };
 
+  // Asks the backend whether an admin has approved this rescuer yet.
+  // Network errors throw so the modal's manual check can report them.
+  const checkStatus = async (): Promise<boolean> => {
+    const email: string | undefined = route.params?.registrationData?.email;
+    const docUploadToken: string | undefined = route.params?.registrationData?.docUploadToken;
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), STATUS_TIMEOUT_MS);
+    try {
+      const response = await fetch(`${API_BASE_URL}/api/auth/rescuer-status`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ email, docUploadToken }),
+        signal: controller.signal,
+      });
+      const data = await response.json().catch(() => ({} as Record<string, unknown>));
+      if (response.status === 401) {
+        setStatusExpired(true);
+        showVerificationExpired(typeof data.message === 'string' ? data.message : undefined);
+        return false;
+      }
+      if (!response.ok) {
+        throw new Error(`Status check failed (HTTP ${response.status}).`);
+      }
+      if (data.status === 'approved') {
+        setApproved(true);
+        return true;
+      }
+      return false;
+    } finally {
+      clearTimeout(timer);
+    }
+  };
+
+  // Keep checking in the background while the waiting modal is open.
+  useEffect(() => {
+    if (!showWaitingModal || approved || statusExpired) return;
+    const id = setInterval(() => {
+      if (statusInFlight.current) return;
+      statusInFlight.current = true;
+      checkStatus()
+        .catch(() => {
+          // Ignore transient errors; the next tick retries.
+        })
+        .finally(() => {
+          statusInFlight.current = false;
+        });
+    }, STATUS_POLL_MS);
+    return () => clearInterval(id);
+    // checkStatus only reads route params and stable setters.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [showWaitingModal, approved, statusExpired]);
+
+  const closeWaitingModal = () => {
+    setShowWaitingModal(false);
+    cancelPendingAuth();
+    navigation.navigate('Login');
+  };
+
+  const continueToCodeEntry = () => {
+    setShowWaitingModal(false);
+    beginEmailVerification(route.params?.registrationData?.email ?? '');
+    navigation.navigate('Login');
+  };
+
   const handleSubmit = async () => {
     if (!idNumber.trim()) {
       Alert.alert('ID Number Required', 'Please enter your ID number to continue.');
@@ -338,6 +410,11 @@ export default function RescuerVerificationScreen({ navigation, route }: any) {
           const regData = await regResponse.json().catch(() => ({}));
           showVerificationExpired(typeof regData.message === 'string' ? regData.message : undefined);
           return;
+        }
+        if (regResponse.ok) {
+          const regData = await regResponse.json().catch(() => ({} as Record<string, unknown>));
+          // Auto-approved accounts skip straight to the approved view.
+          if (regData.isVerified === true) setApproved(true);
         }
         // 400 "already registered" on a retry is expected; anything else is worth logging.
         if (!regResponse.ok && regResponse.status !== 400) {
@@ -595,10 +672,10 @@ export default function RescuerVerificationScreen({ navigation, route }: any) {
 
       <WaitingForApprovalModal
         visible={showWaitingModal}
-        onClose={() => {
-          setShowWaitingModal(false);
-          navigation.navigate('Login');
-        }}
+        onClose={closeWaitingModal}
+        onCheckStatus={checkStatus}
+        approved={approved}
+        onContinue={continueToCodeEntry}
         rescuerName={
           route.params?.registrationData
             ? [route.params.registrationData.firstName, route.params.registrationData.middleName, route.params.registrationData.lastName].filter(Boolean).join(' ')

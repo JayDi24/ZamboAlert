@@ -284,6 +284,16 @@ function verificationEmailHtml(username, code, expiryMinutes = 10) {
   </div>`;
 }
 
+function rescuerApprovedEmailHtml(username, code) {
+  return `<div style="font-family:sans-serif;padding:20px;border:1px solid #f1f1f1;border-radius:8px;max-width:500px;margin:auto;">
+    <h2 style="color:#b91c1c;text-align:center;">ZamboAlert Security</h2>
+    <p>Hello <strong>${username}</strong>,</p>
+    <p>Your ZamboAlert rescuer account was approved by the barangay admin. Enter this code in the ZamboAlert app to finish signing in:</p>
+    <div style="font-size:24px;font-weight:bold;text-align:center;padding:15px;background:#fef2f2;border:1px dashed #f87171;color:#b91c1c;margin:20px 0;border-radius:4px;letter-spacing:4px;">${code}</div>
+    <p style="font-size:12px;color:#6b7280;text-align:center;">Expires in 10 minutes.</p>
+  </div>`;
+}
+
 function twoFaEmailHtml(username, code) {
   return `<div style="font-family:sans-serif;padding:20px;border:1px solid #f1f1f1;border-radius:8px;max-width:500px;margin:auto;">
     <h2 style="color:#b91c1c;text-align:center;">ZamboAlert 2FA Security</h2>
@@ -566,11 +576,14 @@ app.post('/api/auth/signup', async (req, res) => {
     const existing = await findUserByEmail(email.trim());
     if (existing) return res.status(400).json({ error: 'An account with this email already exists. Try logging in.' });
 
-    const code = generateCode();
     const userId = String(Date.now());
     const isRescuer = role === 'rescuer';
+    // Rescuers get no email code at signup: it is sent only after an admin
+    // approves them (see sendRescuerApprovalCode).
+    const code = isRescuer ? null : generateCode();
     // Rescuers get a random token (valid 24 h) that authorizes uploading their
-    // ID documents via /api/auth/rescuer-verify and /api/rescuers/register.
+    // ID documents via /api/auth/rescuer-verify and /api/rescuers/register,
+    // and polling /api/auth/rescuer-status.
     const docUploadToken = isRescuer ? crypto.randomBytes(24).toString('hex') : null;
     await new Promise((resolve, reject) => {
       db.run(
@@ -588,8 +601,8 @@ app.post('/api/auth/signup', async (req, res) => {
           isRescuer ? (idNumber || null) : null,
           isRescuer ? (idFrontUri || null) : null,
           isRescuer ? (idBackUri || null) : null,
-          sha256(code),
-          Date.now() + VERIFICATION_CODE_TTL_MS,
+          code ? sha256(code) : null,
+          code ? Date.now() + VERIFICATION_CODE_TTL_MS : null,
           docUploadToken ? sha256(docUploadToken) : null,
           docUploadToken ? Date.now() + DOC_UPLOAD_TOKEN_TTL_MS : null,
         ],
@@ -597,6 +610,10 @@ app.post('/api/auth/signup', async (req, res) => {
       );
     });
     const tokenField = docUploadToken ? { docUploadToken } : {};
+
+    if (isRescuer) {
+      return res.json({ success: true, email: email.trim().toLowerCase(), ...tokenField });
+    }
 
     try {
       const html = verificationEmailHtml(`${firstName} ${lastName}`, code);
@@ -738,8 +755,13 @@ app.post('/api/auth/resend-code', async (req, res) => {
     if (err) return res.status(500).json({ error: 'Database error.' });
     if (!user) return res.status(404).json({ error: 'User account not found.' });
 
-    const code = generateCode();
     const isMfa = type === 'mfa';
+    // A rescuer's email code is only sent after admin approval.
+    if (!isMfa && user.role === 'rescuer' && user.is_rescuer_verified !== 1) {
+      const msg = 'Your rescuer account is pending verification by the admin dashboard.';
+      return res.status(403).json({ error: msg, message: msg });
+    }
+    const code = generateCode();
     const expires = isMfa ? Date.now() + TWO_FA_TTL_MS : Date.now() + VERIFICATION_CODE_TTL_MS;
 
     if (isMfa) {
@@ -1031,6 +1053,19 @@ async function findRescuerByDocToken(email, token) {
   return hashesEqual(user.doc_upload_token_hash, sha256(token)) ? user : null;
 }
 
+// POST /api/auth/rescuer-status — the mobile app polls this (with the signup
+// docUploadToken) while waiting for admin approval. Read-only: never sends mail.
+app.post('/api/auth/rescuer-status', async (req, res) => {
+  const { email, docUploadToken } = req.body || {};
+  try {
+    const user = await findRescuerByDocToken(email, docUploadToken);
+    if (!user) return res.status(401).json({ error: DOC_TOKEN_EXPIRED_MSG, message: DOC_TOKEN_EXPIRED_MSG });
+    return res.json({ status: user.is_rescuer_verified === 1 ? 'approved' : 'pending' });
+  } catch (e) {
+    return res.status(500).json({ error: 'Database error.' });
+  }
+});
+
 // POST /api/auth/rescuer-verify  (mobile rescuer submits ID docs)
 app.post('/api/auth/rescuer-verify', async (req, res) => {
   const { email, idType, idNumber, idFrontUri, idBackUri, docUploadToken } = req.body;
@@ -1151,19 +1186,26 @@ app.post('/api/rescuers/register', async (req, res) => {
       `INSERT INTO rescuers (email, first_name, last_name, phone_number, id_type, id_number, is_verified, status)
        VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
       [email, first_name, last_name, phone_number || null, id_type, id_number, defaultVerified, defaultStatus],
-      function (insertErr) {
+      async function (insertErr) {
         if (insertErr) {
           if (insertErr.message.includes('UNIQUE')) return res.status(400).json({ message: 'Email is already registered.' });
           return res.status(500).json({ message: 'Failed to register rescuer', error: insertErr.message });
         }
+        const rescuerId = this.lastID;
         if (defaultVerified === 1) {
-          // Keep the mobile auth table in sync so auto-approved rescuers can log in.
-          db.run("UPDATE users SET is_rescuer_verified=1 WHERE LOWER(email)=? AND role='rescuer'",
-            [email.trim().toLowerCase()]);
+          // Keep the mobile auth table in sync so auto-approved rescuers can log in,
+          // then email the code that finishes their signup.
+          try {
+            await dbRun("UPDATE users SET is_rescuer_verified=1 WHERE LOWER(email)=? AND role='rescuer'",
+              [email.trim().toLowerCase()]);
+            await sendRescuerApprovalCode(tokenUser);
+          } catch (syncErr) {
+            console.error('Auto-approve sync failed:', syncErr.message);
+          }
         }
         res.status(201).json({
           message: defaultVerified === 1 ?'Rescuer registered and auto-approved.' : 'Rescuer registered. Pending admin approval.',
-          rescuerId: this.lastID,
+          rescuerId,
           isVerified: defaultVerified === 1,
         });
       }
@@ -1172,21 +1214,24 @@ app.post('/api/rescuers/register', async (req, res) => {
 });
 
 // POST /api/rescuers/verify/:id
-app.post('/api/rescuers/verify/:id', requireOfficial, (req, res) => {
+app.post('/api/rescuers/verify/:id', requireOfficial, async (req, res) => {
   const { id } = req.params;
-  db.run("UPDATE rescuers SET is_verified=1, status='available' WHERE id=?", [id], function (err) {
-    if (err) return res.status(500).json({ message: 'Failed to verify rescuer', error: err.message });
-    if (this.changes === 0) return res.status(404).json({ message: 'Rescuer not found.' });
+  try {
+    const result = await dbRun("UPDATE rescuers SET is_verified=1, status='available' WHERE id=?", [id]);
+    if (result.changes === 0) return res.status(404).json({ message: 'Rescuer not found.' });
 
-    // Sync to mobile users table by email
-    db.get('SELECT email FROM rescuers WHERE id=?', [id], (emailErr, row) => {
-      if (!emailErr && row?.email) {
-        db.run('UPDATE users SET is_rescuer_verified=1 WHERE LOWER(email)=? AND role=?',
-          [row.email.toLowerCase(), 'rescuer']);
-      }
-    });
+    // Sync to mobile users table by email, then email the rescuer their code.
+    const row = await dbGet('SELECT email FROM rescuers WHERE id=?', [id]);
+    if (row && row.email) {
+      const cleanEmail = row.email.toLowerCase();
+      await dbRun('UPDATE users SET is_rescuer_verified=1 WHERE LOWER(email)=? AND role=?', [cleanEmail, 'rescuer']);
+      const user = await dbGet("SELECT id FROM users WHERE LOWER(email)=? AND role='rescuer'", [cleanEmail]);
+      if (user) await sendRescuerApprovalCode(user);
+    }
     res.json({ message: 'Rescuer verified and approved successfully.' });
-  });
+  } catch (err) {
+    res.status(500).json({ message: 'Failed to verify rescuer', error: err.message });
+  }
 });
 
 // DELETE /api/rescuers/:id
@@ -1302,6 +1347,40 @@ async function setRescuerApproval(userRow, approved) {
     'UPDATE rescuers SET is_verified=?, status=? WHERE LOWER(TRIM(email))=LOWER(TRIM(?))',
     [approved ? 1 : 0, approved ? 'available' : 'offline', userRow.email]
   );
+  if (approved) await sendRescuerApprovalCode(userRow);
+}
+
+/**
+ * After a rescuer is approved, email them the code that finishes their signup
+ * (verified through /api/auth/verify-email). Skipped when the email is already
+ * verified. Never throws: a mail or DB failure is logged and must not fail the
+ * approval itself (the rescuer can still get a fresh code by logging in).
+ */
+async function sendRescuerApprovalCode(userRow) {
+  try {
+    const user = await dbGet(
+      "SELECT id, email, first_name, last_name, is_verified FROM users WHERE id=? AND role='rescuer'",
+      [userRow.id]
+    );
+    if (!user || !user.email) return;
+    if (user.is_verified === 1) return;
+    const code = generateCode();
+    await dbRun(
+      'UPDATE users SET email_verification_code_hash=?, email_verification_expires_at=?, email_verification_attempts=0 WHERE id=?',
+      [sha256(code), Date.now() + VERIFICATION_CODE_TTL_MS, user.id]
+    );
+    const name = `${user.first_name || ''} ${user.last_name || ''}`.trim();
+    const sent = await sendMail(
+      user.email,
+      'Your ZamboAlert rescuer account is approved',
+      `Your ZamboAlert rescuer account was approved by the barangay admin. Your code to finish signing in is ${code}. It expires in 10 minutes.`,
+      rescuerApprovedEmailHtml(name, code),
+      code
+    );
+    if (!sent) console.error(`Rescuer approval email could not be sent to ${user.email}`);
+  } catch (err) {
+    console.error('Rescuer approval code failed:', err.message);
+  }
 }
 
 app.post('/api/admin/rescuers/:id/approve', requireAdminKey, async (req, res) => {

@@ -170,6 +170,7 @@ type AuthContextType = {
 
   verifyMfaCode: (code: string) => Promise<boolean>;
   cancelPendingAuth: () => void;
+  beginEmailVerification: (email: string) => void;
 
   requestPasswordReset: (email: string) => Promise<boolean>;
   resetPassword: (email: string, code: string, newPassword: string) => Promise<boolean>;
@@ -262,6 +263,14 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     setPendingEmail('');
     setDevCode(null);
     setError('');
+  }
+
+  // Opens the email-code step for an address, e.g. after a rescuer is approved.
+  function beginEmailVerification(email: string) {
+    setPendingEmail(email);
+    setDevCode(null);
+    setError('');
+    setAuthStep('verify_email');
   }
 
   async function login(email: string, password: string, role: string): Promise<void> {
@@ -462,8 +471,12 @@ export function AuthProvider({ children }: { children: ReactNode }) {
 
       const data = await response.json();
       setDevCode(null);
-      setPendingEmail(data.email);
-      setAuthStep('verify_email');
+      // Rescuers get their email code only after admin approval, so they must
+      // not land on the code screen yet (see beginEmailVerification).
+      if (role !== 'rescuer') {
+        setPendingEmail(data.email);
+        setAuthStep('verify_email');
+      }
       // Rescuer signups get a short-lived token that authorizes the ID
       // document upload on RescuerVerificationScreen.
       return {
@@ -568,7 +581,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
         authStep, pendingEmail, devCode,
         login, signUp, logout, updateUser,
         verifyEmailCode, resendVerificationCode,
-        verifyMfaCode, cancelPendingAuth,
+        verifyMfaCode, cancelPendingAuth, beginEmailVerification,
         requestPasswordReset, resetPassword,
         getLockoutSecondsRemaining,
       }}

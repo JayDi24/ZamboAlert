@@ -8,7 +8,6 @@ import {
   Animated,
   ActivityIndicator,
   ScrollView,
-  Alert,
 } from 'react-native';
 import { SafeAreaView } from 'react-native-safe-area-context';
 import { Ionicons } from '@expo/vector-icons';
@@ -24,6 +23,8 @@ export type WaitingForApprovalModalProps = {
   idNumber?: string;
   submittedAt?: string;
   onCheckStatus?: () => Promise<boolean | void>;
+  approved?: boolean;
+  onContinue?: () => void;
 };
 
 export default function WaitingForApprovalModal({
@@ -35,16 +36,18 @@ export default function WaitingForApprovalModal({
   idNumber = 'Under Review',
   submittedAt,
   onCheckStatus,
+  approved = false,
+  onContinue,
 }: WaitingForApprovalModalProps) {
   const [checking, setChecking] = useState(false);
   const [statusMessage, setStatusMessage] = useState<string | null>(null);
-  
+
   // Pulse animation for the waiting icon
   const pulseAnim = useRef(new Animated.Value(1)).current;
 
   useEffect(() => {
-    if (visible) {
-      Animated.loop(
+    if (visible && !approved) {
+      const loop = Animated.loop(
         Animated.sequence([
           Animated.timing(pulseAnim, {
             toValue: 1.12,
@@ -57,11 +60,16 @@ export default function WaitingForApprovalModal({
             useNativeDriver: true,
           }),
         ])
-      ).start();
+      );
+      loop.start();
+      return () => {
+        loop.stop();
+        pulseAnim.setValue(1);
+      };
     } else {
       pulseAnim.setValue(1);
     }
-  }, [visible, pulseAnim]);
+  }, [visible, approved, pulseAnim]);
 
   const handleCheckStatus = async () => {
     // Only reachable when a real status check is provided (button is hidden otherwise).
@@ -70,14 +78,8 @@ export default function WaitingForApprovalModal({
     setStatusMessage(null);
     try {
       const isApproved = await onCheckStatus();
-      if (isApproved) {
-        Alert.alert(
-          'Account Approved! 🎉',
-          'Your rescuer credentials have been verified by ZamboAlert Admin. You can now log in.',
-          [{ text: 'Proceed to Login', onPress: onClose }]
-        );
-        return;
-      }
+      // The parent flips `approved`, which switches this modal to the approved view.
+      if (isApproved) return;
       setStatusMessage('Still pending review. The ZamboAlert Admin Web team is verifying your submitted ID.');
     } catch {
       setStatusMessage('Unable to connect. Please check your internet connection.');
@@ -98,10 +100,17 @@ export default function WaitingForApprovalModal({
           <Pressable onPress={onClose} style={styles.closeBtn} hitSlop={10}>
             <Ionicons name="close" size={24} color={colors.textPrimary} />
           </Pressable>
-          <View style={styles.badgeWrap}>
-            <View style={styles.pendingBadgeDot} />
-            <Text style={styles.pendingBadgeText}>PENDING APPROVAL</Text>
-          </View>
+          {approved ? (
+            <View style={[styles.badgeWrap, styles.approvedBadgeWrap]}>
+              <View style={[styles.pendingBadgeDot, styles.approvedBadgeDot]} />
+              <Text style={[styles.pendingBadgeText, styles.approvedBadgeText]}>APPROVED</Text>
+            </View>
+          ) : (
+            <View style={styles.badgeWrap}>
+              <View style={styles.pendingBadgeDot} />
+              <Text style={styles.pendingBadgeText}>PENDING APPROVAL</Text>
+            </View>
+          )}
           <View style={{ width: 36 }} />
         </View>
 
@@ -110,26 +119,41 @@ export default function WaitingForApprovalModal({
           showsVerticalScrollIndicator={false}
         >
           {/* Animated Hero Header */}
-          <View style={styles.heroSection}>
-            <Animated.View
-              style={[
-                styles.pulseRing,
-                { transform: [{ scale: pulseAnim }] },
-              ]}
-            >
-              <View style={styles.iconCircle}>
-                <Ionicons name="hourglass-outline" size={44} color="#D97706" />
+          {approved ? (
+            <View style={styles.heroSection}>
+              <View style={[styles.pulseRing, styles.approvedRing]}>
+                <View style={[styles.iconCircle, styles.approvedIconCircle]}>
+                  <Ionicons name="checkmark-circle-outline" size={44} color="#15803D" />
+                </View>
               </View>
-            </Animated.View>
-            <Text style={styles.title}>Waiting for Approval</Text>
-            <Text style={styles.subtitle}>
-              Your rescuer registration has been submitted and is currently in the{' '}
-              <Text style={{ fontFamily: fontFamily.semibold, color: colors.textPrimary }}>
-                ZamboAlert Admin Web
-              </Text>{' '}
-              verification queue.
-            </Text>
-          </View>
+              <Text style={styles.title}>Account Approved</Text>
+              <Text style={styles.subtitle}>
+                Your rescuer account has been approved. We sent a 6-digit verification code to{' '}
+                {rescuerEmail || 'your email'}. Enter it to finish signing in.
+              </Text>
+            </View>
+          ) : (
+            <View style={styles.heroSection}>
+              <Animated.View
+                style={[
+                  styles.pulseRing,
+                  { transform: [{ scale: pulseAnim }] },
+                ]}
+              >
+                <View style={styles.iconCircle}>
+                  <Ionicons name="hourglass-outline" size={44} color="#D97706" />
+                </View>
+              </Animated.View>
+              <Text style={styles.title}>Waiting for Approval</Text>
+              <Text style={styles.subtitle}>
+                Your rescuer registration has been submitted and is currently in the{' '}
+                <Text style={{ fontFamily: fontFamily.semibold, color: colors.textPrimary }}>
+                  ZamboAlert Admin Web
+                </Text>{' '}
+                verification queue.
+              </Text>
+            </View>
+          )}
 
           {/* User & Submission Card */}
           <View style={styles.infoCard}>
@@ -163,10 +187,17 @@ export default function WaitingForApprovalModal({
 
             <View style={styles.infoRow}>
               <Text style={styles.infoLabel}>Verification Status</Text>
-              <View style={styles.statusPill}>
-                <View style={styles.statusDotAmber} />
-                <Text style={styles.statusPillText}>Under Admin Review</Text>
-              </View>
+              {approved ? (
+                <View style={[styles.statusPill, styles.approvedStatusPill]}>
+                  <View style={[styles.statusDotAmber, styles.approvedStatusDot]} />
+                  <Text style={[styles.statusPillText, styles.approvedStatusPillText]}>Approved</Text>
+                </View>
+              ) : (
+                <View style={styles.statusPill}>
+                  <View style={styles.statusDotAmber} />
+                  <Text style={styles.statusPillText}>Under Admin Review</Text>
+                </View>
+              )}
             </View>
           </View>
 
@@ -196,14 +227,20 @@ export default function WaitingForApprovalModal({
               </View>
             </View>
 
-            <View style={styles.timelineLinePending} />
+            <View style={approved ? styles.timelineLineActive : styles.timelineLinePending} />
 
             <View style={styles.timelineItem}>
-              <View style={styles.timelineIconPending}>
-                <Ionicons name="eye-outline" size={16} color="#D97706" />
-              </View>
+              {approved ? (
+                <View style={styles.timelineIconActive}>
+                  <Ionicons name="checkmark" size={14} color="#FFF" />
+                </View>
+              ) : (
+                <View style={styles.timelineIconPending}>
+                  <Ionicons name="eye-outline" size={16} color="#D97706" />
+                </View>
+              )}
               <View style={styles.timelineContent}>
-                <Text style={[styles.timelineTitle, { color: '#D97706' }]}>
+                <Text style={approved ? styles.timelineTitle : [styles.timelineTitle, { color: '#D97706' }]}>
                   ZamboAlert Admin Verification
                 </Text>
                 <Text style={styles.timelineSub}>
@@ -237,7 +274,7 @@ export default function WaitingForApprovalModal({
             </Text>
           </View>
 
-          {statusMessage ? (
+          {statusMessage && !approved ? (
             <View style={styles.statusMessageCard}>
               <Ionicons name="time-outline" size={16} color="#D97706" />
               <Text style={styles.statusMessageText}>{statusMessage}</Text>
@@ -247,7 +284,18 @@ export default function WaitingForApprovalModal({
 
         {/* Footer Controls */}
         <View style={styles.footer}>
-          {onCheckStatus ? (
+          {approved ? (
+            <Pressable
+              onPress={onContinue}
+              style={({ pressed }) => [
+                styles.primaryBtn,
+                pressed && { opacity: 0.9 },
+              ]}
+            >
+              <Ionicons name="key-outline" size={18} color="#FFF" />
+              <Text style={styles.primaryBtnText}>Enter Verification Code</Text>
+            </Pressable>
+          ) : onCheckStatus ? (
             <Pressable
               onPress={handleCheckStatus}
               disabled={checking}
@@ -335,6 +383,14 @@ const styles = StyleSheet.create({
     color: '#92400E',
     letterSpacing: 0.5,
   },
+  approvedBadgeWrap: { backgroundColor: '#DCFCE7' },
+  approvedBadgeDot: { backgroundColor: '#15803D' },
+  approvedBadgeText: { color: '#166534' },
+  approvedRing: { backgroundColor: '#DCFCE7' },
+  approvedIconCircle: { backgroundColor: '#BBF7D0' },
+  approvedStatusPill: { backgroundColor: '#DCFCE7' },
+  approvedStatusDot: { backgroundColor: '#15803D' },
+  approvedStatusPillText: { color: '#166534' },
   scroll: {
     paddingHorizontal: 18,
     paddingBottom: 24,
