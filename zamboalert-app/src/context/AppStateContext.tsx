@@ -6,10 +6,16 @@ const BLEAdvertiser = require('react-native-ble-advertiser') as typeof import('r
 
 import { API_BASE_URL } from '../config';
 import { useAuth } from './AuthContext';
+import { isCitizenSessionRejected } from '../services/citizenSession';
 
 const SOS_SERVICE_UUID = 'fef10001-7b82-4b93-b2c2-0f81ea3300a1';
-// Server keeps an SOS for 10 min after its last POST; re-send well inside that.
+// The server hides an SOS from the live map 10 min after its last heartbeat;
+// re-send well inside that.
 const SOS_HEARTBEAT_MS = 60_000;
+// How often to ask the server whether a rescuer was assigned / the SOS resolved.
+const SOS_STATUS_POLL_MS = 15_000;
+
+const SIGN_IN_AGAIN_MSG = 'Sign in again to send your SOS to the barangay (Bluetooth still active)';
 
 type LogEntry = {
   id: string;
@@ -25,6 +31,24 @@ type Coords = {
 
 type DisasterType = 'earthquake' | 'flood' | 'landslide' | null;
 
+export type SosServerStatus =
+  | 'active'
+  | 'assigned'
+  | 'accepted'
+  | 'arrived'
+  | 'resolved'
+  | 'cancelled';
+
+const SOS_STATUSES: SosServerStatus[] = [
+  'active', 'assigned', 'accepted', 'arrived', 'resolved', 'cancelled',
+];
+
+/** Subset of the server's SOS status object that the app uses. */
+type SosStatusPayload = {
+  status: SosServerStatus;
+  rescuerName: string | null;
+};
+
 type AppStateContextType = {
   sosActive: boolean;
   disasterType: DisasterType;
@@ -32,8 +56,14 @@ type AppStateContextType = {
   gpsLocked: boolean;
   coords: Coords | null;
   log: LogEntry[];
+  /** Server-side state of the current/last SOS; null when none is known. */
+  sosServerStatus: SosServerStatus | null;
+  /** Name of the rescuer assigned to the SOS, when the server reports one. */
+  sosRescuerName: string | null;
   startBeacon: (type: string) => Promise<void>;
   stopBeacon: () => Promise<void>;
+  /** Clears a resolved/cancelled status so its banner goes away. */
+  dismissSosStatus: () => void;
 };
 
 const AppStateContext = createContext<AppStateContextType | null>(null);
@@ -42,8 +72,28 @@ function createClientId() {
   return `phone-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
 }
 
+function parseStatusPayload(data: unknown): SosStatusPayload | null {
+  if (!data || typeof data !== 'object') return null;
+  const raw = data as { status?: unknown; rescuerName?: unknown };
+  if (typeof raw.status !== 'string' || !SOS_STATUSES.includes(raw.status as SosServerStatus)) {
+    return null;
+  }
+  const name = typeof raw.rescuerName === 'string' && raw.rescuerName.trim()
+    ? raw.rescuerName.trim()
+    : null;
+  return { status: raw.status as SosServerStatus, rescuerName: name };
+}
+
+async function readJson(response: Response): Promise<unknown> {
+  try {
+    return await response.json();
+  } catch {
+    return null;
+  }
+}
+
 export function AppStateProvider({ children }: { children: ReactNode }) {
-  const { user } = useAuth();
+  const { user, session, logout } = useAuth();
   const clientIdRef = useRef(createClientId());
 
   const [sosActive, setSosActive]       = useState(false);
@@ -51,21 +101,52 @@ export function AppStateProvider({ children }: { children: ReactNode }) {
   const [bluetoothOn, setBluetoothOn]   = useState(false);
   const [gpsLocked, setGpsLocked]       = useState(false);
   const [coords, setCoords]             = useState<Coords | null>(null);
+  const [sosServerStatus, setSosServerStatus] = useState<SosServerStatus | null>(null);
+  const [sosRescuerName, setSosRescuerName]   = useState<string | null>(null);
   const [log, setLog]                   = useState<LogEntry[]>([
     { id: '1', type: 'info', message: 'App initialized', time: nowLabel() },
   ]);
 
-  // Refs read by the SOS heartbeat timer (avoids stale closures).
+  // Refs read by the SOS heartbeat / poll timers (avoids stale closures).
   const coordsRef            = useRef<Coords | null>(null);
   const sosActiveRef         = useRef(false);
   const sosGenerationRef     = useRef(0);
   const heartbeatTimerRef    = useRef<ReturnType<typeof setInterval> | null>(null);
   const heartbeatInFlightRef = useRef(false);
   const heartbeatFailedRef   = useRef(false);
+  const sessionTokenRef      = useRef<string | null>(session?.token ?? null);
+  // Server SOS credentials (memory only; the ownerKey is returned once).
+  const sosIdRef             = useRef<string | null>(null);
+  const sosOwnerKeyRef       = useRef<string | null>(null);
+  const postInFlightRef      = useRef(false);
+  const pollTimerRef         = useRef<ReturnType<typeof setInterval> | null>(null);
+  const pollInFlightRef      = useRef(false);
+  const lastStatusAtRef      = useRef(0);
 
   useEffect(() => {
     coordsRef.current = coords;
   }, [coords]);
+
+  useEffect(() => {
+    sessionTokenRef.current = session?.token ?? null;
+  }, [session]);
+
+  // A saved login can outlive its account or the server's signing key. Rescuers
+  // are checked by their own session guard.
+  useEffect(() => {
+    const token = session?.token;
+    if (user?.role !== 'citizen' || !token || token.startsWith('offline-')) return;
+    let active = true;
+    void isCitizenSessionRejected(token).then((rejected) => {
+      // Never sign out during an SOS: the controls to stop the beacon would disappear.
+      if (!active || !rejected || sosActiveRef.current) return;
+      logout();
+      Alert.alert('Signed out', 'Your session has ended. Please sign in again.');
+    });
+    return () => {
+      active = false;
+    };
+  }, [session?.token]);
 
   useEffect(() => {
     (async () => {
@@ -102,12 +183,158 @@ export function AppStateProvider({ children }: { children: ReactNode }) {
     }
   }
 
-  /** Best-effort phone GPS upload for web/cloud map (does not block BLE SOS). */
+  // ─── Server credentials + status polling ──────────────────────────────────
+
+  function stopStatusPolling() {
+    if (pollTimerRef.current) {
+      clearInterval(pollTimerRef.current);
+      pollTimerRef.current = null;
+    }
+  }
+
+  function clearSosCredentials() {
+    stopStatusPolling();
+    sosIdRef.current = null;
+    sosOwnerKeyRef.current = null;
+  }
+
+  /** Poll GET /api/sos/:id/status every 15 s while this SOS is open. */
+  function startStatusPolling(generation: number) {
+    stopStatusPolling();
+    const timer = setInterval(async () => {
+      if (sosGenerationRef.current !== generation) {
+        // Only ever clear this timer, never a newer SOS's one.
+        clearInterval(timer);
+        if (pollTimerRef.current === timer) pollTimerRef.current = null;
+        return;
+      }
+      const id = sosIdRef.current;
+      const key = sosOwnerKeyRef.current;
+      if (!id || !key) return;
+      // Never overlap with another status request or a heartbeat.
+      if (pollInFlightRef.current || heartbeatInFlightRef.current) return;
+      // A heartbeat already brought a fresh status within this interval
+      // (1 s slack so timer jitter doesn't skip every other poll).
+      if (Date.now() - lastStatusAtRef.current < SOS_STATUS_POLL_MS - 1000) return;
+
+      pollInFlightRef.current = true;
+      try {
+        const response = await fetch(
+          `${API_BASE_URL}/api/sos/${encodeURIComponent(id)}/status`,
+          { headers: { 'X-SOS-Key': key } },
+        );
+        if (sosGenerationRef.current !== generation || sosIdRef.current !== id) return;
+        if (response.status === 403 || response.status === 404) {
+          // Server no longer knows this SOS; the next heartbeat re-creates it.
+          clearSosCredentials();
+          return;
+        }
+        if (!response.ok) return;
+        const payload = parseStatusPayload(await readJson(response));
+        if (payload) applyServerStatus(payload, generation);
+      } catch (error) {
+        // Network hiccup; the heartbeat path reports connectivity problems.
+        console.warn('SOS status poll failed', error);
+      } finally {
+        pollInFlightRef.current = false;
+      }
+    }, SOS_STATUS_POLL_MS);
+    pollTimerRef.current = timer;
+  }
+
+  /** Apply a status object from the server (heartbeat, poll or 409). */
+  function applyServerStatus(payload: SosStatusPayload, generation: number) {
+    if (sosGenerationRef.current !== generation) return;
+    lastStatusAtRef.current = Date.now();
+
+    if (payload.status === 'resolved') {
+      clearSosCredentials();
+      setSosServerStatus('resolved');
+      setSosRescuerName(payload.rescuerName);
+      void stopLocalBeacon();
+      addLog('info', 'Your SOS was marked resolved by the barangay');
+      return;
+    }
+
+    if (payload.status === 'cancelled') {
+      // Closed on the server (e.g. replaced by a newer SOS from this account).
+      // Stop syncing; the local Bluetooth beacon keeps running.
+      clearSosCredentials();
+      stopHeartbeat();
+      setSosServerStatus(null);
+      setSosRescuerName(null);
+      addLog('info', 'SOS was closed on the server (Bluetooth still active)');
+      return;
+    }
+
+    setSosServerStatus(payload.status);
+    setSosRescuerName(payload.rescuerName);
+  }
+
+  // ─── Server calls ─────────────────────────────────────────────────────────
+
+  /** DELETE /api/sos/:id — citizen cancels the SOS on the server. */
+  async function deleteServerSos(id: string, key: string, quiet = false) {
+    try {
+      const response = await fetch(`${API_BASE_URL}/api/sos/${encodeURIComponent(id)}`, {
+        method: 'DELETE',
+        headers: { 'X-SOS-Key': key },
+      });
+      // 404: the server already forgot it, which is the outcome we want.
+      if (!response.ok && response.status !== 404) {
+        throw new Error(`HTTP ${response.status}`);
+      }
+      if (!quiet) addLog('info', 'Phone GPS SOS cleared from map');
+    } catch (error) {
+      console.error('Failed to clear citizen SOS', error);
+      if (!quiet) addLog('info', 'Could not clear SOS pin on server (beacon stopped locally)');
+    }
+  }
+
+  /** Report a failed server send; only the first failure of a streak is logged. */
+  function reportSendFailure(mode: 'initial' | 'heartbeat', message: string) {
+    if (mode === 'initial' || !heartbeatFailedRef.current) {
+      addLog('info', message);
+    }
+    heartbeatFailedRef.current = true;
+  }
+
+  /** Log the first send and recovery after a failure; routine heartbeats stay silent. */
+  function reportSendSuccess(mode: 'initial' | 'heartbeat', position: Coords | null) {
+    if (mode === 'initial' || heartbeatFailedRef.current) {
+      const prefix = mode === 'initial' ? 'SOS sent to server' : 'SOS reconnected to server';
+      addLog(
+        'sos',
+        position
+          ? `${prefix} — ${position.lat.toFixed(5)}, ${position.lng.toFixed(5)}`
+          : `${prefix} — no GPS fix (location unavailable)`,
+      );
+    }
+    heartbeatFailedRef.current = false;
+  }
+
+  /** POST /api/sos — creates the server SOS (best effort; BLE does not depend on it). */
   async function postCitizenSos(
     type: string,
     position: Coords | null,
+    generation: number,
     mode: 'initial' | 'heartbeat' = 'initial',
   ) {
+    const token = sessionTokenRef.current;
+    if (!token) {
+      reportSendFailure(mode, SIGN_IN_AGAIN_MSG);
+      return;
+    }
+    if (token.startsWith('offline-')) {
+      // Offline/dev session: the server would reject it. Log once per SOS.
+      if (mode === 'initial') {
+        addLog('info', 'Offline session — SOS not sent to the server (Bluetooth still active)');
+      }
+      return;
+    }
+    if (postInFlightRef.current) return;
+    postInFlightRef.current = true;
+
     // Use real coords if available; otherwise send null so the server stores
     // the SOS as "location unavailable" instead of a bogus 0,0 pin.
     const lat = position ? position.lat : null;
@@ -116,37 +343,104 @@ export function AppStateProvider({ children }: { children: ReactNode }) {
     try {
       const response = await fetch(`${API_BASE_URL}/api/sos`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${token}`,
+        },
         body: JSON.stringify({
           clientId: clientIdRef.current,
+          disasterType: type,
           lat,
           lng,
-          disasterType: type,
-          name: user?.name || 'Citizen',
         }),
       });
+
+      if (response.status === 401) {
+        if (sosGenerationRef.current === generation) reportSendFailure(mode, SIGN_IN_AGAIN_MSG);
+        return;
+      }
       if (!response.ok) {
         throw new Error(`HTTP ${response.status}`);
       }
-      // Log only the first send and recovery after a failure; routine
-      // heartbeats stay silent so the in-app log isn't flooded.
-      if (mode === 'initial' || heartbeatFailedRef.current) {
-        const prefix = mode === 'initial' ? 'SOS sent to server' : 'SOS reconnected to server';
-        addLog(
-          'sos',
-          position
-            ? `${prefix} — ${position.lat.toFixed(5)}, ${position.lng.toFixed(5)}`
-            : `${prefix} — no GPS fix (location unavailable)`,
-        );
+
+      const data = (await readJson(response)) as
+        | { id?: unknown; ownerKey?: unknown; status?: unknown }
+        | null;
+      const id = typeof data?.id === 'string' ? data.id : null;
+      const ownerKey = typeof data?.ownerKey === 'string' ? data.ownerKey : null;
+      if (!id || !ownerKey) {
+        throw new Error('SOS response missing id/ownerKey');
       }
-      heartbeatFailedRef.current = false;
+
+      if (sosGenerationRef.current !== generation) {
+        // Stopped (or restarted) while the POST was in flight: don't leave an
+        // orphan SOS open on the server.
+        void deleteServerSos(id, ownerKey, true);
+        return;
+      }
+
+      sosIdRef.current = id;
+      sosOwnerKeyRef.current = ownerKey;
+      reportSendSuccess(mode, position);
+      applyServerStatus(
+        parseStatusPayload(data) ?? { status: 'active', rescuerName: null },
+        generation,
+      );
+      startStatusPolling(generation);
     } catch (error) {
       console.error('Failed to post citizen SOS GPS', error);
-      // Log the first failure in a streak; repeated heartbeat failures stay quiet.
-      if (mode === 'initial' || !heartbeatFailedRef.current) {
-        addLog('info', 'Could not reach server to place SOS on web map (BLE still active)');
+      if (sosGenerationRef.current === generation) {
+        reportSendFailure(mode, 'Could not reach server to place SOS on web map (BLE still active)');
       }
-      heartbeatFailedRef.current = true;
+    } finally {
+      postInFlightRef.current = false;
+    }
+  }
+
+  /** PUT /api/sos/:id — keeps the server SOS live and returns its status. */
+  async function putSosHeartbeat(
+    type: string,
+    position: Coords | null,
+    generation: number,
+    id: string,
+    key: string,
+  ) {
+    try {
+      const response = await fetch(`${API_BASE_URL}/api/sos/${encodeURIComponent(id)}`, {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json', 'X-SOS-Key': key },
+        body: JSON.stringify({
+          disasterType: type,
+          lat: position ? position.lat : null,
+          lng: position ? position.lng : null,
+        }),
+      });
+      if (sosGenerationRef.current !== generation || sosIdRef.current !== id) return;
+
+      if (response.status === 409) {
+        // Resolved or cancelled on the server; it never reopens.
+        const payload = parseStatusPayload(await readJson(response));
+        applyServerStatus(payload ?? { status: 'cancelled', rescuerName: null }, generation);
+        return;
+      }
+      if (response.status === 403 || response.status === 404) {
+        // Server lost this SOS (e.g. database reset): create a fresh one now.
+        clearSosCredentials();
+        await postCitizenSos(type, position, generation, 'heartbeat');
+        return;
+      }
+      if (!response.ok) {
+        throw new Error(`HTTP ${response.status}`);
+      }
+
+      reportSendSuccess('heartbeat', position);
+      const payload = parseStatusPayload(await readJson(response));
+      if (payload) applyServerStatus(payload, generation);
+    } catch (error) {
+      console.error('SOS heartbeat failed', error);
+      if (sosGenerationRef.current === generation) {
+        reportSendFailure('heartbeat', 'Could not reach server to place SOS on web map (BLE still active)');
+      }
     }
   }
 
@@ -157,7 +451,7 @@ export function AppStateProvider({ children }: { children: ReactNode }) {
     }
   }
 
-  /** Re-send the SOS every 60 s so the server (10 min TTL) keeps it live. */
+  /** Heartbeat every 60 s; retries the initial POST if it never succeeded. */
   function startHeartbeat(type: string) {
     stopHeartbeat();
     const generation = sosGenerationRef.current;
@@ -169,31 +463,24 @@ export function AppStateProvider({ children }: { children: ReactNode }) {
         const position = await refreshCoords();
         // The SOS may have been stopped while waiting for GPS; don't re-create it.
         if (sosGenerationRef.current !== generation || !sosActiveRef.current) return;
-        await postCitizenSos(type, position, 'heartbeat');
+        const id = sosIdRef.current;
+        const key = sosOwnerKeyRef.current;
+        if (id && key) {
+          await putSosHeartbeat(type, position, generation, id, key);
+        } else {
+          await postCitizenSos(type, position, generation, 'heartbeat');
+        }
       } finally {
         heartbeatInFlightRef.current = false;
       }
     }, SOS_HEARTBEAT_MS);
   }
 
-  // Stop the heartbeat timer on unmount.
-  useEffect(() => stopHeartbeat, []);
-
-  async function clearCitizenSos() {
-    try {
-      const response = await fetch(
-        `${API_BASE_URL}/api/sos?clientId=${encodeURIComponent(clientIdRef.current)}`,
-        { method: 'DELETE' },
-      );
-      if (!response.ok) {
-        throw new Error(`HTTP ${response.status}`);
-      }
-      addLog('info', 'Phone GPS SOS cleared from map');
-    } catch (error) {
-      console.error('Failed to clear citizen SOS', error);
-      addLog('info', 'Could not clear SOS pin on server (beacon stopped locally)');
-    }
-  }
+  // Stop the timers on unmount.
+  useEffect(() => () => {
+    stopHeartbeat();
+    stopStatusPolling();
+  }, []);
 
   async function startBeacon(type: string) {
     // 1. Activate SOS state immediately — gives instant UI feedback
@@ -201,6 +488,11 @@ export function AppStateProvider({ children }: { children: ReactNode }) {
     sosActiveRef.current = true;
     sosGenerationRef.current += 1;
     heartbeatFailedRef.current = false;
+    // A new SOS starts with no server id/key/status.
+    clearSosCredentials();
+    lastStatusAtRef.current = 0;
+    setSosServerStatus(null);
+    setSosRescuerName(null);
     setDisasterType(type as DisasterType);
     addLog('sos', `SOS started — ${type.toUpperCase()} emergency`);
 
@@ -209,7 +501,7 @@ export function AppStateProvider({ children }: { children: ReactNode }) {
     const position = await refreshCoords();
     // Stopped while waiting for GPS — don't post or start the heartbeat.
     if (sosGenerationRef.current !== generation) return;
-    void postCitizenSos(type, position);
+    void postCitizenSos(type, position, generation);
     // Keep the server-side SOS alive while the beacon is on.
     startHeartbeat(type);
 
@@ -260,29 +552,57 @@ export function AppStateProvider({ children }: { children: ReactNode }) {
     }
   }
 
-  async function stopBeacon() {
+  /**
+   * Stops the beacon on this phone (state, heartbeat, BLE) without telling the
+   * server. Returns false when BLE could not confirm the stop.
+   */
+  async function stopLocalBeacon(): Promise<boolean> {
     setSosActive(false);
     sosActiveRef.current = false;
     sosGenerationRef.current += 1;
     stopHeartbeat();
     setDisasterType(null);
     setBluetoothOn(false);
-    void clearCitizenSos();
 
     try {
       if (BLEAdvertiser && typeof BLEAdvertiser.stopBroadcast === 'function') {
         await BLEAdvertiser.stopBroadcast();
       }
-      addLog('info', 'SOS beacon stopped');
+      return true;
     } catch (error) {
       console.error('BLE stop failed', error);
-      addLog('info', 'SOS stopped (BLE stop confirmation unavailable)');
+      return false;
     }
+  }
+
+  /** User stopped the SOS: stop locally and cancel it on the server. */
+  async function stopBeacon() {
+    const id = sosIdRef.current;
+    const key = sosOwnerKeyRef.current;
+    clearSosCredentials();
+    setSosServerStatus(null);
+    setSosRescuerName(null);
+
+    const localStop = stopLocalBeacon();
+    // A POST still in flight is cleaned up by its generation check.
+    if (id && key) void deleteServerSos(id, key);
+    const bleStopped = await localStop;
+    addLog('info', bleStopped ? 'SOS beacon stopped' : 'SOS stopped (BLE stop confirmation unavailable)');
+  }
+
+  function dismissSosStatus() {
+    if (sosServerStatus !== 'resolved' && sosServerStatus !== 'cancelled') return;
+    setSosServerStatus(null);
+    setSosRescuerName(null);
   }
 
   return (
     <AppStateContext.Provider
-      value={{ sosActive, disasterType, bluetoothOn, gpsLocked, coords, log, startBeacon, stopBeacon }}
+      value={{
+        sosActive, disasterType, bluetoothOn, gpsLocked, coords, log,
+        sosServerStatus, sosRescuerName,
+        startBeacon, stopBeacon, dismissSosStatus,
+      }}
     >
       {children}
     </AppStateContext.Provider>

@@ -7,7 +7,7 @@ before(async () => { h = await startApp(); });
 after(async () => { await h.close(); });
 
 const PASSWORD = 'Rescuer#123';
-const EXPIRED_MSG = 'Your verification session has expired. Contact the barangay office to finish rescuer verification.';
+const EXPIRED_MSG = 'Your verification session has expired. Sign in again to continue rescuer verification.';
 const PENDING_MSG = 'Your rescuer account is pending verification by the admin dashboard.';
 
 const mailsTo = email => h.app.sentMail.filter(m => m.to === email.toLowerCase());

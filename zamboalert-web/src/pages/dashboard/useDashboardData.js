@@ -19,6 +19,40 @@ const formatLat = (value) =>
 const formatLng = (value) =>
   typeof value === "number" && Number.isFinite(value) ? `${value.toFixed(4)}° E` : null;
 
+const toCoord = (v) => (v === null || v === undefined || v === "" || !Number.isFinite(Number(v)) ? null : Number(v));
+
+const formatClock = (iso) => {
+  const date = iso ? new Date(iso) : null;
+  if (!date || Number.isNaN(date.getTime())) return "--:--";
+  return date.toLocaleTimeString("en-PH", { hour: "2-digit", minute: "2-digit", hour12: false });
+};
+
+/** Server SOS status -> dashboard alert status; the raw open sub-status is kept as dispatchStatus. */
+function mapSosReport(report) {
+  const received = report.receivedAt ? new Date(report.receivedAt) : new Date();
+  const disaster = (report.disasterType || "emergency").toUpperCase();
+  const hasLocation = toCoord(report.lat) !== null && toCoord(report.lng) !== null;
+  const serverStatus = report.status;
+  const isDispatched = serverStatus === "assigned" || serverStatus === "accepted" || serverStatus === "arrived";
+  const status = isDispatched ? "assigned" : serverStatus === "resolved" ? "resolved" : "unassigned";
+  const baseMessage = hasLocation ? `${disaster} distress — phone GPS` : `${disaster} distress — location unavailable`;
+  return {
+    id: report.id,
+    name: report.name || "Citizen SOS",
+    lat: hasLocation ? toCoord(report.lat) : null,
+    lng: hasLocation ? toCoord(report.lng) : null,
+    latitude: hasLocation ? toCoord(report.lat) : null,
+    longitude: hasLocation ? toCoord(report.lng) : null,
+    status,
+    dispatchStatus: isDispatched ? serverStatus : null,
+    assignedTo: report.assignedRescuerName || (report.assignedRescuerId != null ? String(report.assignedRescuerId) : undefined),
+    stale: report.stale === true,
+    time: received.toLocaleTimeString("en-PH", { hour12: false }),
+    zone: disaster,
+    message: report.stale === true ? `${baseMessage} · signal lost, last seen ${formatClock(report.lastSeenAt)}` : baseMessage,
+  };
+}
+
 export function useDashboardData() {
   const navigate = useNavigate();
   const now = useNow();
@@ -240,36 +274,7 @@ export function useDashboardData() {
       const reports = await response.json();
       if (!Array.isArray(reports)) return;
 
-      setAlerts((previous) => {
-        const localOverrides = new Map(
-          previous
-            .filter((alert) => alert.status === "assigned" || alert.status === "resolved")
-            .map((alert) => [alert.id, alert]),
-        );
-
-        return reports.map((report) => {
-          const id = report.id || `SOS-${report.clientId}`;
-          const prior = localOverrides.get(id);
-          const received = report.receivedAt ? new Date(report.receivedAt) : new Date();
-          const disaster = (report.disasterType || "emergency").toUpperCase();
-          const toCoord = (v) => (v === null || v === undefined || v === "" || !Number.isFinite(Number(v)) ? null : Number(v));
-          const hasLocation = toCoord(report.lat) !== null && toCoord(report.lng) !== null;
-          return {
-            id,
-            clientId: report.clientId,
-            name: report.name || "Citizen SOS",
-            lat: hasLocation ? toCoord(report.lat) : null,
-            lng: hasLocation ? toCoord(report.lng) : null,
-            latitude: hasLocation ? toCoord(report.lat) : null,
-            longitude: hasLocation ? toCoord(report.lng) : null,
-            status: prior?.status || "unassigned",
-            assignedTo: prior?.assignedTo,
-            time: received.toLocaleTimeString("en-PH", { hour12: false }),
-            zone: disaster,
-            message: hasLocation ? `${disaster} distress — phone GPS` : `${disaster} distress — location unavailable`,
-          };
-        });
-      });
+      setAlerts(reports.map(mapSosReport));
     } catch (error) {
       console.error("Failed to fetch citizen SOS", error);
     }
@@ -321,25 +326,33 @@ export function useDashboardData() {
         body: JSON.stringify({ rescuerId, targetType, targetId, targetName }),
       });
 
-      if (response.ok) {
-        if (targetType === "alert") {
-          setAlerts((prev) =>
-            prev.map((alert) =>
-              alert.id === targetId ? { ...alert, status: "assigned", assignedTo: rescuerId } : alert,
-            ),
-          );
-        }
-
-        fetchRescuers();
-        setDispatchTarget(null);
+      if (!response.ok) {
+        const data = await response.json().catch(() => ({}));
+        throw new Error(data.message || `Dispatch failed (${response.status}).`);
       }
+
+      setDispatchTarget(null);
+      fetchLiveCitizenSos();
+      fetchRescuers();
     } catch (error) {
       console.error("Failed to dispatch rescuer", error);
+      window.alert(error.message || "Failed to dispatch rescuer.");
     }
   };
 
-  const handleResolve = (alertId) => {
-    setAlerts((prev) => prev.map((alert) => (alert.id === alertId ? { ...alert, status: "resolved" } : alert)));
+  const handleResolve = async (alertId) => {
+    try {
+      const response = await apiFetch(`/api/sos/${encodeURIComponent(alertId)}/resolve`, { method: "POST" });
+      if (!response.ok) {
+        const data = await response.json().catch(() => ({}));
+        throw new Error(data.message || `Resolve failed (${response.status}).`);
+      }
+      fetchLiveCitizenSos();
+      fetchRescuers();
+    } catch (error) {
+      console.error("Failed to resolve SOS", error);
+      window.alert(error.message || "Failed to resolve SOS.");
+    }
   };
 
   const unassignedAlerts = alerts.filter((alert) => alert.status === "unassigned");

@@ -1,7 +1,8 @@
 // src/context/AuthContext.tsx
-import React, { createContext, useContext, useState, ReactNode } from 'react';
+import React, { createContext, useContext, useEffect, useState, ReactNode } from 'react';
 import { Platform } from 'react-native';
 import { API_BASE_URL } from '../config';
+import { clearAuth, loadAuth, saveAuth } from '../services/authStorage';
 
 // ── Pure JS SHA-256 Implementation ──────────────────────────────────────────
 function sha256(ascii: string): string {
@@ -114,7 +115,7 @@ type UserRecord = {
   isRescuerVerified?: boolean;
 };
 
-type PublicUser = {
+export type PublicUser = {
   id: string;
   firstName: string;
   middleName?: string;
@@ -143,6 +144,19 @@ export type SessionDetails = {
 // LoginScreen can just render off of it.
 export type AuthStep = 'login' | 'verify_email' | 'mfa';
 
+// A rescuer who signed up but is not approved yet ("Skip for now" or still
+// under review). login() returns this instead of setting `error` so the login
+// screen can reopen rescuer verification with a fresh upload token.
+export type PendingRescuerLogin = {
+  email: string;
+  docUploadToken: string;
+  needsIdUpload: boolean;
+  firstName: string;
+  lastName: string;
+  contactNumber: string;
+  message: string;
+};
+
 // Successful signup; null from signUp() means it failed (see `error`).
 export type SignUpResult = {
   docUploadToken?: string;
@@ -151,6 +165,8 @@ export type SignUpResult = {
 type AuthContextType = {
   user: PublicUser | null;
   session: SessionDetails | null;
+  /** True while the login saved on the phone is being read at app start. */
+  restoring: boolean;
   loading: boolean;
   error: string;
   clearError: () => void;
@@ -160,7 +176,7 @@ type AuthContextType = {
   // Used for the recovery-code demo; email verification codes are never returned here.
   devCode: string | null;
 
-  login: (email: string, password: string, role: string) => Promise<void>;
+  login: (email: string, password: string, role: string) => Promise<PendingRescuerLogin | null>;
   signUp: (firstName: string, lastName: string, email: string, password: string, role: string, contactNumber: string, idType?: string, idNumber?: string, idFrontUri?: string, idBackUri?: string, middleName?: string) => Promise<SignUpResult | null>;
   logout: () => void;
   updateUser: (updates: Partial<Pick<UserRecord, 'mfaEnabled' | 'mfaSecret'>>) => void;
@@ -247,12 +263,30 @@ function createSession(user: UserRecord): SessionDetails {
 export function AuthProvider({ children }: { children: ReactNode }) {
   const [user, setUser] = useState<PublicUser | null>(null);
   const [session, setSession] = useState<SessionDetails | null>(null);
+  const [restoring, setRestoring] = useState(true);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState('');
 
   const [authStep, setAuthStep] = useState<AuthStep>('login');
   const [pendingEmail, setPendingEmail] = useState('');
   const [devCode, setDevCode] = useState<string | null>(null);
+
+  useEffect(() => {
+    void loadAuth().then((saved) => {
+      if (saved) {
+        setUser(saved.user);
+        setSession(saved.session);
+      }
+      setRestoring(false);
+    });
+  }, []);
+
+  /** Signs in with a session issued by the server and remembers it on this phone. */
+  function startSession(nextUser: PublicUser, nextSession: SessionDetails) {
+    setUser(nextUser);
+    setSession(nextSession);
+    void saveAuth({ user: nextUser, session: nextSession });
+  }
 
   function clearError() {
     setError('');
@@ -273,7 +307,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     setAuthStep('verify_email');
   }
 
-  async function login(email: string, password: string, role: string): Promise<void> {
+  async function login(email: string, password: string, role: string): Promise<PendingRescuerLogin | null> {
     setLoading(true);
     setError('');
     try {
@@ -289,13 +323,29 @@ export function AuthProvider({ children }: { children: ReactNode }) {
         const data = await response.json().catch(() => ({} as Record<string, unknown>));
         const serverError = typeof data.error === 'string' ? data.error : '';
         const serverMessage = typeof data.message === 'string' ? data.message : '';
+        if (
+          response.status === 403 &&
+          data.rescuerPending === true &&
+          typeof data.docUploadToken === 'string' &&
+          data.docUploadToken
+        ) {
+          return {
+            email: typeof data.email === 'string' && data.email ? data.email : email,
+            docUploadToken: data.docUploadToken,
+            needsIdUpload: data.needsIdUpload === true,
+            firstName: typeof data.firstName === 'string' ? data.firstName : '',
+            lastName: typeof data.lastName === 'string' ? data.lastName : '',
+            contactNumber: typeof data.contactNumber === 'string' ? data.contactNumber : '',
+            message: serverMessage || serverError,
+          };
+        }
         if (response.status === 429) {
           // Lockout after too many attempts — prefer the human-readable message.
           setError(serverMessage || serverError || 'Too many login attempts. Please try again later.');
         } else {
           setError(serverError || serverMessage || 'Login failed.');
         }
-        return;
+        return null;
       }
 
       const data = await response.json();
@@ -303,32 +353,33 @@ export function AuthProvider({ children }: { children: ReactNode }) {
         setPendingEmail(data.email);
         setDevCode(data.devCode);
         setAuthStep('verify_email');
-        return;
+        return null;
       }
 
       if (data.user?.role === 'rescuer' && data.user?.isRescuerVerified === false) {
         setError('Your account is pending admin verification before you can log in.');
-        return;
+        return null;
       }
 
-      setUser(data.user);
-      setSession(data.session);
+      startSession(data.user, data.session);
+      return null;
     } catch (e) {
       const found = findUserByEmail(email);
       if (found && found.passwordHash === sha256(password) && found.role === role) {
         if (found.role === 'rescuer' && found.isRescuerVerified === false) {
           setError('Your account is pending admin verification before you can log in.');
-          return;
+          return null;
         }
         setUser(toPublicUser(found));
         setSession(createSession(found));
-        return;
+        return null;
       }
       setError(
         e instanceof Error && e.name === 'AbortError'
           ? 'Login request timed out. Check your network and try again.'
           : 'Connection error. Check that the backend is running and reachable.'
       );
+      return null;
     } finally {
       setLoading(false);
     }
@@ -362,8 +413,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       }
 
       if (data.user && data.session) {
-        setUser(data.user);
-        setSession(data.session);
+        startSession(data.user, data.session);
       }
       setAuthStep('login');
       setPendingEmail('');
@@ -560,6 +610,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   }
 
   function logout() {
+    void clearAuth();
     setUser(null);
     setSession(null);
     setError('');
@@ -577,7 +628,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   return (
     <AuthContext.Provider
       value={{
-        user, session, loading, error, clearError,
+        user, session, restoring, loading, error, clearError,
         authStep, pendingEmail, devCode,
         login, signUp, logout, updateUser,
         verifyEmailCode, resendVerificationCode,

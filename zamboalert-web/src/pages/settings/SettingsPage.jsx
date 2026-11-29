@@ -7,6 +7,7 @@ import SettingsSidebar from "./SettingsSidebar";
 import AccountTab from "./AccountTab";
 import ActivityTab from "./ActivityTab";
 import RescuersTab from "./RescuersTab";
+import OfficialsTab from "./OfficialsTab";
 import LocationTab from "./LocationTab";
 import { apiFetch } from "../dashboard/dashboardApi";
 import ConfirmDeleteRescuerModal from "../../components/ConfirmDeleteRescuerModal";
@@ -268,11 +269,15 @@ export default function SettingsPage() {
 
     fetchBackendSettings();
     fetchRescuers();
+    fetchOfficials();
   }, []);
 
   useEffect(() => {
     if (activeTab === "rescuers") {
       fetchRescuers();
+    }
+    if (activeTab === "officials") {
+      fetchOfficials();
     }
   }, [activeTab]);
 
@@ -379,6 +384,26 @@ export default function SettingsPage() {
     setDeleteTarget(null);
   };
 
+  const [officials, setOfficials] = useState([]);
+  const [isFetchingOfficials, setIsFetchingOfficials] = useState(false);
+
+  const fetchOfficials = async () => {
+    setIsFetchingOfficials(true);
+    try {
+      const response = await apiFetch("/api/officials");
+      if (response.ok) {
+        const data = await response.json();
+        if (Array.isArray(data)) setOfficials(data);
+      }
+    } catch (err) {
+      console.error("Failed to fetch officials", err);
+    } finally {
+      setIsFetchingOfficials(false);
+    }
+  };
+
+  const pendingOfficialsCount = officials.filter((official) => !official.approved).length;
+
   const [rescuerSearch, setRescuerSearch] = useState("");
   const [rescuerFilter, setRescuerFilter] = useState("all");
 
@@ -461,6 +486,7 @@ export default function SettingsPage() {
           activeTab={activeTab}
           setActiveTab={setActiveTab}
           handleLogout={handleLogout}
+          badges={{ officials: pendingOfficialsCount }}
         />
 
         <section className="flex-1 flex flex-col min-w-0">
@@ -513,6 +539,15 @@ export default function SettingsPage() {
                   setSelectedRescuerForReview={setSelectedRescuerForReview}
                   showReviewModal={showReviewModal}
                   setShowReviewModal={setShowReviewModal}
+                />
+              )}
+
+              {activeTab === "officials" && (
+                <OfficialsTab
+                  officials={officials}
+                  isFetchingOfficials={isFetchingOfficials}
+                  fetchOfficials={fetchOfficials}
+                  showToast={showToast}
                 />
               )}
 

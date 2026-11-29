@@ -171,7 +171,10 @@ export default function RescuerVerificationScreen({ navigation, route }: any) {
   const [submitting, setSubmitting] = useState(false);
   const [idNumberFocused, setIdNumberFocused] = useState(false);
   const [modalVisible, setModalVisible] = useState(false);
-  const [showWaitingModal, setShowWaitingModal] = useState(false);
+  // A pending rescuer signing in again whose ID is already on file opens
+  // straight into the waiting state (needsIdUpload === false from login).
+  const resumedWithIdOnFile = route.params?.registrationData?.needsIdUpload === false;
+  const [showWaitingModal, setShowWaitingModal] = useState(resumedWithIdOnFile);
   const [approved, setApproved] = useState(false);
   const [statusExpired, setStatusExpired] = useState(false);
   const statusInFlight = useRef(false);
@@ -266,7 +269,7 @@ export default function RescuerVerificationScreen({ navigation, route }: any) {
     Alert.alert(
       'Verification expired',
       serverMessage ||
-        'Your verification session has expired. Contact the barangay office to finish rescuer verification.',
+        'Your verification session has expired. Sign in again to continue rescuer verification.',
     );
   };
 
@@ -682,8 +685,9 @@ export default function RescuerVerificationScreen({ navigation, route }: any) {
             : 'Rescuer Applicant'
         }
         rescuerEmail={route.params?.registrationData?.email}
-        idType={selectedIdType ? selectedIdType.label : idType}
-        idNumber={idNumber}
+        // The ID on file is not known here when resuming; let the modal use its defaults.
+        idType={resumedWithIdOnFile ? undefined : selectedIdType ? selectedIdType.label : idType}
+        idNumber={resumedWithIdOnFile ? undefined : idNumber}
       />
     </SafeAreaView>
   );

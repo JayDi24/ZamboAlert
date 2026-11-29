@@ -122,3 +122,71 @@ test('an official inserted without official_approved defaults to approved', asyn
   assert.equal(l.status, 200);
   assert.equal(l.body.requires2fa, true);
 });
+
+// ── Dashboard officials approval (/api/officials*, official JWT) ─────────────
+test('dashboard officials list/approve/reject need an official JWT and mark isSelf', async () => {
+  const meEmail = 'dash.me@example.com';
+  const meId = await h.registerOfficial(meEmail);
+  await h.approveOfficial(meId);
+  const auth = { Authorization: `Bearer ${await h.officialToken(meEmail)}` };
+
+  const pendId = await h.registerOfficial('dash.pending@example.com');
+  const okId = await h.registerOfficial('dash.toapprove@example.com');
+
+  // No JWT → 401 on every route.
+  assert.equal((await h.api('GET', '/api/officials')).status, 401);
+  assert.equal((await h.api('POST', `/api/officials/${pendId}/approve`, {})).status, 401);
+  assert.equal((await h.api('POST', `/api/officials/${pendId}/reject`, {})).status, 401);
+  // The admin key is not a dashboard session.
+  assert.equal((await h.api('GET', '/api/officials', undefined, h.admin)).status, 401);
+
+  const list = await h.api('GET', '/api/officials', undefined, auth);
+  assert.equal(list.status, 200, list.text);
+  const me = list.body.find(o => o.email === meEmail);
+  assert.deepEqual(Object.keys(me).sort(), ['approved', 'createdAt', 'email', 'emailVerified', 'id', 'isSelf', 'name']);
+  assert.equal(me.isSelf, true);
+  assert.equal(me.approved, true);
+  assert.equal(me.emailVerified, true);
+  assert.equal(me.name, 'Ofi Cial');
+  const pend = list.body.find(o => o.id === pendId);
+  assert.equal(pend.isSelf, false);
+  assert.equal(pend.approved, false);
+  assert.equal(list.body.filter(o => o.isSelf).length, 1);
+  // Pending accounts come first.
+  const firstApproved = list.body.findIndex(o => o.approved);
+  assert.ok(list.body.slice(firstApproved).every(o => o.approved), 'pending first');
+
+  // Pending official cannot log in yet; approve; then login reaches the 2FA step.
+  assert.equal((await h.api('POST', '/api/auth/login', { email: 'dash.toapprove@example.com', password: 'Official#123' })).status, 403);
+  const appr = await h.api('POST', `/api/officials/${okId}/approve`, {}, auth);
+  assert.equal(appr.status, 200, appr.text);
+  assert.equal((await h.api('POST', `/api/officials/${okId}/approve`, {}, auth)).status, 200, 'idempotent');
+  const l = await h.api('POST', '/api/auth/login', { email: 'dash.toapprove@example.com', password: 'Official#123' });
+  assert.equal(l.status, 200, l.text);
+  assert.equal(l.body.requires2fa, true);
+
+  // Reject: never self, never an approved account, 404 unknown.
+  const self = await h.api('POST', `/api/officials/${meId}/reject`, {}, auth);
+  assert.equal(self.status, 400);
+  assert.ok(self.body.error && self.body.message);
+  assert.ok(await h.dbGet('SELECT id FROM users WHERE id=?', [meId]));
+  const approvedRej = await h.api('POST', `/api/officials/${okId}/reject`, {}, auth);
+  assert.equal(approvedRej.status, 400);
+  assert.ok(approvedRej.body.error && approvedRej.body.message);
+  assert.ok(await h.dbGet('SELECT id FROM users WHERE id=?', [okId]));
+  const unknown = await h.api('POST', '/api/officials/nope/reject', {}, auth);
+  assert.equal(unknown.status, 404);
+  assert.ok(unknown.body.error && unknown.body.message);
+  assert.equal((await h.api('POST', '/api/officials/nope/approve', {}, auth)).status, 404);
+
+  // Rejecting a pending registration deletes it.
+  const rej = await h.api('POST', `/api/officials/${pendId}/reject`, {}, auth);
+  assert.equal(rej.status, 200, rej.text);
+  assert.equal(await h.dbGet('SELECT id FROM users WHERE id=?', [pendId]), undefined);
+});
+
+test('dashboard officials routes refuse a mobile session', async () => {
+  const citizen = await h.citizenSession('dash.citizen@example.com');
+  const r = await h.api('GET', '/api/officials', undefined, { Authorization: `Bearer ${citizen.token}` });
+  assert.equal(r.status, 403);
+});

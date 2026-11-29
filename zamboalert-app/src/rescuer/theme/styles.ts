@@ -372,6 +372,7 @@ export const styles = StyleSheet.create({
   },
   victimCardMeta: {
     flexDirection: "column",
+    flexShrink: 1,
   },
   victimCardTitle: {
     fontSize: 12,
@@ -380,6 +381,7 @@ export const styles = StyleSheet.create({
   },
   victimCardSubRow: {
     flexDirection: "row",
+    flexWrap: "wrap",
     alignItems: "center",
     marginTop: 2,
   },
@@ -725,6 +727,77 @@ export const styles = StyleSheet.create({
   },
   disabledBtn: {
     opacity: 0.5,
+  },
+  // Assignment card (top of Pods view)
+  assignmentHeaderRow: {
+    flexDirection: "row",
+    justifyContent: "space-between",
+    alignItems: "center",
+    marginBottom: 8,
+  },
+  assignmentChip: {
+    paddingHorizontal: 10,
+    paddingVertical: 3,
+    borderRadius: 9999,
+  },
+  assignmentChipAssigned: {
+    backgroundColor: "#fef3c7",
+  },
+  assignmentChipAccepted: {
+    backgroundColor: "#dbeafe",
+  },
+  assignmentChipArrived: {
+    backgroundColor: "#dcfce7",
+  },
+  assignmentChipTextAssigned: {
+    color: "#b45309",
+  },
+  assignmentChipTextAccepted: {
+    color: "#1d4ed8",
+  },
+  assignmentChipTextArrived: {
+    color: "#15803d",
+  },
+  assignmentTitle: {
+    fontSize: 16,
+    fontWeight: "bold",
+    color: "#000000",
+  },
+  assignmentDetail: {
+    fontSize: 11,
+    color: "#6b7280",
+    marginTop: 4,
+  },
+  assignmentActions: {
+    flexDirection: "row",
+    gap: 8,
+    marginTop: 12,
+  },
+  assignmentBtn: {
+    minHeight: 44,
+  },
+  assignmentBtnOutline: {
+    flex: 1,
+    minHeight: 44,
+    borderRadius: 10,
+    borderWidth: 1,
+    borderColor: "#dc2626",
+    backgroundColor: "#ffffff",
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "center",
+    gap: 6,
+  },
+  assignmentBtnOutlineText: {
+    fontSize: 12,
+    fontWeight: "600",
+    color: "#dc2626",
+  },
+  assignmentOnSceneText: {
+    fontSize: 12,
+    color: "#15803d",
+    fontWeight: "600",
+    marginTop: 12,
   },
   // Pods View styles
   podsOverviewGrid: {

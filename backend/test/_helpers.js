@@ -13,7 +13,7 @@ const crypto = require('crypto');
 const ADMIN_KEY = 'test-admin-key';
 const GATEWAY_KEY = 'test-gateway-key';
 
-// Standard SHA-256 (used for SOS ids). Note: the app's own `sha256()` password
+// Standard SHA-256 (SOS owner keys, citizen short ids). Note: the app's own `sha256()` password
 // helper is a legacy custom implementation whose output differs, so tests that
 // seed users directly use a bcrypt hash instead (login accepts either).
 function sha256Hex(s) {
@@ -114,9 +114,66 @@ async function startApp(opts = {}) {
     return v.body.token;
   }
 
+  /** Citizen signup + email verification; returns { token, userId } of the mobile session. */
+  async function citizenSession(email, opts = {}) {
+    const password = opts.password || 'Citizen#123';
+    const r = await api('POST', '/api/auth/signup', {
+      firstName: opts.firstName || 'Cita', lastName: opts.lastName || 'Zen', email, password,
+      role: 'citizen', contactNumber: '09170000000',
+    });
+    if (r.status !== 200) throw new Error(`signup failed ${r.status} ${r.text}`);
+    const v = await api('POST', '/api/auth/verify-email', { email, code: lastCode(email) });
+    if (v.status !== 200 || !v.body.session) throw new Error(`verify failed ${v.status} ${v.text}`);
+    return { token: v.body.session.token, userId: v.body.user.id };
+  }
+
+  /** Approved official (register + verify + admin approve + 2FA); returns the dashboard JWT. */
+  async function approvedOfficialToken(email) {
+    const id = await registerOfficial(email);
+    await approveOfficial(id);
+    return officialToken(email);
+  }
+
+  /**
+   * Rescuer signup + ID documents + rescuers row; approved from the dashboard
+   * (needs an official JWT) and signed in unless opts.approve === false.
+   * Returns { rescuerId, token (null if not approved), userId }.
+   */
+  async function createRescuer(email, official, opts = {}) {
+    const password = 'Rescuer#123';
+    const firstName = opts.firstName || 'Res', lastName = opts.lastName || 'Cuer';
+    const s = await api('POST', '/api/auth/signup', {
+      firstName, lastName, email, password, role: 'rescuer', contactNumber: '0917',
+    });
+    if (s.status !== 200) throw new Error(`rescuer signup failed ${s.status} ${s.text}`);
+    const { docUploadToken } = s.body;
+    const d = await api('POST', '/api/auth/rescuer-verify', {
+      email, idType: 'Barangay ID', idNumber: opts.idNumber || 'B-1', idFrontUri: 'data:f', idBackUri: 'data:b', docUploadToken,
+    });
+    if (d.status !== 200) throw new Error(`rescuer docs failed ${d.status} ${d.text}`);
+    const reg = await api('POST', '/api/rescuers/register', {
+      email, first_name: firstName, last_name: lastName, phone_number: '0917', id_type: 'Barangay ID',
+      id_number: opts.idNumber || 'B-1', docUploadToken,
+    });
+    if (reg.status !== 201) throw new Error(`rescuer register failed ${reg.status} ${reg.text}`);
+    const rescuerId = reg.body.rescuerId;
+    const user = await dbGet('SELECT id FROM users WHERE email=?', [email.toLowerCase()]);
+    if (opts.approve === false) return { rescuerId, token: null, userId: user.id };
+
+    const auth = { Authorization: `Bearer ${official}` };
+    const v = await api('POST', `/api/rescuers/verify/${rescuerId}`, {}, auth);
+    if (v.status !== 200) throw new Error(`rescuer approve failed ${v.status} ${v.text}`);
+    const ve = await api('POST', '/api/auth/verify-email', { email, code: lastCode(email) });
+    if (ve.status !== 200) throw new Error(`rescuer verify-email failed ${ve.status} ${ve.text}`);
+    const login = await api('POST', '/api/auth/login', { email, password, role: 'rescuer' });
+    if (login.status !== 200) throw new Error(`rescuer login failed ${login.status} ${login.text}`);
+    return { rescuerId, token: login.body.session.token, userId: user.id };
+  }
+
   return {
     app, api, close, dbGet, dbRun, lastCode, admin,
     signupCitizen, registerOfficial, approveOfficial, officialToken,
+    citizenSession, approvedOfficialToken, createRescuer,
   };
 }
 

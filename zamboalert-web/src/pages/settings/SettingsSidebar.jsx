@@ -1,7 +1,7 @@
-import { Activity, LogOut, MapPin, Settings, Shield, Sliders, User } from "lucide-react";
+import { Activity, LogOut, MapPin, Settings, Shield, Sliders, User, UserCheck } from "lucide-react";
 import { SETTINGS_TABS, getInitials } from "./settingsUtils";
 
-export default function SettingsSidebar({ profile, activeTab, setActiveTab, handleLogout }) {
+export default function SettingsSidebar({ profile, activeTab, setActiveTab, handleLogout, badges = {} }) {
   return (
     <aside className="w-full md:w-64 flex-shrink-0 flex flex-col gap-4">
       <div className="bg-white rounded-xl border border-slate-200/60 p-4 shadow-sm">
@@ -23,10 +23,12 @@ export default function SettingsSidebar({ profile, activeTab, setActiveTab, hand
               account: User,
               activity: Activity,
               rescuers: Shield,
+              officials: UserCheck,
               location: MapPin,
             };
             const Icon = iconMap[tab.id] || User;
             const isActive = activeTab === tab.id;
+            const badgeCount = Number(badges[tab.id] ?? 0);
 
             return (
               <button
@@ -40,7 +42,12 @@ export default function SettingsSidebar({ profile, activeTab, setActiveTab, hand
                 }`}
               >
                 <Icon size={14} className={isActive ? "text-red-600" : "text-slate-500"} />
-                <span>{tab.label}</span>
+                <span className="md:flex-1 md:text-left">{tab.label}</span>
+                {badgeCount > 0 && (
+                  <span className="px-2 py-0.5 rounded-full text-[10px] font-mono font-black whitespace-nowrap bg-red-600 text-white">
+                    {badgeCount}
+                  </span>
+                )}
               </button>
             );
           })}

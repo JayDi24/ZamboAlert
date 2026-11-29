@@ -21,16 +21,42 @@ export interface PodTelemetry {
   receivedAt: string;
 }
 
+export type CitizenSosStatus = 'active' | 'assigned' | 'accepted' | 'arrived' | 'resolved' | 'cancelled';
+
 export interface CitizenSosReport {
   id: string;
-  clientId: string;
   name: string;
   // null when the phone had no GPS fix ("location unavailable")
   lat: number | null;
   lng: number | null;
   disasterType: string;
-  status: string;
+  status: CitizenSosStatus | string;
+  createdAt: string;
+  lastSeenAt: string;
+  /** Same value as lastSeenAt; kept for older callers. */
   receivedAt: string;
+  /** true when the phone has not checked in for over 10 minutes. */
+  stale: boolean;
+  assignedRescuerId: number | null;
+  assignedRescuerName: string | null;
+  assignedAt: string | null;
+  acceptedAt: string | null;
+  arrivedAt: string | null;
+  resolvedAt: string | null;
+}
+
+/** Thrown by the telemetry reads when the backend rejects the session token (401/403). */
+export class TelemetryAuthError extends Error {
+  status: number;
+  constructor(status: number) {
+    super(`Telemetry request was not authorized (${status}).`);
+    this.name = 'TelemetryAuthError';
+    this.status = status;
+  }
+}
+
+function authHeaders(token: string): Record<string, string> {
+  return { Accept: 'application/json', Authorization: `Bearer ${token}` };
 }
 
 function isPodTelemetry(value: unknown): value is PodTelemetry {
@@ -57,10 +83,14 @@ function isPodTelemetry(value: unknown): value is PodTelemetry {
   );
 }
 
-export async function fetchPodTelemetry(): Promise<PodTelemetry[]> {
+/** GET /api/telemetry (requires a rescuer or official token). Throws TelemetryAuthError on 401/403. */
+export async function fetchPodTelemetry(token: string): Promise<PodTelemetry[]> {
   const response = await fetch(`${API_BASE_URL}/api/telemetry`, {
-    headers: { Accept: 'application/json' },
+    headers: authHeaders(token),
   });
+  if (response.status === 401 || response.status === 403) {
+    throw new TelemetryAuthError(response.status);
+  }
   if (!response.ok) {
     throw new Error(`Gateway telemetry request failed (${response.status}).`);
   }
@@ -72,19 +102,31 @@ export async function fetchPodTelemetry(): Promise<PodTelemetry[]> {
   return payload;
 }
 
-export async function fetchCitizenSos(): Promise<CitizenSosReport[]> {
+/**
+ * GET /api/sos (requires a rescuer or official token).
+ * Throws TelemetryAuthError on 401/403; any other failure returns [].
+ */
+export async function fetchCitizenSos(token: string): Promise<CitizenSosReport[]> {
+  let response: Response;
   try {
-    const response = await fetch(`${API_BASE_URL}/api/sos`, {
-      headers: { Accept: 'application/json' },
+    response = await fetch(`${API_BASE_URL}/api/sos`, {
+      headers: authHeaders(token),
     });
-    if (!response.ok) return [];
+  } catch (error) {
+    console.warn('Failed to fetch citizen SOS reports', error);
+    return [];
+  }
+  if (response.status === 401 || response.status === 403) {
+    throw new TelemetryAuthError(response.status);
+  }
+  if (!response.ok) return [];
 
+  try {
     const payload: unknown = await response.json();
     if (!Array.isArray(payload)) return [];
     return payload as CitizenSosReport[];
   } catch (error) {
-    console.error('Failed to fetch citizen SOS reports', error);
+    console.warn('Citizen SOS response was not valid JSON', error);
     return [];
   }
 }
-

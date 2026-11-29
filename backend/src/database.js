@@ -15,10 +15,10 @@
  *  - manpower_alerts  (worst-case disaster scenario alerts)
  *  - manpower_transfers (cross-barangay mutual aid)
  *  - manpower_escalations (external agency escalations)
+ *  - citizen_sos      (citizen phone GPS SOS and its dispatch progress)
  *
  * In-memory structures (NOT persisted — reset on restart):
  *  - podTelemetry[]   (LoRa gateway hardware pods — 90s TTL)
- *  - citizenSos[]     (citizen phone GPS SOS — 10min TTL)
  */
 
 const sqlite3 = require('sqlite3');
@@ -128,6 +128,48 @@ function createTables() {
 
     // Alter table to add any missing columns for existing installs
     db.run('ALTER TABLE rescuers ADD COLUMN location_updated_at TEXT', () => {});
+
+    // Dispatch progress reported by the rescuer app (assigned -> accepted ->
+    // arrived). NULL while the rescuer has no assignment.
+    const rescuerAssignmentCols = [
+      'assignment_status TEXT',
+      'assigned_at TEXT',
+      'assignment_accepted_at TEXT',
+      'assignment_arrived_at TEXT',
+    ];
+    rescuerAssignmentCols.forEach(def => {
+      db.run(`ALTER TABLE rescuers ADD COLUMN ${def}`, () => {});
+    });
+
+    // ── Citizen phone SOS ─────────────────────────────────────────────────────
+    // Persisted so a backend restart does not drop active SOS signals. The
+    // phone proves ownership of its row with an ownerKey; only its sha256 is
+    // stored. assigned_rescuer_id is rescuers.id. Timestamps are ISO strings,
+    // so they compare correctly as text.
+    db.run(`
+      CREATE TABLE IF NOT EXISTS citizen_sos (
+        id TEXT PRIMARY KEY,
+        client_id TEXT,
+        user_id TEXT,
+        owner_key_hash TEXT,
+        name TEXT,
+        lat REAL,
+        lng REAL,
+        disaster_type TEXT,
+        status TEXT NOT NULL DEFAULT 'active',
+        created_at TEXT,
+        last_seen_at TEXT,
+        assigned_rescuer_id INTEGER,
+        assigned_at TEXT,
+        accepted_at TEXT,
+        arrived_at TEXT,
+        resolved_at TEXT,
+        resolved_by TEXT,
+        cancelled_at TEXT
+      )
+    `);
+    db.run('CREATE INDEX IF NOT EXISTS idx_citizen_sos_status ON citizen_sos(status)');
+    db.run('CREATE INDEX IF NOT EXISTS idx_citizen_sos_user ON citizen_sos(user_id)');
 
     // ── Casualty / Victim logs ────────────────────────────────────────────────
     db.run(`
@@ -317,8 +359,8 @@ function createTables() {
   });
 }
 
-// ── In-memory live data stores (reset on restart, no persistence needed) ──────
+// ── In-memory live data store (reset on restart, no persistence needed) ───────
+// Citizen phone SOS lives in the citizen_sos table instead.
 const podTelemetry = [];   // LoRa hardware pods
-const citizenSos = [];     // Citizen phone GPS SOS beacons
 
-module.exports = { db, ready, podTelemetry, citizenSos };
+module.exports = { db, ready, podTelemetry };

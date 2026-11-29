@@ -10,7 +10,8 @@
  *   - Web dashboard (barangay_official): bcrypt password, JWT + 2FA flow
  *
  * Database: SQLite (backend/src/zamboalert.db)
- * Live telemetry: in-memory arrays in database.js (reset on restart)
+ * Live telemetry: hardware pods in an in-memory array in database.js (reset on
+ * restart); citizen phone SOS in the citizen_sos table (survives restarts)
  */
 
 const express = require('express');
@@ -21,7 +22,7 @@ const bcrypt = require('bcryptjs');
 const jwt = require('jsonwebtoken');
 require('dotenv').config();
 
-const { db, ready: dbReady, podTelemetry, citizenSos } = require('./database');
+const { db, ready: dbReady, podTelemetry } = require('./database');
 
 const app = express();
 const PORT = Number(process.env.PORT || 3000);
@@ -42,8 +43,11 @@ const LOCKOUT_MS               = 15 * 60 * 1000;   // 15 min
 const MAX_CODE_ATTEMPTS        = 5;   // wrong guesses per email/2FA/reset code
 const MAX_LOGIN_FAILURES       = 5;   // wrong passwords before lockout
 const MAX_2FA_RESENDS          = 3;   // resends per password-verified 2FA challenge
+// Citizen SOS: no heartbeat for 10 min = stale (no virtual pod on the map).
 const CITIZEN_SOS_TTL_MS       = 10 * 60 * 1000;   // 10 min
-const POD_TTL_MS               = 90 * 1000;         // 90 s
+const CITIZEN_SOS_LIST_MS      = 24 * 60 * 60 * 1000; // 24 h: open SOS stay in GET /api/sos
+const CITIZEN_SOS_RESOLVED_MS  = 60 * 60 * 1000;   // 60 min: resolved SOS stay in GET /api/sos
+const POD_TTL_MS              = 90 * 1000;         // 90 s
 const DISASTER_TYPES = new Set(['earthquake', 'flood', 'landslide']);
 
 // ── Middleware ────────────────────────────────────────────────────────────────
@@ -150,6 +154,7 @@ function lockoutMessage(lockoutUntil) {
 }
 
 const OFFICIAL_PENDING_MSG = 'Your barangay official account is waiting for approval by an administrator.';
+const RESCUER_PENDING_MSG = 'Your rescuer account is pending verification by the admin dashboard.';
 
 /** True only for an official explicitly marked unapproved (0); NULL/legacy rows count as approved. */
 function isOfficialPending(user) {
@@ -377,6 +382,69 @@ async function requireRescuer(req, res, next) {
   next();
 }
 
+// ── Middleware: Citizen mobile session guard ──────────────────────────────────
+// Requires the mobile session JWT of a citizen whose account still exists.
+// Sending an SOS needs a real account so the dashboard sees a real name and a
+// deleted account cannot keep raising alerts. Sets req.mobileUser and
+// req.citizenAccount (first/last name for the SOS).
+async function requireCitizen(req, res, next) {
+  const match = /^Bearer\s+(\S+)$/i.exec(req.get('Authorization') || '');
+  if (!match) {
+    return res.status(401).json({ message: 'Sign in required.' });
+  }
+  let payload;
+  try {
+    payload = jwt.verify(match[1], JWT_SECRET);
+  } catch (e) {
+    const message = e.name === 'TokenExpiredError' ? 'Session expired. Please sign in again.' : 'Invalid session. Please sign in again.';
+    return res.status(401).json({ message });
+  }
+  if (payload.kind !== 'mobile' || payload.role !== 'citizen') {
+    return res.status(401).json({ message: 'Citizen session required.' });
+  }
+  let account;
+  try {
+    account = await dbGet("SELECT id, first_name, last_name FROM users WHERE id=? AND role='citizen'", [String(payload.userId)]);
+  } catch (e) {
+    return res.status(500).json({ message: 'Database error.' });
+  }
+  if (!account) {
+    return res.status(401).json({ message: 'This account was removed. Please sign in again.' });
+  }
+  req.mobileUser = payload;
+  req.citizenAccount = account;
+  next();
+}
+
+// GET /api/citizens/me/session — the citizen app calls this after restoring a
+// saved login, to find out that the token or account is no longer valid
+// (requireCitizen answers 401), so it can ask the user to sign in again.
+app.get('/api/citizens/me/session', requireCitizen, (req, res) => {
+  res.json({ active: true });
+});
+
+// ── Middleware: Live data reader guard ────────────────────────────────────────
+// Live SOS positions are personal data, so only the dashboard (official JWT)
+// and approved rescuers may read them. The token is decoded once here to pick
+// the right guard; that guard then applies its own full checks.
+function requireReader(req, res, next) {
+  const match = /^Bearer\s+(\S+)$/i.exec(req.get('Authorization') || '');
+  if (!match) {
+    return res.status(401).json({ error: 'Sign in required.', message: 'Sign in required.' });
+  }
+  let payload;
+  try {
+    payload = jwt.verify(match[1], JWT_SECRET);
+  } catch (e) {
+    const message = e.name === 'TokenExpiredError' ? 'Session expired. Please sign in again.' : 'Invalid session. Please sign in again.';
+    return res.status(401).json({ error: message, message });
+  }
+  if (payload.kind === 'mobile' && payload.role === 'rescuer') return requireRescuer(req, res, next);
+  if (payload.kind !== 'mobile' && DASHBOARD_ROLES.has(payload.role)) return requireOfficial(req, res, next);
+  const message = 'This account cannot view live SOS data.';
+  return res.status(403).json({ error: message, message });
+}
+
 // ── Health check ──────────────────────────────────────────────────────────────
 app.get('/health', (req, res) => {
   res.status(200).json({ status: 'ok', uptime: process.uptime(), timestamp: new Date().toISOString() });
@@ -435,15 +503,22 @@ app.post('/api/telemetry', (req, res) => {
   return res.status(202).json({ message: 'Telemetry received.', nodeId });
 });
 
-app.get('/api/telemetry', (req, res) => {
-  const podCutoff     = Date.now() - POD_TTL_MS;
-  const citizenCutoff = Date.now() - CITIZEN_SOS_TTL_MS;
-  const active = podTelemetry
-    .filter(r => {
-      const t = Date.parse(r.receivedAt);
-      if (!Number.isFinite(t)) return false;
-      return t >= (r.gatewayId === 'CITIZEN-APP-GATEWAY' ? citizenCutoff : podCutoff);
-    })
+// Hardware pods come from the in-memory podTelemetry store; phone SOS shows up
+// as virtual "CITIZEN-APP-GATEWAY" pods built on the fly from citizen_sos, so
+// a backend restart does not drop them from the map.
+app.get('/api/telemetry', requireReader, async (req, res) => {
+  const podCutoff = Date.now() - POD_TTL_MS;
+  const pods = podTelemetry.filter(r => {
+    const t = Date.parse(r.receivedAt);
+    return Number.isFinite(t) && t >= podCutoff;
+  });
+  let virtualPods;
+  try {
+    virtualPods = await citizenVirtualPods();
+  } catch (e) {
+    return res.status(500).json({ message: 'Database error.' });
+  }
+  const active = pods.concat(virtualPods)
     .sort((a, b) => Date.parse(b.receivedAt) - Date.parse(a.receivedAt));
   return res.json(active);
 });
@@ -451,74 +526,317 @@ app.get('/api/telemetry', (req, res) => {
 // ══════════════════════════════════════════════════════════════════════════════
 // SECTION 2: Citizen Phone GPS SOS
 // ══════════════════════════════════════════════════════════════════════════════
+// Stored in the citizen_sos table. The phone creates an SOS with its citizen
+// session, gets an ownerKey back once, and sends that key (X-SOS-Key) with every
+// heartbeat / cancel / status poll. Officials and rescuers read the list.
 
-app.post('/api/sos', (req, res) => {
-  const body = req.body || {};
-  const clientId = typeof body.clientId === 'string' ? body.clientId.trim().slice(0, 64) : '';
-  const name = typeof body.name === 'string' ? body.name.trim().slice(0, 80) : 'Citizen';
-  const disasterType = typeof body.disasterType === 'string' ? body.disasterType.trim().toLowerCase() : '';
-  // lat and lng both null/omitted = "no location". If either is given, both must be valid.
+// "Open" = still needs help (a rescuer may already be on the way). Closed rows
+// (resolved / cancelled) never reopen.
+const OPEN_SOS_STATUSES = new Set(['active', 'assigned', 'accepted', 'arrived']);
+// Same statuses as an SQL list (constant text, never user input).
+const OPEN_SOS_SQL = "('active','assigned','accepted','arrived')";
+
+// SOS row plus the name of its assigned rescuer (LEFT JOIN: null when none or deleted).
+const SOS_WITH_RESCUER_SQL = `
+  SELECT s.*, r.first_name AS rescuer_first_name, r.last_name AS rescuer_last_name
+  FROM citizen_sos s LEFT JOIN rescuers r ON r.id = s.assigned_rescuer_id`;
+
+// "Release a rescuer": free for a new dispatch, no target, no progress.
+const RELEASE_RESCUER_SET = `status='available', assigned_target_type=NULL, assigned_target_id=NULL,
+  assigned_target_name=NULL, assignment_status=NULL, assigned_at=NULL,
+  assignment_accepted_at=NULL, assignment_arrived_at=NULL`;
+
+/** Standard sha256 hex of an ownerKey (not the legacy password `sha256()` above). */
+function ownerKeyHash(key) {
+  return crypto.createHash('sha256').update(key).digest('hex');
+}
+
+/**
+ * lat and lng both null/omitted = "no location" ({lat:null, lng:null}).
+ * If either is given, both must be valid numbers; otherwise returns null.
+ */
+function parseSosLocation(body) {
   const latGiven = body.lat !== undefined && body.lat !== null;
   const lngGiven = body.lng !== undefined && body.lng !== null;
-  const hasLocation = latGiven || lngGiven;
-  if (!clientId || !DISASTER_TYPES.has(disasterType) ||
-      (hasLocation && (!validNumber(body.lat, -90, 90) || !validNumber(body.lng, -180, 180)))) {
+  if (!latGiven && !lngGiven) return { lat: null, lng: null };
+  if (!validNumber(body.lat, -90, 90) || !validNumber(body.lng, -180, 180)) return null;
+  return { lat: body.lat, lng: body.lng };
+}
+
+function sosRescuerName(row) {
+  const name = `${row.rescuer_first_name || ''} ${row.rescuer_last_name || ''}`.trim();
+  return name || null;
+}
+
+/** What the citizen's phone sees about its own SOS. */
+function sosStatusObject(row) {
+  return {
+    id: row.id,
+    status: row.status,
+    rescuerName: sosRescuerName(row),
+    assignedAt: row.assigned_at || null,
+    acceptedAt: row.accepted_at || null,
+    arrivedAt: row.arrived_at || null,
+    resolvedAt: row.resolved_at || null,
+    cancelledAt: row.cancelled_at || null,
+  };
+}
+
+/** What officials and rescuers see. Never includes client_id or the owner key hash. */
+function sosListItem(row, now) {
+  const seen = Date.parse(row.last_seen_at);
+  return {
+    id: row.id,
+    name: row.name,
+    lat: row.lat,
+    lng: row.lng,
+    disasterType: row.disaster_type,
+    status: row.status,
+    createdAt: row.created_at,
+    lastSeenAt: row.last_seen_at,
+    receivedAt: row.last_seen_at,
+    stale: !Number.isFinite(seen) || seen < now - CITIZEN_SOS_TTL_MS,
+    assignedRescuerId: row.assigned_rescuer_id ?? null,
+    assignedRescuerName: sosRescuerName(row),
+    assignedAt: row.assigned_at || null,
+    acceptedAt: row.accepted_at || null,
+    arrivedAt: row.arrived_at || null,
+    resolvedAt: row.resolved_at || null,
+  };
+}
+
+/** Virtual map pods for open SOS that have a location and a heartbeat in the last 10 min. */
+async function citizenVirtualPods() {
+  const cutoff = new Date(Date.now() - CITIZEN_SOS_TTL_MS).toISOString();
+  const rows = await dbAll(
+    `SELECT client_id, lat, lng, last_seen_at FROM citizen_sos
+     WHERE status IN ${OPEN_SOS_SQL} AND lat IS NOT NULL AND lng IS NOT NULL AND last_seen_at >= ?`,
+    [cutoff]
+  );
+  return rows.map(r => ({
+    nodeId: virtualPodNodeId(r.client_id || ''), gatewayId: 'CITIZEN-APP-GATEWAY',
+    seq: 1, msgType: 1, fix: true, lat: r.lat, lng: r.lng,
+    gatewayLat: r.lat, gatewayLng: r.lng, sats: 12, bleVictims: 1,
+    nearestRssi: -45, nearestVictimId: sosShortId(r.client_id || ''),
+    victimStatus: 3, hopCount: 0, uptime: 60, loraRssi: -50, loraSnr: 9.0,
+    receivedAt: r.last_seen_at,
+  }));
+}
+
+/**
+ * Release the rescuer assigned to this SOS, but only while that rescuer is still
+ * on it — they may already have been dispatched somewhere else.
+ */
+function releaseRescuerFromSos(sos) {
+  if (sos.assigned_rescuer_id === null || sos.assigned_rescuer_id === undefined) return Promise.resolve();
+  return dbRun(
+    `UPDATE rescuers SET ${RELEASE_RESCUER_SET}
+     WHERE id=? AND assigned_target_type='alert' AND assigned_target_id=?`,
+    [sos.assigned_rescuer_id, sos.id]
+  );
+}
+
+/**
+ * Put an SOS back in the queue (active, no rescuer) when its rescuer is recalled
+ * or sent elsewhere. Only if it is still open and still assigned to that rescuer.
+ */
+const SOS_BACK_TO_QUEUE_SET = "status='active', assigned_rescuer_id=NULL, assigned_at=NULL, accepted_at=NULL, arrived_at=NULL";
+function returnSosToQueue(sosId, rescuerId) {
+  return dbRun(
+    `UPDATE citizen_sos SET ${SOS_BACK_TO_QUEUE_SET}
+     WHERE id=? AND assigned_rescuer_id=? AND status IN ('assigned','accepted','arrived')`,
+    [sosId, rescuerId]
+  );
+}
+
+/**
+ * Put every open SOS assigned to this rescuer back in the queue — used when the
+ * rescuer is deleted or loses approval and can no longer respond.
+ */
+function returnRescuerSosToQueue(rescuerId) {
+  return dbRun(
+    `UPDATE citizen_sos SET ${SOS_BACK_TO_QUEUE_SET}
+     WHERE assigned_rescuer_id=? AND status IN ('assigned','accepted','arrived')`,
+    [rescuerId]
+  );
+}
+
+function getSosWithRescuer(id) {
+  return dbGet(`${SOS_WITH_RESCUER_SQL} WHERE s.id=?`, [id]);
+}
+
+/**
+ * Load SOS :id and check its X-SOS-Key. On failure answers 404 / 403 and
+ * returns null. The key is compared as a constant-time sha256 digest match.
+ */
+async function loadOwnedSos(req, res) {
+  const row = await getSosWithRescuer(String(req.params.id));
+  if (!row) {
+    res.status(404).json({ message: 'SOS not found.' });
+    return null;
+  }
+  const key = req.get('X-SOS-Key') || '';
+  if (!key || !hashesEqual(row.owner_key_hash, ownerKeyHash(key))) {
+    res.status(403).json({ message: 'This SOS was sent from another device.' });
+    return null;
+  }
+  return row;
+}
+
+// POST /api/sos — citizen raises an SOS. The name comes from the account, not
+// the body, so the dashboard shows who really sent it.
+app.post('/api/sos', requireCitizen, async (req, res) => {
+  const body = req.body || {};
+  const clientId = typeof body.clientId === 'string' ? body.clientId.trim().slice(0, 64) : '';
+  const disasterType = typeof body.disasterType === 'string' ? body.disasterType.trim().toLowerCase() : '';
+  const loc = parseSosLocation(body);
+  if (!clientId || !DISASTER_TYPES.has(disasterType) || !loc) {
     return res.status(400).json({ message: 'Invalid citizen SOS payload.' });
   }
-  const lat = hasLocation ? body.lat : null;
-  const lng = hasLocation ? body.lng : null;
-  const shortId = sosShortId(clientId);
-  const receivedAt = new Date().toISOString();
-  const report = {
-    id: `SOS-${shortId}`, clientId,
-    name: name || 'Citizen', lat, lng,
-    disasterType, status: 'active', receivedAt,
-  };
-  const idx = citizenSos.findIndex(s => s.clientId === clientId);
-  if (idx === -1) citizenSos.push(report); else citizenSos[idx] = report;
+  const acct = req.citizenAccount;
+  const userId = String(acct.id);
+  const name = `${acct.first_name || ''} ${acct.last_name || ''}`.trim().slice(0, 80) || 'Citizen';
+  const now = new Date().toISOString();
+  const ownerKey = crypto.randomBytes(32).toString('hex');
+  try {
+    // One open SOS per account: a new one (e.g. the app was reinstalled and lost
+    // its ownerKey) replaces the earlier ones and frees their rescuers. Cancel
+    // first, then insert, so a race leaves two open rows rather than none.
+    const earlier = await dbAll(
+      `SELECT id, assigned_rescuer_id FROM citizen_sos WHERE user_id=? AND status IN ${OPEN_SOS_SQL}`, [userId]);
+    for (const old of earlier) {
+      const r = await dbRun(
+        `UPDATE citizen_sos SET status='cancelled', cancelled_at=? WHERE id=? AND status IN ${OPEN_SOS_SQL}`, [now, old.id]);
+      if (r.changes) await releaseRescuerFromSos(old);
+    }
 
-  // Mirror to podTelemetry as a virtual "CITIZEN-APP-GATEWAY" pod — only when
-  // the phone has a location. Without one, drop any earlier virtual pod so the
-  // map does not show a stale position.
-  const virtualNodeId = virtualPodNodeId(clientId);
-  const pidx = podTelemetry.findIndex(p => p.nodeId === virtualNodeId);
-  if (!hasLocation) {
-    if (pidx !== -1 && podTelemetry[pidx].gatewayId === 'CITIZEN-APP-GATEWAY') podTelemetry.splice(pidx, 1);
-    return res.status(202).json({ message: 'Citizen SOS received.', id: report.id, clientId, virtualNodeId: null });
+    // Random id (not derived from clientId, so it cannot be guessed); retry on
+    // the rare primary-key collision.
+    let id;
+    for (let attempt = 0; ; attempt++) {
+      id = `SOS-${crypto.randomBytes(4).toString('hex').toUpperCase()}`;
+      try {
+        await dbRun(
+          `INSERT INTO citizen_sos (id, client_id, user_id, owner_key_hash, name, lat, lng, disaster_type, status, created_at, last_seen_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'active', ?, ?)`,
+          [id, clientId, userId, ownerKeyHash(ownerKey), name, loc.lat, loc.lng, disasterType, now, now]
+        );
+        break;
+      } catch (e) {
+        if (attempt < 4 && /UNIQUE|PRIMARY KEY/i.test(e.message)) continue;
+        throw e;
+      }
+    }
+    return res.status(201).json({ id, ownerKey, status: 'active', message: 'Citizen SOS received.' });
+  } catch (e) {
+    return res.status(500).json({ message: 'Could not save the SOS.' });
   }
-  const virtualPod = {
-    nodeId: virtualNodeId, gatewayId: 'CITIZEN-APP-GATEWAY',
-    seq: 1, msgType: 1, fix: true, lat, lng,
-    gatewayLat: lat, gatewayLng: lng, sats: 12, bleVictims: 1,
-    nearestRssi: -45, nearestVictimId: shortId,
-    victimStatus: 3, hopCount: 0, uptime: 60, loraRssi: -50, loraSnr: 9.0,
-    receivedAt,
-  };
-  if (pidx === -1) podTelemetry.push(virtualPod); else podTelemetry[pidx] = virtualPod;
-
-  return res.status(202).json({ message: 'Citizen SOS received.', id: report.id, clientId, virtualNodeId });
 });
 
-app.get('/api/sos', (req, res) => {
-  const cutoff = Date.now() - CITIZEN_SOS_TTL_MS;
-  const active = citizenSos
-    .filter(r => r.status === 'active' && Number.isFinite(Date.parse(r.receivedAt)) && Date.parse(r.receivedAt) >= cutoff)
-    .sort((a, b) => Date.parse(b.receivedAt) - Date.parse(a.receivedAt));
-  return res.json(active);
+// PUT /api/sos/:id — heartbeat from the phone (location + still alive).
+// A resolved / cancelled SOS answers 409 with its status and is never reopened.
+app.put('/api/sos/:id', async (req, res) => {
+  try {
+    const row = await loadOwnedSos(req, res);
+    if (!row) return;
+    if (!OPEN_SOS_STATUSES.has(row.status)) return res.status(409).json(sosStatusObject(row));
+
+    const body = req.body || {};
+    const loc = parseSosLocation(body);
+    let disasterType = row.disaster_type;
+    let validType = true;
+    if (body.disasterType !== undefined && body.disasterType !== null) {
+      disasterType = typeof body.disasterType === 'string' ? body.disasterType.trim().toLowerCase() : '';
+      validType = DISASTER_TYPES.has(disasterType);
+    }
+    if (!loc || !validType) return res.status(400).json({ message: 'Invalid citizen SOS payload.' });
+
+    // The status condition keeps a heartbeat that races a resolve from touching a closed row.
+    const r = await dbRun(
+      `UPDATE citizen_sos SET lat=?, lng=?, disaster_type=?, last_seen_at=? WHERE id=? AND status IN ${OPEN_SOS_SQL}`,
+      [loc.lat, loc.lng, disasterType, new Date().toISOString(), row.id]
+    );
+    const fresh = await getSosWithRescuer(row.id);
+    return res.status(r.changes ? 200 : 409).json(sosStatusObject(fresh));
+  } catch (e) {
+    return res.status(500).json({ message: 'Database error.' });
+  }
 });
 
-app.delete('/api/sos', (req, res) => {
-  const body = req.body || {};
-  const clientId = (typeof body.clientId === 'string' && body.clientId.trim()) ||
-    (typeof req.query.clientId === 'string' && req.query.clientId.trim()) || '';
-  if (!clientId) return res.status(400).json({ message: 'clientId is required.' });
+// DELETE /api/sos/:id — the citizen cancels. Frees the assigned rescuer.
+// Idempotent: an already closed SOS just returns its status.
+app.delete('/api/sos/:id', async (req, res) => {
+  try {
+    const row = await loadOwnedSos(req, res);
+    if (!row) return;
+    if (OPEN_SOS_STATUSES.has(row.status)) {
+      const r = await dbRun(
+        `UPDATE citizen_sos SET status='cancelled', cancelled_at=? WHERE id=? AND status IN ${OPEN_SOS_SQL}`,
+        [new Date().toISOString(), row.id]
+      );
+      if (r.changes) await releaseRescuerFromSos(row);
+    }
+    return res.json(sosStatusObject(await getSosWithRescuer(row.id)));
+  } catch (e) {
+    return res.status(500).json({ message: 'Database error.' });
+  }
+});
 
-  const before = citizenSos.length;
-  citizenSos.splice(0, citizenSos.length, ...citizenSos.filter(s => s.clientId !== clientId));
-  const virtualNodeId = virtualPodNodeId(clientId);
-  podTelemetry.splice(0, podTelemetry.length, ...podTelemetry.filter(p => p.nodeId !== virtualNodeId));
+// GET /api/sos/:id/status — the phone polls this to show dispatch progress.
+app.get('/api/sos/:id/status', async (req, res) => {
+  try {
+    const row = await loadOwnedSos(req, res);
+    if (!row) return;
+    return res.json(sosStatusObject(row));
+  } catch (e) {
+    return res.status(500).json({ message: 'Database error.' });
+  }
+});
 
-  return res.status(200).json({ message: 'Citizen SOS cleared.', clientId });
+// GET /api/sos — officials and rescuers: open SOS heard from in the last 24 h
+// (older than 10 min = stale) plus SOS resolved in the last 60 min. Newest first.
+app.get('/api/sos', requireReader, async (req, res) => {
+  const now = Date.now();
+  const openCutoff = new Date(now - CITIZEN_SOS_LIST_MS).toISOString();
+  const resolvedCutoff = new Date(now - CITIZEN_SOS_RESOLVED_MS).toISOString();
+  try {
+    const rows = await dbAll(
+      `${SOS_WITH_RESCUER_SQL}
+       WHERE (s.status IN ${OPEN_SOS_SQL} AND s.last_seen_at >= ?)
+          OR (s.status = 'resolved' AND s.resolved_at >= ?)
+       ORDER BY s.created_at DESC, s.rowid DESC`,
+      [openCutoff, resolvedCutoff]
+    );
+    return res.json(rows.map(r => sosListItem(r, now)));
+  } catch (e) {
+    return res.status(500).json({ message: 'Database query error' });
+  }
+});
+
+// POST /api/sos/:id/resolve — an official closes the SOS. Frees the rescuer if
+// still assigned to it. Idempotent if already resolved; a cancelled SOS is 409.
+app.post('/api/sos/:id/resolve', requireOfficial, async (req, res) => {
+  const id = String(req.params.id);
+  try {
+    const row = await dbGet('SELECT id, status, assigned_rescuer_id FROM citizen_sos WHERE id=?', [id]);
+    if (!row) return res.status(404).json({ message: 'SOS not found.' });
+    if (OPEN_SOS_STATUSES.has(row.status)) {
+      const r = await dbRun(
+        `UPDATE citizen_sos SET status='resolved', resolved_at=?, resolved_by=? WHERE id=? AND status IN ${OPEN_SOS_SQL}`,
+        [new Date().toISOString(), req.official.email || req.official.sub || null, id]
+      );
+      if (r.changes) {
+        await releaseRescuerFromSos(row);
+        return res.json({ id, status: 'resolved' });
+      }
+      // Closed by someone else in the meantime: answer for the status it has now.
+      row.status = (await dbGet('SELECT status FROM citizen_sos WHERE id=?', [id])).status;
+    }
+    if (row.status === 'resolved') return res.json({ id, status: 'resolved' });
+    return res.status(409).json({ message: 'This SOS was cancelled by the citizen.', id, status: row.status });
+  } catch (e) {
+    return res.status(500).json({ message: 'Database error.' });
+  }
 });
 
 // ══════════════════════════════════════════════════════════════════════════════
@@ -758,7 +1076,7 @@ app.post('/api/auth/resend-code', async (req, res) => {
     const isMfa = type === 'mfa';
     // A rescuer's email code is only sent after admin approval.
     if (!isMfa && user.role === 'rescuer' && user.is_rescuer_verified !== 1) {
-      const msg = 'Your rescuer account is pending verification by the admin dashboard.';
+      const msg = RESCUER_PENDING_MSG;
       return res.status(403).json({ error: msg, message: msg });
     }
     const code = generateCode();
@@ -822,13 +1140,6 @@ app.post('/api/auth/login', async (req, res) => {
           message: `This account is registered as a ${user.role}, not a ${role}.`,
         });
       }
-      if (user.role === 'rescuer' && user.is_rescuer_verified === 0) {
-        return res.status(403).json({
-          error: 'Your rescuer account is pending verification by the admin dashboard.',
-          message: 'Your rescuer account is pending verification by the admin dashboard.',
-        });
-      }
-
       // Password verification: try SHA-256 first (mobile), then bcrypt (web dashboard)
       const sha256Match = user.password_hash === sha256(password);
       let bcryptMatch = false;
@@ -855,6 +1166,34 @@ app.post('/api/auth/login', async (req, res) => {
           return res.status(500).json({ error: 'Database error.', message: 'Database error.' });
         }
         return res.status(400).json({ error: 'Incorrect email or password.', message: 'Incorrect email or password.' });
+      }
+
+      // Rescuer still waiting for approval (checked only after a correct
+      // password): hand out a fresh docUploadToken so the app can resume the
+      // ID upload ("Skip for now") or keep polling /api/auth/rescuer-status.
+      if (user.role === 'rescuer' && user.is_rescuer_verified === 0) {
+        const docUploadToken = crypto.randomBytes(24).toString('hex');
+        let rescuerRow;
+        try {
+          await dbRun(
+            'UPDATE users SET failed_attempts=0, lockout_until=NULL, doc_upload_token_hash=?, doc_upload_token_expires=? WHERE id=?',
+            [sha256(docUploadToken), Date.now() + DOC_UPLOAD_TOKEN_TTL_MS, user.id]
+          );
+          rescuerRow = await findRescuerRowByEmail(user.email);
+        } catch (e) {
+          return res.status(500).json({ error: 'Database error.', message: 'Database error.' });
+        }
+        return res.status(403).json({
+          error: RESCUER_PENDING_MSG,
+          message: RESCUER_PENDING_MSG,
+          rescuerPending: true,
+          needsIdUpload: !user.id_front_uri || !rescuerRow,
+          email: user.email,
+          docUploadToken,
+          firstName: user.first_name,
+          lastName: user.last_name,
+          contactNumber: user.contact_number,
+        });
       }
 
       db.run('UPDATE users SET failed_attempts=0, lockout_until=NULL WHERE id=?', [user.id]);
@@ -1044,7 +1383,7 @@ app.post('/api/auth/reset-password', async (req, res) => {
 // Rescuer ID-document uploads are authorized by the docUploadToken returned
 // from /api/auth/signup (role rescuer). Returns the matching rescuer user row,
 // or null when the token is missing, wrong, or expired.
-const DOC_TOKEN_EXPIRED_MSG = 'Your verification session has expired. Contact the barangay office to finish rescuer verification.';
+const DOC_TOKEN_EXPIRED_MSG = 'Your verification session has expired. Sign in again to continue rescuer verification.';
 async function findRescuerByDocToken(email, token) {
   if (typeof email !== 'string' || typeof token !== 'string' || !email.trim() || !token) return null;
   const user = await dbGet("SELECT * FROM users WHERE LOWER(email) = ? AND role = 'rescuer'", [email.trim().toLowerCase()]);
@@ -1148,6 +1487,113 @@ app.post('/api/rescuers/me/location', requireRescuer, (req, res) => {
   );
 });
 
+// ── Rescuer's own dispatch assignment (rescuer mobile app) ────────────────────
+// The rescuer row is found by the session email (same as /me/location). Progress
+// is mirrored onto the SOS so the citizen's phone and the dashboard see it.
+
+function findRescuerRowByEmail(email) {
+  return dbGet('SELECT * FROM rescuers WHERE LOWER(TRIM(email))=LOWER(TRIM(?))', [email || '']);
+}
+
+/** The rescuer's current assignment with a summary of its target, or null. */
+async function buildAssignment(rescuer) {
+  if (!rescuer || !rescuer.assigned_target_type) return null;
+  const targetType = rescuer.assigned_target_type;
+  const targetId = rescuer.assigned_target_id === null ? null : String(rescuer.assigned_target_id);
+  let target = null;
+  if (targetType === 'alert' && targetId) {
+    const s = await dbGet('SELECT name, lat, lng, disaster_type, last_seen_at, status FROM citizen_sos WHERE id=?', [targetId]);
+    if (s) {
+      target = {
+        name: s.name, lat: s.lat, lng: s.lng, disasterType: s.disaster_type,
+        lastSeenAt: s.last_seen_at, sosStatus: s.status,
+      };
+    }
+  } else if (targetType === 'victim' && targetId) {
+    const v = await dbGet(
+      'SELECT victim_name, location, latitude, longitude, status, disaster_type FROM casualty_logs WHERE id=?', [targetId]);
+    if (v) {
+      target = {
+        name: v.victim_name, location: v.location, lat: v.latitude, lng: v.longitude,
+        status: v.status, disasterType: v.disaster_type,
+      };
+    }
+  }
+  return {
+    targetType,
+    targetId,
+    targetName: rescuer.assigned_target_name || null,
+    // Rows dispatched before assignment_status existed count as just assigned.
+    status: rescuer.assignment_status || 'assigned',
+    assignedAt: rescuer.assigned_at || null,
+    acceptedAt: rescuer.assignment_accepted_at || null,
+    arrivedAt: rescuer.assignment_arrived_at || null,
+    target,
+  };
+}
+
+const NO_ASSIGNMENT_MSG = 'You have no active assignment.';
+
+// GET /api/rescuers/me/assignment
+app.get('/api/rescuers/me/assignment', requireRescuer, async (req, res) => {
+  try {
+    const rescuer = await findRescuerRowByEmail(req.mobileUser.email);
+    res.json({ assignment: await buildAssignment(rescuer) });
+  } catch (err) {
+    res.status(500).json({ message: 'Database error.' });
+  }
+});
+
+// POST /api/rescuers/me/assignment/accept — assigned -> accepted. Idempotent.
+app.post('/api/rescuers/me/assignment/accept', requireRescuer, async (req, res) => {
+  try {
+    const rescuer = await findRescuerRowByEmail(req.mobileUser.email);
+    if (!rescuer || !rescuer.assigned_target_type) return res.status(409).json({ message: NO_ASSIGNMENT_MSG });
+    if (rescuer.assignment_status !== 'accepted' && rescuer.assignment_status !== 'arrived') {
+      const now = new Date().toISOString();
+      await dbRun("UPDATE rescuers SET assignment_status='accepted', assignment_accepted_at=? WHERE id=?", [now, rescuer.id]);
+      if (rescuer.assigned_target_type === 'alert') {
+        await dbRun(
+          "UPDATE citizen_sos SET status='accepted', accepted_at=? WHERE id=? AND assigned_rescuer_id=? AND status='assigned'",
+          [now, rescuer.assigned_target_id, rescuer.id]
+        );
+      }
+    }
+    const fresh = await dbGet('SELECT * FROM rescuers WHERE id=?', [rescuer.id]);
+    res.json({ assignment: await buildAssignment(fresh) });
+  } catch (err) {
+    res.status(500).json({ message: 'Database error.' });
+  }
+});
+
+// POST /api/rescuers/me/assignment/arrived — assigned/accepted -> arrived; the
+// rescuer is now on scene. Fills accepted_at if the accept step was skipped. Idempotent.
+app.post('/api/rescuers/me/assignment/arrived', requireRescuer, async (req, res) => {
+  try {
+    const rescuer = await findRescuerRowByEmail(req.mobileUser.email);
+    if (!rescuer || !rescuer.assigned_target_type) return res.status(409).json({ message: NO_ASSIGNMENT_MSG });
+    if (rescuer.assignment_status !== 'arrived') {
+      const now = new Date().toISOString();
+      await dbRun(
+        `UPDATE rescuers SET assignment_status='arrived', assignment_accepted_at=COALESCE(assignment_accepted_at, ?),
+           assignment_arrived_at=?, status='on-scene' WHERE id=?`,
+        [now, now, rescuer.id]
+      );
+      if (rescuer.assigned_target_type === 'alert') {
+        await dbRun(
+          `UPDATE citizen_sos SET status='arrived', accepted_at=COALESCE(accepted_at, ?), arrived_at=?
+           WHERE id=? AND assigned_rescuer_id=? AND status IN ('assigned','accepted')`,
+          [now, now, rescuer.assigned_target_id, rescuer.id]
+        );
+      }
+    }
+    const fresh = await dbGet('SELECT * FROM rescuers WHERE id=?', [rescuer.id]);
+    res.json({ assignment: await buildAssignment(fresh) });
+  } catch (err) {
+    res.status(500).json({ message: 'Database error.' });
+  }
+});
+
 // GET /api/rescuers/:id — single rescuer with ID document photos for admin review
 app.get('/api/rescuers/:id', requireOfficial, (req, res) => {
   db.get(
@@ -1170,8 +1616,8 @@ app.post('/api/rescuers/register', async (req, res) => {
   if (!email || !first_name || !last_name || !id_type || !id_number) {
     return res.status(400).json({ message: 'Required fields are missing.' });
   }
-  // Same upload token as /api/auth/rescuer-verify: only the rescuer who just
-  // signed up can create their rescuers row.
+  // Same upload token as /api/auth/rescuer-verify: only the rescuer who signed
+  // up (or signed in again while pending) can create or update their rescuers row.
   let tokenUser;
   try {
     tokenUser = await findRescuerByDocToken(email, docUploadToken);
@@ -1179,38 +1625,67 @@ app.post('/api/rescuers/register', async (req, res) => {
     return res.status(500).json({ message: 'Database error.' });
   }
   if (!tokenUser) return res.status(401).json({ error: DOC_TOKEN_EXPIRED_MSG, message: DOC_TOKEN_EXPIRED_MSG });
-  db.get("SELECT value FROM settings WHERE key = 'require_rescuer_approval'", [], (err, row) => {
-    const defaultVerified = (!err && row && row.value === '0') ? 1 : 0;
-    const defaultStatus = defaultVerified === 1 ? 'available' : 'offline';
-    db.run(
-      `INSERT INTO rescuers (email, first_name, last_name, phone_number, id_type, id_number, is_verified, status)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
-      [email, first_name, last_name, phone_number || null, id_type, id_number, defaultVerified, defaultStatus],
-      async function (insertErr) {
-        if (insertErr) {
-          if (insertErr.message.includes('UNIQUE')) return res.status(400).json({ message: 'Email is already registered.' });
-          return res.status(500).json({ message: 'Failed to register rescuer', error: insertErr.message });
-        }
-        const rescuerId = this.lastID;
-        if (defaultVerified === 1) {
-          // Keep the mobile auth table in sync so auto-approved rescuers can log in,
-          // then email the code that finishes their signup.
-          try {
-            await dbRun("UPDATE users SET is_rescuer_verified=1 WHERE LOWER(email)=? AND role='rescuer'",
-              [email.trim().toLowerCase()]);
-            await sendRescuerApprovalCode(tokenUser);
-          } catch (syncErr) {
-            console.error('Auto-approve sync failed:', syncErr.message);
-          }
-        }
-        res.status(201).json({
-          message: defaultVerified === 1 ?'Rescuer registered and auto-approved.' : 'Rescuer registered. Pending admin approval.',
-          rescuerId,
-          isVerified: defaultVerified === 1,
-        });
+  try {
+    const setting = await dbGet("SELECT value FROM settings WHERE key = 'require_rescuer_approval'");
+    const autoApprove = !!(setting && setting.value === '0');
+    const existing = await findRescuerRowByEmail(email);
+    let rescuerId;
+    let isVerified;
+    if (existing) {
+      if (existing.is_verified === 1) return res.status(400).json({ message: 'Email is already registered.' });
+      // Unverified row (e.g. the rescuer finished the ID upload later): update it.
+      // Status/approval stay as they are unless auto-approve applies.
+      if (autoApprove) {
+        await dbRun(
+          `UPDATE rescuers SET first_name=?, last_name=?, phone_number=?, id_type=?, id_number=?, is_verified=1, status='available'
+           WHERE id=?`,
+          [first_name, last_name, phone_number || null, id_type, id_number, existing.id]
+        );
+      } else {
+        await dbRun(
+          'UPDATE rescuers SET first_name=?, last_name=?, phone_number=?, id_type=?, id_number=? WHERE id=?',
+          [first_name, last_name, phone_number || null, id_type, id_number, existing.id]
+        );
       }
-    );
-  });
+      rescuerId = existing.id;
+      isVerified = autoApprove;
+    } else {
+      try {
+        const result = await dbRun(
+          `INSERT INTO rescuers (email, first_name, last_name, phone_number, id_type, id_number, is_verified, status)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+          [email, first_name, last_name, phone_number || null, id_type, id_number,
+            autoApprove ? 1 : 0, autoApprove ? 'available' : 'offline']
+        );
+        rescuerId = result.lastID;
+      } catch (insertErr) {
+        if (insertErr.message.includes('UNIQUE')) return res.status(400).json({ message: 'Email is already registered.' });
+        throw insertErr;
+      }
+      isVerified = autoApprove;
+    }
+    if (isVerified) {
+      // Keep the mobile auth table in sync so auto-approved rescuers can log in,
+      // then email the code that finishes their signup.
+      try {
+        await dbRun("UPDATE users SET is_rescuer_verified=1 WHERE LOWER(email)=? AND role='rescuer'",
+          [email.trim().toLowerCase()]);
+        await sendRescuerApprovalCode(tokenUser);
+      } catch (syncErr) {
+        console.error('Auto-approve sync failed:', syncErr.message);
+      }
+    }
+    const status = existing ? 200 : 201;
+    res.status(status).json({
+      message: isVerified
+        ? 'Rescuer registered and auto-approved.'
+        : (existing ? 'Rescuer details updated. Pending admin approval.' : 'Rescuer registered. Pending admin approval.'),
+      rescuerId,
+      isVerified,
+    });
+  } catch (err) {
+    res.status(500).json({ message: 'Failed to register rescuer', error: err.message });
+  }
 });
 
 // POST /api/rescuers/verify/:id
@@ -1242,9 +1717,11 @@ app.post('/api/rescuers/verify/:id', requireOfficial, async (req, res) => {
 // because requireRescuer checks that the account still exists.
 app.delete('/api/rescuers/:id', requireOfficial, async (req, res) => {
   try {
-    const row = await dbGet('SELECT email FROM rescuers WHERE id=?', [req.params.id]);
+    const row = await dbGet('SELECT id, email FROM rescuers WHERE id=?', [req.params.id]);
     if (!row) return res.status(404).json({ message: 'Rescuer not found.' });
 
+    // An SOS this rescuer was on goes back to the queue for someone else.
+    await returnRescuerSosToQueue(row.id);
     await dbRun('DELETE FROM rescuers WHERE id=?', [req.params.id]);
     let accountDeleted = false;
     if (row.email) {
@@ -1263,31 +1740,87 @@ app.delete('/api/rescuers/:id', requireOfficial, async (req, res) => {
   }
 });
 
-// POST /api/rescuers/dispatch
-app.post('/api/rescuers/dispatch', requireOfficial, (req, res) => {
-  const { rescuerId, targetType, targetId, targetName } = req.body;
+// POST /api/rescuers/dispatch — send a rescuer to an SOS alert or a logged victim.
+// rescuerId may be rescuers.id or id_number. Reassigning keeps both sides
+// consistent: the rescuer's previous SOS goes back to the queue, and a rescuer
+// previously on this SOS is released.
+const DISPATCH_TARGET_TYPES = new Set(['alert', 'victim']);
+app.post('/api/rescuers/dispatch', requireOfficial, async (req, res) => {
+  const { rescuerId, targetType, targetId, targetName } = req.body || {};
   if (!rescuerId || !targetType) return res.status(400).json({ message: 'Rescuer ID and Target Type are required.' });
-  db.run(
-    "UPDATE rescuers SET status='en-route', assigned_target_type=?, assigned_target_id=?, assigned_target_name=? WHERE id=? OR id_number=?",
-    [targetType, String(targetId), targetName, rescuerId, rescuerId],
-    err => {
-      if (err) return res.status(500).json({ message: 'Failed to dispatch rescuer', error: err.message });
-      res.json({ message: 'Rescuer dispatched successfully.' });
+  if (!DISPATCH_TARGET_TYPES.has(targetType)) {
+    return res.status(400).json({ message: 'Target Type must be "alert" or "victim".' });
+  }
+  if (targetId === undefined || targetId === null || String(targetId).trim() === '') {
+    return res.status(400).json({ message: 'Target ID is required.' });
+  }
+  const tId = String(targetId).trim();
+  try {
+    // Prefer an exact rescuers.id match over an id_number match.
+    const rescuer = await dbGet(
+      'SELECT * FROM rescuers WHERE id=? OR id_number=? ORDER BY (id=?) DESC LIMIT 1',
+      [rescuerId, rescuerId, rescuerId]
+    );
+    if (!rescuer) return res.status(404).json({ message: 'Rescuer not found.' });
+    if (rescuer.is_verified !== 1) return res.status(409).json({ message: 'This rescuer is not approved yet.' });
+
+    let sos = null;
+    if (targetType === 'alert') {
+      sos = await dbGet('SELECT id, name, status, assigned_rescuer_id FROM citizen_sos WHERE id=?', [tId]);
+      if (!sos) return res.status(404).json({ message: 'SOS alert not found.' });
+      if (!OPEN_SOS_STATUSES.has(sos.status)) return res.status(409).json({ message: 'This SOS is already closed.' });
     }
-  );
+
+    const now = new Date().toISOString();
+    // The rescuer leaves their previous SOS: it goes back to the queue.
+    if (rescuer.assigned_target_type === 'alert' && rescuer.assigned_target_id &&
+        !(sos && rescuer.assigned_target_id === sos.id)) {
+      await returnSosToQueue(rescuer.assigned_target_id, rescuer.id);
+    }
+    // Someone else was on this SOS: release them.
+    if (sos && sos.assigned_rescuer_id !== null && Number(sos.assigned_rescuer_id) !== Number(rescuer.id)) {
+      await releaseRescuerFromSos(sos);
+    }
+
+    await dbRun(
+      `UPDATE rescuers SET status='en-route', assigned_target_type=?, assigned_target_id=?, assigned_target_name=?,
+         assignment_status='assigned', assigned_at=?, assignment_accepted_at=NULL, assignment_arrived_at=NULL
+       WHERE id=?`,
+      [targetType, tId, targetName || (sos && sos.name) || null, now, rescuer.id]
+    );
+    if (sos) {
+      const r = await dbRun(
+        `UPDATE citizen_sos SET status='assigned', assigned_rescuer_id=?, assigned_at=?, accepted_at=NULL, arrived_at=NULL
+         WHERE id=? AND status IN ${OPEN_SOS_SQL}`,
+        [rescuer.id, now, sos.id]
+      );
+      if (!r.changes) {
+        // The SOS was closed while we were dispatching: do not leave the rescuer en route.
+        await dbRun(`UPDATE rescuers SET ${RELEASE_RESCUER_SET} WHERE id=?`, [rescuer.id]);
+        return res.status(409).json({ message: 'This SOS is already closed.' });
+      }
+    }
+    res.json({ message: 'Rescuer dispatched successfully.', rescuerId: rescuer.id });
+  } catch (err) {
+    res.status(500).json({ message: 'Failed to dispatch rescuer', error: err.message });
+  }
 });
 
-// POST /api/rescuers/resolve/:id
-app.post('/api/rescuers/resolve/:id', requireOfficial, (req, res) => {
+// POST /api/rescuers/resolve/:id — recall: releases the rescuer. An open SOS it
+// was on goes back to the queue so another rescuer can be sent.
+app.post('/api/rescuers/resolve/:id', requireOfficial, async (req, res) => {
   const { id } = req.params;
-  db.run(
-    "UPDATE rescuers SET status='available', assigned_target_type=NULL, assigned_target_id=NULL, assigned_target_name=NULL WHERE id=? OR id_number=?",
-    [id, id],
-    err => {
-      if (err) return res.status(500).json({ message: 'Failed to resolve rescuer dispatch', error: err.message });
-      res.json({ message: 'Rescuer dispatch resolved successfully.' });
+  try {
+    const rows = await dbAll(
+      'SELECT id, assigned_target_type, assigned_target_id FROM rescuers WHERE id=? OR id_number=?', [id, id]);
+    for (const r of rows) {
+      if (r.assigned_target_type === 'alert' && r.assigned_target_id) await returnSosToQueue(r.assigned_target_id, r.id);
+      await dbRun(`UPDATE rescuers SET ${RELEASE_RESCUER_SET} WHERE id=?`, [r.id]);
     }
-  );
+    res.json({ message: 'Rescuer dispatch resolved successfully.' });
+  } catch (err) {
+    res.status(500).json({ message: 'Failed to resolve rescuer dispatch', error: err.message });
+  }
 });
 
 // POST /api/rescuers/location
@@ -1343,6 +1876,15 @@ app.get('/api/admin/rescuers', requireAdminKey, (req, res) => {
 // matching rescuers row (by email) so the mobile app and web panel agree.
 async function setRescuerApproval(userRow, approved) {
   await dbRun('UPDATE users SET is_rescuer_verified=? WHERE id=? AND role=?', [approved ? 1 : 0, userRow.id, 'rescuer']);
+  if (!approved) {
+    // An un-approved rescuer cannot respond: their open SOS goes back to the
+    // queue and their assignment is cleared.
+    const rows = await dbAll('SELECT id FROM rescuers WHERE LOWER(TRIM(email))=LOWER(TRIM(?))', [userRow.email]);
+    for (const r of rows) {
+      await returnRescuerSosToQueue(r.id);
+      await dbRun(`UPDATE rescuers SET ${RELEASE_RESCUER_SET} WHERE id=?`, [r.id]);
+    }
+  }
   await dbRun(
     'UPDATE rescuers SET is_verified=?, status=? WHERE LOWER(TRIM(email))=LOWER(TRIM(?))',
     [approved ? 1 : 0, approved ? 'available' : 'offline', userRow.email]
@@ -1419,11 +1961,40 @@ app.post('/api/admin/rescuers/:id/reject', requireAdminKey, async (req, res) => 
 });
 
 // ── Barangay official approval (new web-dashboard accounts) ────────────────────
+// Shared by the admin-key routes (/api/admin/officials*) and the dashboard
+// routes (/api/officials*, official JWT).
+function listOfficialRows() {
+  return dbAll(
+    "SELECT id, first_name, last_name, email, is_verified, official_approved, created_at FROM users WHERE role='barangay_official' ORDER BY created_at DESC"
+  );
+}
+
+/** Sets official_approved=1. Returns false when no such official exists. */
+async function approveOfficialAccount(id) {
+  const result = await dbRun("UPDATE users SET official_approved=1 WHERE id=? AND role='barangay_official'", [String(id)]);
+  return result.changes > 0;
+}
+
+/**
+ * Deletes a not-yet-approved official registration. Returns 'ok', 'not_found',
+ * 'approved' or 'self' (when selfEmail matches the account).
+ */
+async function rejectOfficialAccount(id, selfEmail = null) {
+  const user = await dbGet("SELECT id, email, official_approved FROM users WHERE id=? AND role='barangay_official'", [String(id)]);
+  if (!user) return 'not_found';
+  if (selfEmail && String(user.email || '').toLowerCase() === String(selfEmail).toLowerCase()) return 'self';
+  if (!isOfficialPending(user)) return 'approved';
+  await dbRun("DELETE FROM users WHERE id=? AND role='barangay_official' AND official_approved=0", [user.id]);
+  return 'ok';
+}
+
+const OFFICIAL_NOT_FOUND_MSG = 'Barangay official account not found.';
+const OFFICIAL_ALREADY_APPROVED_MSG = 'This account is already approved and cannot be rejected here.';
+const OFFICIAL_SELF_REJECT_MSG = 'You cannot reject your own account.';
+
 app.get('/api/admin/officials', requireAdminKey, async (req, res) => {
   try {
-    const rows = await dbAll(
-      "SELECT id, first_name, last_name, email, is_verified, official_approved, created_at FROM users WHERE role='barangay_official' ORDER BY created_at DESC"
-    );
+    const rows = await listOfficialRows();
     res.json(rows.map(u => ({
       id: u.id,
       name: `${u.first_name} ${u.last_name}`.trim(),
@@ -1439,8 +2010,7 @@ app.get('/api/admin/officials', requireAdminKey, async (req, res) => {
 
 app.post('/api/admin/officials/:id/approve', requireAdminKey, async (req, res) => {
   try {
-    const result = await dbRun("UPDATE users SET official_approved=1 WHERE id=? AND role='barangay_official'", [req.params.id]);
-    if (result.changes === 0) return res.status(404).json({ error: 'Barangay official account not found.' });
+    if (!(await approveOfficialAccount(req.params.id))) return res.status(404).json({ error: OFFICIAL_NOT_FOUND_MSG });
     res.json({ success: true, message: 'Barangay official approved.' });
   } catch (err) {
     res.status(500).json({ error: err.message });
@@ -1449,15 +2019,58 @@ app.post('/api/admin/officials/:id/approve', requireAdminKey, async (req, res) =
 
 app.post('/api/admin/officials/:id/reject', requireAdminKey, async (req, res) => {
   try {
-    const user = await dbGet("SELECT id, official_approved FROM users WHERE id=? AND role='barangay_official'", [req.params.id]);
-    if (!user) return res.status(404).json({ error: 'Barangay official account not found.' });
-    if (!isOfficialPending(user)) {
-      return res.status(400).json({ error: 'This account is already approved and cannot be rejected here.' });
-    }
-    await dbRun("DELETE FROM users WHERE id=? AND role='barangay_official' AND official_approved=0", [user.id]);
+    const outcome = await rejectOfficialAccount(req.params.id);
+    if (outcome === 'not_found') return res.status(404).json({ error: OFFICIAL_NOT_FOUND_MSG });
+    if (outcome === 'approved') return res.status(400).json({ error: OFFICIAL_ALREADY_APPROVED_MSG });
     res.json({ success: true, message: 'Barangay official registration rejected and removed.' });
   } catch (err) {
     res.status(500).json({ error: err.message });
+  }
+});
+
+// GET /api/officials — dashboard list of official accounts, pending first then newest.
+// isSelf compares with the email in the verify-2fa JWT (it carries no user id).
+app.get('/api/officials', requireOfficial, async (req, res) => {
+  try {
+    const selfEmail = String(req.official.email || '').toLowerCase();
+    const list = (await listOfficialRows()).map(u => ({
+      id: u.id,
+      name: `${u.first_name || ''} ${u.last_name || ''}`.trim(),
+      email: u.email,
+      emailVerified: u.is_verified === 1,
+      approved: u.official_approved !== 0,
+      createdAt: u.created_at,
+      isSelf: !!selfEmail && String(u.email || '').toLowerCase() === selfEmail,
+    }));
+    // Rows already come newest first; a stable sort keeps that within each group.
+    list.sort((a, b) => Number(a.approved) - Number(b.approved));
+    res.json(list);
+  } catch (err) {
+    res.status(500).json({ error: 'Failed to load officials.', message: 'Failed to load officials.' });
+  }
+});
+
+app.post('/api/officials/:id/approve', requireOfficial, async (req, res) => {
+  try {
+    if (!(await approveOfficialAccount(req.params.id))) {
+      return res.status(404).json({ error: OFFICIAL_NOT_FOUND_MSG, message: OFFICIAL_NOT_FOUND_MSG });
+    }
+    res.json({ success: true, message: 'Barangay official approved.' });
+  } catch (err) {
+    res.status(500).json({ error: 'Failed to approve official.', message: 'Failed to approve official.' });
+  }
+});
+
+app.post('/api/officials/:id/reject', requireOfficial, async (req, res) => {
+  try {
+    const outcome = await rejectOfficialAccount(req.params.id, req.official.email);
+    const fail = (status, msg) => res.status(status).json({ error: msg, message: msg });
+    if (outcome === 'not_found') return fail(404, OFFICIAL_NOT_FOUND_MSG);
+    if (outcome === 'self') return fail(400, OFFICIAL_SELF_REJECT_MSG);
+    if (outcome === 'approved') return fail(400, OFFICIAL_ALREADY_APPROVED_MSG);
+    res.json({ success: true, message: 'Barangay official registration rejected and removed.' });
+  } catch (err) {
+    res.status(500).json({ error: 'Failed to reject official.', message: 'Failed to reject official.' });
   }
 });
 
@@ -1909,11 +2522,10 @@ module.exports.sentMail = sentMail;  // NODE_ENV=test mail capture
 module.exports.dbReady = dbReady;    // resolves when schema migrations are done
 module.exports.db = db;
 module.exports.podTelemetry = podTelemetry;
-module.exports.citizenSos = citizenSos;
 
 // ── Keep-awake (Render free tier) ─────────────────────────────────────────────
 // Free Render web services sleep after 15 min without inbound traffic, and a
-// restart wipes the in-memory podTelemetry / citizenSos stores. Pinging our own
+// restart wipes the in-memory podTelemetry store. Pinging our own
 // public URL counts as inbound traffic. RENDER_EXTERNAL_URL is set by Render
 // automatically, so this never runs locally. Set KEEP_AWAKE=0 to disable.
 const KEEP_AWAKE_INTERVAL_MS = 10 * 60 * 1000; // 10 min (< 15 min idle limit)

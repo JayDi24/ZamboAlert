@@ -1,9 +1,11 @@
 import React from 'react';
-import { View, Text, TouchableOpacity } from 'react-native';
+import { View, Text, TouchableOpacity, ActivityIndicator } from 'react-native';
 import { AlertTriangle, MapPin } from 'lucide-react-native';
 import { Mono, PulsingDot } from '../components/SharedUI';
 import { styles } from '../theme/styles';
 import { CitizenSosReport } from '../services/telemetry';
+import { Assignment, AssignmentStatus } from '../services/assignment';
+import { AssignmentAction } from '../utils/hooks';
 
 export interface PodNode {
   id: string;
@@ -22,14 +24,140 @@ interface PodsViewProps {
   nodes: PodNode[];
   citizenSosList?: CitizenSosReport[];
   onSelectSos?: (id: string) => void;
+  assignment?: Assignment | null;
+  assignmentPendingAction?: AssignmentAction | null;
+  onAssignmentAction?: (action: AssignmentAction) => void;
 }
 
-export function PodsView({ nodes, citizenSosList = [], onSelectSos }: PodsViewProps) {
+const STATUS_CHIP: Record<AssignmentStatus, { label: string; chip: object; text: object }> = {
+  assigned: { label: 'Assigned', chip: styles.assignmentChipAssigned, text: styles.assignmentChipTextAssigned },
+  accepted: { label: 'Accepted', chip: styles.assignmentChipAccepted, text: styles.assignmentChipTextAccepted },
+  arrived: { label: 'Arrived', chip: styles.assignmentChipArrived, text: styles.assignmentChipTextArrived },
+};
+
+function isFiniteNumber(value: unknown): value is number {
+  return typeof value === 'number' && Number.isFinite(value);
+}
+
+function relativeTime(iso: string | null | undefined): string | null {
+  if (!iso) return null;
+  const then = new Date(iso).getTime();
+  if (!Number.isFinite(then)) return null;
+  const minutes = Math.floor(Math.max(0, Date.now() - then) / 60000);
+  if (minutes < 1) return 'just now';
+  if (minutes < 60) return `${minutes} min ago`;
+  const hours = Math.floor(minutes / 60);
+  if (hours < 24) return `${hours} h ago`;
+  return `${Math.floor(hours / 24)} d ago`;
+}
+
+function AssignmentCard({
+  assignment,
+  pendingAction,
+  onAction,
+}: {
+  assignment: Assignment;
+  pendingAction: AssignmentAction | null;
+  onAction?: (action: AssignmentAction) => void;
+}) {
+  const chip = STATUS_CHIP[assignment.status] ?? STATUS_CHIP.assigned;
+  const target = assignment.target as Record<string, unknown> | null;
+
+  let detail: string;
+  if (assignment.targetType === 'alert') {
+    const parts = ['SOS'];
+    const disaster = target && typeof target.disasterType === 'string' ? target.disasterType.trim() : '';
+    if (disaster) parts.push(disaster.toUpperCase());
+    const seen = relativeTime(target && typeof target.lastSeenAt === 'string' ? target.lastSeenAt : null);
+    if (seen) parts.push(`last seen ${seen}`);
+    detail = parts.join(' · ');
+  } else {
+    detail = 'Victim';
+  }
+
+  const lat = target?.lat;
+  const lng = target?.lng;
+  const coordsLine =
+    isFiniteNumber(lat) && isFiniteNumber(lng)
+      ? `${lat.toFixed(5)}, ${lng.toFixed(5)}`
+      : 'Location unavailable';
+
+  const busy = pendingAction !== null;
+
+  const primaryButton = (action: AssignmentAction, label: string) => (
+    <TouchableOpacity
+      onPress={() => onAction?.(action)}
+      disabled={busy}
+      accessibilityRole="button"
+      accessibilityState={{ disabled: busy, busy: pendingAction === action }}
+      style={[styles.navBtnPrimary, styles.navBtnInactive, styles.assignmentBtn, busy ? styles.disabledBtn : null]}
+    >
+      {pendingAction === action ? <ActivityIndicator size="small" color="#ffffff" /> : null}
+      <Text style={styles.navBtnText}>{label}</Text>
+    </TouchableOpacity>
+  );
+
+  return (
+    <View style={styles.podCard}>
+      <View style={styles.assignmentHeaderRow}>
+        <Text style={styles.cardSubtitle}>ASSIGNMENT</Text>
+        <View style={[styles.assignmentChip, chip.chip]}>
+          <Text style={[styles.badgeText, chip.text]}>{chip.label}</Text>
+        </View>
+      </View>
+
+      <Text style={styles.assignmentTitle}>{assignment.targetName}</Text>
+      <Mono style={styles.assignmentDetail}>{detail}</Mono>
+      <Mono style={styles.assignmentDetail}>{coordsLine}</Mono>
+
+      {assignment.status === 'assigned' && (
+        <View style={styles.assignmentActions}>
+          {primaryButton('accept', 'Accept')}
+          <TouchableOpacity
+            onPress={() => onAction?.('arrived')}
+            disabled={busy}
+            accessibilityRole="button"
+            accessibilityState={{ disabled: busy, busy: pendingAction === 'arrived' }}
+            style={[styles.assignmentBtnOutline, busy ? styles.disabledBtn : null]}
+          >
+            {pendingAction === 'arrived' ? <ActivityIndicator size="small" color="#dc2626" /> : null}
+            <Text style={styles.assignmentBtnOutlineText}>Arrived</Text>
+          </TouchableOpacity>
+        </View>
+      )}
+      {assignment.status === 'accepted' && (
+        <View style={styles.assignmentActions}>{primaryButton('arrived', 'Arrived')}</View>
+      )}
+      {assignment.status === 'arrived' && (
+        <Text style={styles.assignmentOnSceneText}>
+          On scene. The barangay will close this SOS when done.
+        </Text>
+      )}
+    </View>
+  );
+}
+
+export function PodsView({
+  nodes,
+  citizenSosList = [],
+  onSelectSos,
+  assignment = null,
+  assignmentPendingAction = null,
+  onAssignmentAction,
+}: PodsViewProps) {
   const podSosCount = nodes.filter((n) => n.isSos || (n.bleVictims && n.bleVictims > 0)).length;
   const totalSosCount = podSosCount + citizenSosList.length;
 
   return (
     <View style={styles.viewContainer}>
+      {assignment && (
+        <AssignmentCard
+          assignment={assignment}
+          pendingAction={assignmentPendingAction}
+          onAction={onAssignmentAction}
+        />
+      )}
+
       <View style={styles.podsOverviewGrid}>
         <View style={styles.podsOverviewCard}>
           <Mono style={[styles.podsOverviewVal, { color: '#000000' }]}>{nodes.length}</Mono>
@@ -62,7 +190,7 @@ export function PodsView({ nodes, citizenSosList = [], onSelectSos }: PodsViewPr
               typeof sos.lng === 'number' && Number.isFinite(sos.lng);
             return (
             <View
-              key={sos.id || sos.clientId}
+              key={sos.id}
               style={[styles.podCard, { borderColor: '#fca5a5', backgroundColor: '#fff5f5' }]}
             >
               <View style={styles.podCardHeader}>
@@ -89,7 +217,7 @@ export function PodsView({ nodes, citizenSosList = [], onSelectSos }: PodsViewPr
 
               {onSelectSos && hasLocation && (
                 <TouchableOpacity
-                  onPress={() => onSelectSos(sos.id || `SOS-${sos.clientId}`)}
+                  onPress={() => onSelectSos(sos.id)}
                   style={{
                     marginTop: 8,
                     flexDirection: 'row',

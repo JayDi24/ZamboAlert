@@ -154,27 +154,57 @@ export function PingDot({ active }) {
   );
 }
 
-export function StatusBadge({ status }) {
+const DISPATCH_LABELS = {
+  assigned: "Dispatched",
+  accepted: "Accepted",
+  arrived: "On scene",
+};
+
+/** "Juan Dela Cruz" -> "Juan D."; ids and single words are returned as-is. */
+function shortName(name) {
+  const parts = String(name || "").trim().split(/\s+/).filter(Boolean);
+  if (parts.length < 2) return parts[0] || "";
+  return `${parts[0]} ${parts[parts.length - 1][0]}.`;
+}
+
+/** Label for an SOS alert badge, e.g. "Accepted · Juan D." for a dispatched alert. */
+export function alertStatusLabel(status, dispatchStatus, assignedTo) {
+  if (status !== "assigned") return status;
+  const label = DISPATCH_LABELS[dispatchStatus] || DISPATCH_LABELS.assigned;
+  const who = shortName(assignedTo);
+  return who ? `${label} · ${who}` : label;
+}
+
+export function StatusBadge({ status, dispatchStatus, assignedTo }) {
+  const key = status === "assigned" && dispatchStatus === "arrived" ? "on-scene" : status;
   const cfg = {
     unassigned: "bg-red-50 text-red-700 border-red-200/80 font-bold",
     assigned: "bg-amber-50 text-amber-700 border-amber-200/80 font-bold",
+    "on-scene": "bg-teal-50 text-teal-700 border-teal-200/80 font-bold",
     resolved: "bg-emerald-50 text-emerald-700 border-emerald-200/80 font-bold",
-  }[status] || "bg-slate-100 text-slate-700 border-slate-200";
+  }[key] || "bg-slate-100 text-slate-700 border-slate-200";
 
   return (
     <span
       className={`text-[10px] font-mono tracking-wider px-2.5 py-0.5 rounded-full uppercase border ${cfg}`}
     >
-      {status}
+      {alertStatusLabel(status, dispatchStatus, assignedTo)}
     </span>
   );
 }
+
+const RESCUER_STATUS_LABELS = {
+  "en-route": "En route",
+  "on-scene": "On scene",
+};
+
+export const rescuerStatusLabel = (status) => RESCUER_STATUS_LABELS[status] || status;
 
 export function RescuerBadge({ status }) {
   const cfg = {
     available: "bg-emerald-50 text-emerald-700 border-emerald-200/80",
     "en-route": "bg-amber-50 text-amber-700 border-amber-200/80",
-    "on-scene": "bg-red-50 text-red-700 border-red-200/80",
+    "on-scene": "bg-teal-50 text-teal-700 border-teal-200/80",
     offline: "bg-slate-100 text-slate-500 border-slate-200",
   }[status] || "bg-slate-100 text-slate-700 border-slate-200";
 
@@ -182,7 +212,7 @@ export function RescuerBadge({ status }) {
     <span
       className={`text-[10px] font-mono font-semibold tracking-wider px-2.5 py-0.5 rounded-full uppercase border ${cfg}`}
     >
-      {status}
+      {rescuerStatusLabel(status)}
     </span>
   );
 }
@@ -892,6 +922,8 @@ export function TacticalMap({
               ? "bg-emerald-600 text-white"
               : r.status === "en-route"
               ? "bg-amber-500 text-white"
+              : r.status === "on-scene"
+              ? "bg-teal-600 text-white"
               : "bg-red-600 text-white"
           }">
             R
@@ -904,7 +936,7 @@ export function TacticalMap({
         const popup = new mapboxgl.Popup({ offset: [0, -14], closeButton: false }).setHTML(`
           <div style="font-family: sans-serif; font-size: 11px; padding: 2px;">
             <strong>${r.name}</strong><br/>
-            <span style="font-size: 9px; opacity: 0.8; text-transform: uppercase;">Status: ${r.status}</span><br/>
+            <span style="font-size: 9px; opacity: 0.8; text-transform: uppercase;">Status: ${rescuerStatusLabel(r.status)}</span><br/>
             <span style="font-size: 9px; opacity: 0.8;">Last update: ${lastUpdateText}</span>
           </div>
         `);
@@ -958,7 +990,7 @@ export function TacticalMap({
 
         const assignedRescuer = rescuers.find(
           (r) =>
-            r.status === "en-route" &&
+            (r.status === "en-route" || r.status === "on-scene") &&
             r.assignedTargetType === "victim" &&
             String(r.assignedTargetId) === String(c.id)
         );

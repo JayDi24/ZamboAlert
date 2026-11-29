@@ -1,6 +1,13 @@
-import { useState, useRef, useEffect } from 'react';
+import { useState, useRef, useEffect, useCallback } from 'react';
 import * as Location from 'expo-location';
 import { checkRescuerSession, postRescuerLocation, RescuerCoords } from '../services/rescuerLocation';
+import {
+  Assignment,
+  AssignmentRequestError,
+  acceptAssignment,
+  fetchAssignment,
+  markArrived,
+} from '../services/assignment';
 
 export function useAnimatedValue(target: number, speed = 0.08) {
   const [val, setVal] = useState(target);
@@ -220,4 +227,109 @@ export function useRescuerSessionGuard(
       clearInterval(timer);
     };
   }, [token]);
+}
+
+const ASSIGNMENT_POLL_INTERVAL_MS = 10000;
+
+export type AssignmentAction = 'accept' | 'arrived';
+
+function assignmentKey(a: Assignment | null): string | null {
+  return a ? `${a.targetType}:${a.targetId}` : null;
+}
+
+/**
+ * Polls GET /api/rescuers/me/assignment every 10 s (and once on start) while a
+ * real rescuer token exists. Calls `onNew` when the target changes (including
+ * from none) and `onClosed` when an assignment disappears. A 401 stops polling
+ * for this token (logged once) and calls `onUnauthorized`.
+ * `runAction` performs Accept / Arrived; errors are passed to `onActionError`
+ * with the server's message.
+ */
+export function useRescuerAssignment(
+  token: string | null | undefined,
+  handlers: {
+    onNew?: (assignment: Assignment) => void;
+    onClosed?: () => void;
+    onUnauthorized?: () => void;
+    onActionError?: (message: string) => void;
+  },
+) {
+  const [assignment, setAssignment] = useState<Assignment | null>(null);
+  const [pendingAction, setPendingAction] = useState<AssignmentAction | null>(null);
+  const handlersRef = useRef(handlers);
+  handlersRef.current = handlers;
+  // undefined = nothing fetched yet for this token, so the first answer can still
+  // announce an existing assignment without a spurious "closed".
+  const lastKeyRef = useRef<string | null | undefined>(undefined);
+
+  const applyAssignment = useCallback((next: Assignment | null) => {
+    const prevKey = lastKeyRef.current;
+    const nextKey = assignmentKey(next);
+    lastKeyRef.current = nextKey;
+    setAssignment(next);
+    if (next && nextKey !== prevKey) {
+      handlersRef.current.onNew?.(next);
+    } else if (!next && prevKey) {
+      handlersRef.current.onClosed?.();
+    }
+  }, []);
+
+  useEffect(() => {
+    lastKeyRef.current = undefined;
+    setAssignment(null);
+    // Offline sessions carry a locally generated token the backend can never accept.
+    if (!token || token.startsWith('offline-')) return;
+
+    let active = true;
+    let inFlight = false;
+    let tokenRejected = false;
+
+    const tick = async () => {
+      if (!active || inFlight || tokenRejected) return;
+      inFlight = true;
+      try {
+        const next = await fetchAssignment(token);
+        if (active) applyAssignment(next);
+      } catch (error) {
+        if (!active) return;
+        if (error instanceof AssignmentRequestError && error.status === 401) {
+          tokenRejected = true;
+          console.warn('Assignment check rejected (401); session token not accepted. Not retrying for this session.');
+          handlersRef.current.onUnauthorized?.();
+        }
+        // Offline or server errors: keep the last known assignment; next tick retries.
+      } finally {
+        inFlight = false;
+      }
+    };
+
+    void tick();
+    const timer = setInterval(() => {
+      void tick();
+    }, ASSIGNMENT_POLL_INTERVAL_MS);
+
+    return () => {
+      active = false;
+      clearInterval(timer);
+    };
+  }, [token, applyAssignment]);
+
+  const runAction = useCallback(
+    async (action: AssignmentAction) => {
+      if (!token || token.startsWith('offline-') || pendingAction) return;
+      setPendingAction(action);
+      try {
+        const next = action === 'accept' ? await acceptAssignment(token) : await markArrived(token);
+        applyAssignment(next);
+      } catch (error) {
+        const message = error instanceof Error ? error.message : 'Request failed.';
+        handlersRef.current.onActionError?.(message);
+      } finally {
+        setPendingAction(null);
+      }
+    },
+    [token, pendingAction, applyAssignment],
+  );
+
+  return { assignment, pendingAction, runAction };
 }

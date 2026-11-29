@@ -2,6 +2,7 @@ export const SETTINGS_TABS = [
   { id: "account", label: "Account & System" },
   { id: "activity", label: "Admin Activity Logs" },
   { id: "rescuers", label: "Rescuer Logs" },
+  { id: "officials", label: "Officials" },
   { id: "location", label: "Location & Geofence" },
 ];
 

@@ -7,10 +7,14 @@ import { typography } from '../../theme/typography';
 import Header from '../../components/Header';
 import Card from '../../components/Card';
 import StatusDot from '../../components/StatusDot';
+import SosStatusBanner from '../../components/SosStatusBanner';
 import { useAppState } from '../../context/AppStateContext';
 
 export default function StatusScreen({ navigation }: any) {
-  const { sosActive, coords, gpsLocked } = useAppState();
+  const {
+    sosActive, coords, gpsLocked,
+    sosServerStatus, sosRescuerName, dismissSosStatus,
+  } = useAppState();
 
   return (
     <View style={styles.screen}>
@@ -20,6 +24,13 @@ export default function StatusScreen({ navigation }: any) {
       />
 
       <ScrollView contentContainerStyle={styles.content}>
+        <SosStatusBanner
+          status={sosServerStatus}
+          rescuerName={sosRescuerName}
+          onDismiss={dismissSosStatus}
+          announce={false}
+        />
+
         <Card>
           <View style={styles.cardHeaderRow}>
             <Text style={typography.h2}>Last known position</Text>

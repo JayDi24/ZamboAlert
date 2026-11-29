@@ -163,7 +163,7 @@ export default function DashboardContent({
                     </div>
                   )}
                   <div className="mt-3 flex items-center justify-between pt-2 border-t border-slate-100">
-                    <StatusBadge status={alert.status} />
+                    <StatusBadge status={alert.status} dispatchStatus={alert.dispatchStatus} assignedTo={alert.assignedTo} />
                   </div>
                   {isUnassigned && (
                     <button
@@ -286,7 +286,7 @@ export default function DashboardContent({
             <div className="space-y-2">
               <div className="flex items-center justify-between">
                 <span className="font-mono font-bold text-sm text-red-700">{alert.id}</span>
-                <StatusBadge status={alert.status} />
+                <StatusBadge status={alert.status} dispatchStatus={alert.dispatchStatus} assignedTo={alert.assignedTo} />
               </div>
               <div className="text-base font-bold text-slate-900">{alert.name}</div>
               <div className="text-xs text-slate-500">{alert.zone} · {formatAlertLocation(alert)}</div>

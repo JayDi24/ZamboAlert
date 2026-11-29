@@ -83,7 +83,22 @@ export default function LoginScreen({ navigation }: { navigation: AuthNavigation
   async function handleLogin() {
     const cleanEmail = email.trim();
     if (!cleanEmail || !password || lockoutSeconds > 0) return;
-    await login(cleanEmail, password, role);
+    const pending = await login(cleanEmail, password, role);
+    if (pending) {
+      // Pending rescuer: reopen verification (ID upload, or the waiting state
+      // if the ID is already on file) with the fresh upload token.
+      navigation.navigate('RescuerVerification', {
+        registrationData: {
+          firstName: pending.firstName,
+          lastName: pending.lastName,
+          email: pending.email,
+          role: 'rescuer',
+          contactNumber: pending.contactNumber,
+          docUploadToken: pending.docUploadToken,
+          needsIdUpload: pending.needsIdUpload,
+        },
+      });
+    }
   }
 
   // ── Sub-screen: Email Verification ──────────────────────────────────────────

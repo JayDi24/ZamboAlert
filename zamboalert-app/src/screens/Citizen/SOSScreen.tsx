@@ -11,6 +11,7 @@ import { typography } from '../../theme/typography';
 import Header from '../../components/Header';
 import AlertBanner from '../../components/AlertBanner';
 import Card from '../../components/Card';
+import SosStatusBanner from '../../components/SosStatusBanner';
 import { useAppState } from '../../context/AppStateContext';
 
 // ─── Types ──────────────────────────────────────────────────────────────────
@@ -68,6 +69,7 @@ export default function SOSScreen({ navigation }: any) {
     sosActive, disasterType,
     bluetoothOn, gpsLocked,
     startBeacon, stopBeacon,
+    sosServerStatus, sosRescuerName, dismissSosStatus,
   } = useAppState();
   const [photoProofUri, setPhotoProofUri] = React.useState<string | null>(null);
   const [pendingDisaster, setPendingDisaster] = React.useState<Disaster | null>(null);
@@ -180,6 +182,13 @@ export default function SOSScreen({ navigation }: any) {
             })}
           </View>
         </View>
+
+        {/* ── Server status (rescuer assignment / resolved) ────────────── */}
+        <SosStatusBanner
+          status={sosServerStatus}
+          rescuerName={sosRescuerName}
+          onDismiss={dismissSosStatus}
+        />
 
         <Modal
           visible={Boolean(pendingDisaster) && !sosActive}

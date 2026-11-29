@@ -6,6 +6,7 @@ import {
   TouchableOpacity,
   ScrollView,
   TextInput,
+  Vibration,
 } from "react-native";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 import { StatusBar as ExpoStatusBar } from "expo-status-bar";
@@ -29,8 +30,19 @@ import { Mono, PulsingDot } from "../components/SharedUI";
 import { styles } from "../theme/styles";
 import { RadarView } from "../components/RadarView";
 import { MapView } from "../components/MapView";
-import { fetchPodTelemetry, fetchCitizenSos, PodTelemetry, CitizenSosReport } from "../services/telemetry";
-import { useRescuerGps, useRescuerLocationSync, useRescuerSessionGuard } from "../utils/hooks";
+import {
+  fetchPodTelemetry,
+  fetchCitizenSos,
+  PodTelemetry,
+  CitizenSosReport,
+  TelemetryAuthError,
+} from "../services/telemetry";
+import {
+  useRescuerAssignment,
+  useRescuerGps,
+  useRescuerLocationSync,
+  useRescuerSessionGuard,
+} from "../utils/hooks";
 
 import {
   situationColors,
@@ -85,15 +97,39 @@ export function MainTabNavigator() {
   useRescuerSessionGuard(sessionToken, handleSessionRevoked);
   useRescuerLocationSync(sessionToken, rescuerCoords, () => handleSessionRevoked());
 
+  const handleSessionRevokedRef = useRef(handleSessionRevoked);
+  handleSessionRevokedRef.current = handleSessionRevoked;
+
+  const {
+    assignment,
+    pendingAction: assignmentPendingAction,
+    runAction: runAssignmentAction,
+  } = useRescuerAssignment(sessionToken, {
+    onNew: (next) => {
+      toast.info(`New assignment: ${next.targetName}`);
+      Vibration.vibrate(500);
+    },
+    onClosed: () => toast.info("Assignment closed"),
+    onUnauthorized: () => handleSessionRevoked(),
+    onActionError: (message) => toast.error("Assignment update failed", { description: message }),
+  });
+
   useEffect(() => {
+    // Telemetry and SOS reads need the rescuer token; offline sessions can never read them.
+    if (!sessionToken || sessionToken.startsWith("offline-")) {
+      setGatewayStatus("offline");
+      return;
+    }
+
     let active = true;
     let timer: ReturnType<typeof setTimeout> | undefined;
 
     const pollTelemetry = async () => {
+      let authRejected: TelemetryAuthError | null = null;
       try {
         const [podResult, citizenResult] = await Promise.allSettled([
-          fetchPodTelemetry(),
-          fetchCitizenSos(),
+          fetchPodTelemetry(sessionToken),
+          fetchCitizenSos(sessionToken),
         ]);
 
         if (!active) return;
@@ -102,12 +138,18 @@ export function MainTabNavigator() {
           setGatewayTelemetry(podResult.value);
           setGatewayStatus("online");
         } else {
-          console.error("Failed to fetch gateway telemetry", podResult.reason);
+          if (podResult.reason instanceof TelemetryAuthError) authRejected = podResult.reason;
+          else console.error("Failed to fetch gateway telemetry", podResult.reason);
           setGatewayStatus("offline");
         }
 
         if (citizenResult.status === "fulfilled") {
-          setCitizenSosList(citizenResult.value);
+          // The list also carries SOS resolved in the last hour; only open ones are live.
+          setCitizenSosList(
+            citizenResult.value.filter((sos) => sos.status !== "resolved" && sos.status !== "cancelled"),
+          );
+        } else if (citizenResult.reason instanceof TelemetryAuthError) {
+          authRejected = authRejected ?? citizenResult.reason;
         } else {
           console.error("Failed to fetch citizen SOS", citizenResult.reason);
         }
@@ -115,7 +157,16 @@ export function MainTabNavigator() {
         console.error("Error in telemetry polling cycle", error);
       }
 
-      if (active) timer = setTimeout(pollTelemetry, 4000);
+      if (!active) return;
+      if (authRejected) {
+        // Same as the location upload: log once, stop polling with this token.
+        console.warn(`Telemetry read rejected (${authRejected.status}); not retrying for this session.`);
+        setGatewayTelemetry([]);
+        setCitizenSosList([]);
+        if (authRejected.status === 401) handleSessionRevokedRef.current();
+        return;
+      }
+      timer = setTimeout(pollTelemetry, 4000);
     };
 
     void pollTelemetry();
@@ -123,7 +174,7 @@ export function MainTabNavigator() {
       active = false;
       if (timer) clearTimeout(timer);
     };
-  }, []);
+  }, [sessionToken]);
 
   const addLog = (
     type: string,
@@ -205,7 +256,9 @@ export function MainTabNavigator() {
         distance: null,
         bearing: null,
         floor: null,
-        signalStrength: report.loraRssi,
+        // Bluetooth signal between the pod and its nearest SOS phone. The pod
+        // sends -127 when its latest scan found none.
+        signalStrength: report.bleVictims > 0 && report.nearestRssi > -127 ? report.nearestRssi : null,
         situation: situationByStatus[report.victimStatus] || "SOS",
         lastPing: "live",
         disasterType: "",
@@ -221,7 +274,7 @@ export function MainTabNavigator() {
   const citizenSosVictims = citizenSosList.map((sos) => {
     const hasCoords = typeof sos.lat === "number" && typeof sos.lng === "number";
     return {
-      id: sos.id || `SOS-${sos.clientId}`,
+      id: sos.id,
       label: `${sos.name || 'Citizen'} (${sos.disasterType ? sos.disasterType.toUpperCase() : 'EMERGENCY'})`,
       distance: null,
       bearing: null,
@@ -402,6 +455,9 @@ export function MainTabNavigator() {
             }))}
             citizenSosList={citizenSosList}
             onSelectSos={handleSelectVictim}
+            assignment={assignment}
+            assignmentPendingAction={assignmentPendingAction}
+            onAssignmentAction={runAssignmentAction}
           />
         )}
         {tab === "log" && (

@@ -1,5 +1,5 @@
 import React from 'react';
-import { View, Text, StyleSheet } from 'react-native';
+import { View, Text, StyleSheet, ActivityIndicator } from 'react-native';
 import { NavigationContainer } from '@react-navigation/native';
 import { createBottomTabNavigator } from '@react-navigation/bottom-tabs';
 import { createNativeStackNavigator } from '@react-navigation/native-stack';
@@ -90,7 +90,15 @@ function AuthStack() {
 }
 
 export default function RootNavigator() {
-  const { user } = useAuth();
+  const { user, restoring } = useAuth();
+  // Don't flash the Welcome screen while the saved login is still being read.
+  if (restoring) {
+    return (
+      <View style={styles.restoring}>
+        <ActivityIndicator color={colors.primary} size="large" />
+      </View>
+    );
+  }
   return (
     <ToastProvider>
       <NavigationContainer>
@@ -107,6 +115,7 @@ export default function RootNavigator() {
 }
 
 const styles = StyleSheet.create({
+  restoring: { flex: 1, alignItems: 'center', justifyContent: 'center' },
   tabBar: {
     backgroundColor: colors.surface,
     borderTopColor: colors.border,

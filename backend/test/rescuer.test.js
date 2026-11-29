@@ -6,7 +6,7 @@ let h;
 before(async () => { h = await startApp(); });
 after(async () => { await h.close(); });
 
-const EXPIRED_MSG = 'Your verification session has expired. Contact the barangay office to finish rescuer verification.';
+const EXPIRED_MSG = 'Your verification session has expired. Sign in again to continue rescuer verification.';
 
 async function signupRescuer(email) {
   const r = await h.api('POST', '/api/auth/signup', {
@@ -63,8 +63,10 @@ test('document upload and rescuers/register require the token; approval syncs bo
   const reg = await register(email, docUploadToken);
   assert.equal(reg.status, 201);
   assert.equal(reg.body.isVerified, false);
-  // token stays valid for a retry; the duplicate is rejected by the UNIQUE email
-  assert.equal((await register(email, docUploadToken)).status, 400);
+  // token stays valid for a retry; a retry while still unverified updates the same row
+  const again = await register(email, docUploadToken);
+  assert.equal(again.status, 200);
+  assert.equal(again.body.rescuerId, reg.body.rescuerId);
 
   // admin approve-by-email syncs rescuers.is_verified
   const appr = await h.api('POST', '/api/admin/rescuers/approve-by-email', { email }, h.admin);
@@ -74,6 +76,9 @@ test('document upload and rescuers/register require the token; approval syncs bo
   assert.equal(rr.status, 'available');
   let uu = await h.dbGet('SELECT is_rescuer_verified FROM users WHERE email=?', [email]);
   assert.equal(uu.is_rescuer_verified, 1);
+
+  // an approved rescuer's rescuers row cannot be registered again
+  assert.equal((await register(email, docUploadToken)).status, 400);
 
   // an approved rescuer's documents cannot be replaced
   const locked = await docs(email, docUploadToken);

@@ -45,7 +45,8 @@
       ],
       "expo-location",
       "expo-status-bar",
-      "expo-build-properties"
+      "expo-build-properties",
+      "expo-secure-store"
     ]
   }
 }

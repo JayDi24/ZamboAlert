@@ -234,7 +234,7 @@ export function RadarView({
                     <Mono style={styles.victimCardTitle}>{v.label}</Mono>
                     <View style={styles.victimCardSubRow}>
                       <Mono style={styles.victimCardSubText}>
-                        {Number.isFinite(v.signalStrength) ? `RSSI ${v.signalStrength} dBm` : "RSSI unavailable"}
+                        {Number.isFinite(v.signalStrength) ? `Pod to victim signal ${v.signalStrength} dBm` : "Pod to victim signal unavailable"}
                       </Mono>
                       <Text style={styles.bullet}>·</Text>
                       <Mono style={styles.victimCardSubText}>{v.lastPing || "Live alert"}</Mono>
