@@ -141,11 +141,34 @@ bool setupLora() {
 }
 
 #if FORWARD_VIA_HTTP || FORWARD_VIA_MQTT
+// Prints why the access point dropped or refused us.
+void onWifiDisconnected(WiFiEvent_t event, WiFiEventInfo_t info) {
+    uint8_t reason = info.wifi_sta_disconnected.reason;
+    Serial.printf("\n[WiFi] disconnected, reason %u (%s)\n", reason,
+                  WiFi.disconnectReasonName((wifi_err_reason_t)reason));
+}
+
+// Lists the networks this board can hear, to compare with WIFI_SSID.
+void printWifiScan() {
+    WiFi.disconnect();
+    delay(200);
+    int n = WiFi.scanNetworks(false, true);
+    Serial.printf("[WiFi] scan found %d network(s)\n", n);
+    for (int i = 0; i < n; i++) {
+        Serial.printf("  '%s' ch %d, %d dBm, auth %d, BSSID %s%s\n",
+                      WiFi.SSID(i).c_str(), (int)WiFi.channel(i), (int)WiFi.RSSI(i),
+                      (int)WiFi.encryptionType(i), WiFi.BSSIDstr(i).c_str(),
+                      WiFi.SSID(i) == WIFI_SSID ? "  <-- target" : "");
+    }
+    WiFi.scanDelete();
+}
+
 void connectWifi() {
     Serial.print("Connecting to WiFi '");
     Serial.print(WIFI_SSID);
     Serial.print("' ");
     WiFi.mode(WIFI_STA);
+    WiFi.onEvent(onWifiDisconnected, ARDUINO_EVENT_WIFI_STA_DISCONNECTED);
     WiFi.begin(WIFI_SSID, WIFI_PASSWORD);
 
     unsigned long start = millis();
@@ -159,6 +182,7 @@ void connectWifi() {
         Serial.println(WiFi.localIP());
     } else {
         Serial.println("WiFi connect failed (will retry in background).");
+        printWifiScan();
     }
 }
 
