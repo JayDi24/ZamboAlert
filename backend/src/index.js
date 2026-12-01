@@ -497,6 +497,26 @@ function requireReader(req, res, next) {
   return res.status(403).json({ error: message, message });
 }
 
+// ── Middleware: Broadcast inbox guard ─────────────────────────────────────────
+// Broadcasts reach approved rescuers and citizens on their phones. Each role
+// keeps its own full account check (requireRescuer / requireCitizen).
+function requireBroadcastInbox(req, res, next) {
+  const match = /^Bearer\s+(\S+)$/i.exec(req.get('Authorization') || '');
+  if (!match) {
+    return res.status(401).json({ message: 'Sign in required.' });
+  }
+  let payload;
+  try {
+    payload = jwt.verify(match[1], JWT_SECRET);
+  } catch (e) {
+    const message = e.name === 'TokenExpiredError' ? 'Session expired. Please sign in again.' : 'Invalid session. Please sign in again.';
+    return res.status(401).json({ message });
+  }
+  if (payload.kind === 'mobile' && payload.role === 'rescuer') return requireRescuer(req, res, next);
+  if (payload.kind === 'mobile' && payload.role === 'citizen') return requireCitizen(req, res, next);
+  return res.status(403).json({ message: 'Only citizens and rescuers have a broadcast inbox.' });
+}
+
 // ── Health check ──────────────────────────────────────────────────────────────
 app.get('/health', (req, res) => {
   res.status(200).json({ status: 'ok', uptime: process.uptime(), timestamp: new Date().toISOString() });
@@ -2317,6 +2337,52 @@ app.post('/api/households/broadcast', requireOfficial, (req, res) => {
       recipientsCount: rows.length, smsSent: false, timestamp: new Date().toISOString(),
     });
   });
+});
+
+// ══════════════════════════════════════════════════════════════════════════════
+// SECTION 7b: Broadcasts to rescuers and citizens
+// ══════════════════════════════════════════════════════════════════════════════
+const BROADCAST_PRIORITIES = new Set(['emergency', 'advisory', 'info']);
+const BROADCAST_AUDIENCES = new Set(['all', 'rescuer', 'citizen']);
+const BROADCAST_INBOX_WINDOW = "datetime('now', '-1 day')";
+
+// POST /api/broadcasts — a dashboard official sends a message to the chosen
+// audience: 'all', 'rescuer', or 'citizen'. Phones pick it up from the inbox.
+app.post('/api/broadcasts', requireOfficial, async (req, res) => {
+  const message = typeof req.body?.message === 'string' ? req.body.message.trim() : '';
+  const priority = req.body?.priority || 'emergency';
+  const audience = req.body?.audience || 'all';
+  if (!message) return res.status(400).json({ message: 'Broadcast message is required.' });
+  if (message.length > 280) return res.status(400).json({ message: 'Broadcast message must be 280 characters or fewer.' });
+  if (!BROADCAST_PRIORITIES.has(priority)) return res.status(400).json({ message: 'Invalid broadcast priority.' });
+  if (!BROADCAST_AUDIENCES.has(audience)) return res.status(400).json({ message: 'Invalid broadcast audience.' });
+  try {
+    const result = await dbRun(
+      'INSERT INTO broadcasts (message, priority, audience, created_by) VALUES (?,?,?,?)',
+      [message, priority, audience, req.official.email || req.official.sub || null]
+    );
+    const row = await dbGet('SELECT id, message, priority, audience, created_at FROM broadcasts WHERE id=?', [result.lastID]);
+    res.status(201).json({ message: 'Broadcast sent.', broadcast: row });
+  } catch (e) {
+    res.status(500).json({ message: 'Failed to send broadcast.' });
+  }
+});
+
+// GET /api/broadcasts/inbox — the rescuer or citizen phone reads recent
+// broadcasts addressed to its role (or to everyone) from the last 24 hours.
+app.get('/api/broadcasts/inbox', requireBroadcastInbox, async (req, res) => {
+  const audience = req.mobileUser.role === 'rescuer' ? 'rescuer' : 'citizen';
+  try {
+    const rows = await dbAll(
+      `SELECT id, message, priority, audience, created_at FROM broadcasts
+       WHERE audience IN ('all', ?) AND created_at >= ${BROADCAST_INBOX_WINDOW}
+       ORDER BY id DESC LIMIT 20`,
+      [audience]
+    );
+    res.json({ broadcasts: rows });
+  } catch (e) {
+    res.status(500).json({ message: 'Database error.' });
+  }
 });
 
 // ══════════════════════════════════════════════════════════════════════════════

@@ -16,6 +16,7 @@
  *  - manpower_transfers (cross-barangay mutual aid)
  *  - manpower_escalations (external agency escalations)
  *  - citizen_sos      (citizen phone GPS SOS and its dispatch progress)
+ *  - broadcasts       (official broadcasts to rescuers, citizens, or both)
  *
  * In-memory structures (NOT persisted — reset on restart):
  *  - podTelemetry[]   (LoRa gateway hardware pods — 90s TTL)
@@ -273,6 +274,18 @@ function createTables() {
         damage_estimate_php REAL,
         status TEXT DEFAULT 'Closed',
         summary_notes TEXT,
+        created_at DATETIME DEFAULT CURRENT_TIMESTAMP
+      )
+    `);
+
+    // ── LGU broadcasts (dashboard → rescuer / citizen mobile inbox) ──────────
+    db.run(`
+      CREATE TABLE IF NOT EXISTS broadcasts (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        message TEXT NOT NULL,
+        priority TEXT NOT NULL DEFAULT 'emergency',
+        audience TEXT NOT NULL DEFAULT 'all',
+        created_by TEXT,
         created_at DATETIME DEFAULT CURRENT_TIMESTAMP
       )
     `);
