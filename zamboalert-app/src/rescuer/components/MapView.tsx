@@ -8,15 +8,21 @@ import { situationColors } from '../assets/displayConfig';
 import { styles } from '../theme/styles';
 import type { PodTelemetry } from '../services/telemetry';
 import type { RescuerCoords } from '../services/rescuerLocation';
+import { LEAFLET_CSS, LEAFLET_JS } from './leafletAssets';
 
+/** Street-tile state reported by the map page: all tiles, some, or none loaded. */
+type BaseMapState = 'loading' | 'online' | 'partial' | 'offline';
+
+// Leaflet is bundled inside the app (leafletAssets.ts), so the map opens and
+// shows GPS markers with no internet. Only the street tiles need a network.
 const LEAFLET_HTML = `
 <!DOCTYPE html>
 <html>
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
-  <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css" integrity="sha256-p4NxAoJBhIIN+hmNHrzRCf9tD/miZyoHS5obTRR9BMY=" crossorigin="" />
-  <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js" integrity="sha256-20nQCchB9co0qIjJZRGuk2/Z9VM+kNiyxNV1lvTlZBo=" crossorigin=""></script>
+  <style>${LEAFLET_CSS}</style>
+  <script>${LEAFLET_JS}</script>
   <style>
     html, body, #map {
       height: 100%;
@@ -121,10 +127,56 @@ const LEAFLET_HTML = `
       zoomControl: false
     }).setView([6.9394, 122.0796], 16);
 
-    L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png', {
+    function postToApp(payload) {
+      var msg = JSON.stringify(payload);
+      if (window.ReactNativeWebView) {
+        window.ReactNativeWebView.postMessage(msg);
+      } else {
+        window.parent.postMessage(msg, '*');
+      }
+    }
+
+    // Plain grid drawn under the street tiles. With no internet the tiles
+    // fail and this grid stays, so markers still sit at their GPS positions.
+    var OfflineGrid = L.GridLayer.extend({
+      createTile: function() {
+        var tile = document.createElement('canvas');
+        var size = this.getTileSize();
+        tile.width = size.x;
+        tile.height = size.y;
+        var ctx = tile.getContext('2d');
+        ctx.fillStyle = '#eef0f3';
+        ctx.fillRect(0, 0, size.x, size.y);
+        ctx.strokeStyle = 'rgba(0,0,0,0.10)';
+        ctx.lineWidth = 1;
+        ctx.strokeRect(0.5, 0.5, size.x - 1, size.y - 1);
+        return tile;
+      }
+    });
+    new OfflineGrid({ zIndex: 0, maxZoom: 19 }).addTo(map);
+
+    var streetTiles = L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png', {
       maxZoom: 19,
-      attribution: '© OpenStreetMap'
+      zIndex: 1,
+      attribution: '© OpenStreetMap',
+      // Transparent 1x1 GIF: a failed tile shows the grid, not a broken image.
+      errorTileUrl: 'data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7'
     }).addTo(map);
+
+    // Count tile results per batch and tell the app whether streets loaded.
+    var tilesLoaded = 0;
+    var tilesFailed = 0;
+    var lastBaseMapState = null;
+    streetTiles.on('loading', function() { tilesLoaded = 0; tilesFailed = 0; });
+    streetTiles.on('tileload', function() { tilesLoaded++; });
+    streetTiles.on('tileerror', function() { tilesFailed++; });
+    streetTiles.on('load', function() {
+      var state = tilesLoaded === 0 ? 'offline' : (tilesFailed > 0 ? 'partial' : 'online');
+      if (state !== lastBaseMapState) {
+        lastBaseMapState = state;
+        postToApp({ type: 'baseMap', state: state });
+      }
+    });
 
     L.control.zoom({
       position: 'bottomright'
@@ -253,12 +305,7 @@ const LEAFLET_HTML = `
     }
 
     function sendReadyMessage() {
-      var msg = JSON.stringify({ type: 'ready' });
-      if (window.ReactNativeWebView) {
-        window.ReactNativeWebView.postMessage(msg);
-      } else {
-        window.parent.postMessage(msg, '*');
-      }
+      postToApp({ type: 'ready' });
     }
 
     map.whenReady(function() {
@@ -422,6 +469,7 @@ export function MapView({
   // Leaflet Map Settings & Refs
   const [mapType, setMapType] = useState<'leaflet' | 'indoor'>('leaflet');
   const [mapReady, setMapReady] = useState(false);
+  const [baseMap, setBaseMap] = useState<BaseMapState>('loading');
   const webViewRef = useRef<any>(null);
   const iframeRef = useRef<HTMLIFrameElement>(null);
 
@@ -504,7 +552,12 @@ export function MapView({
   // Reset ready state when mapType changes to force a fresh hand-shake
   useEffect(() => {
     setMapReady(false);
+    setBaseMap('loading');
   }, [mapType]);
+
+  const applyBaseMapMessage = (state: unknown) => {
+    if (state === 'online' || state === 'partial' || state === 'offline') setBaseMap(state);
+  };
 
   // Web iframe message listener
   useEffect(() => {
@@ -516,6 +569,8 @@ export function MapView({
             setMapReady(true);
           } else if (data.type === 'selectVictim') {
             onSelectVictim(data.id);
+          } else if (data.type === 'baseMap') {
+            applyBaseMapMessage(data.state);
           }
         } catch (err) {
           // Ignore non-JSON messages
@@ -533,6 +588,8 @@ export function MapView({
         setMapReady(true);
       } else if (data.type === 'selectVictim') {
         onSelectVictim(data.id);
+      } else if (data.type === 'baseMap') {
+        applyBaseMapMessage(data.state);
       }
     } catch (err) {
       console.warn("Error parsing WebView message:", err);
@@ -582,15 +639,41 @@ export function MapView({
               <Layers size={14} color="#000000" style={{ marginRight: 6 }} />
             )}
             <Text style={styles.mapHeaderText}>
-              {mapType === 'leaflet' ? 'GPS Online Map' : `Offline Map — Floor ${selectedFloor}`}
+              {mapType === 'leaflet'
+                ? baseMap === 'offline'
+                  ? 'GPS Map — no street map offline'
+                  : 'GPS Map'
+                : `Offline Map — Floor ${selectedFloor}`}
             </Text>
           </View>
           <View style={{ flexDirection: 'row', alignItems: 'center', gap: 10 }}>
             {/* Toggle Switch */}
             <View style={styles.row}>
-              <View style={[styles.mapDotIndicator, { backgroundColor: mapType === 'leaflet' ? '#22c55e' : '#f59e0b' }]} />
+              <View
+                style={[
+                  styles.mapDotIndicator,
+                  {
+                    backgroundColor:
+                      mapType !== 'leaflet' || baseMap === 'partial'
+                        ? '#f59e0b'
+                        : baseMap === 'online'
+                        ? '#22c55e'
+                        : baseMap === 'offline'
+                        ? '#9ca3af'
+                        : '#d1d5db',
+                  },
+                ]}
+              />
               <Mono style={styles.mapHeaderStatusText}>
-                {mapType === 'leaflet' ? 'ONLINE' : 'CACHED'}
+                {mapType !== 'leaflet'
+                  ? 'CACHED'
+                  : baseMap === 'online'
+                  ? 'ONLINE'
+                  : baseMap === 'partial'
+                  ? 'PARTIAL'
+                  : baseMap === 'offline'
+                  ? 'OFFLINE'
+                  : 'LOADING'}
               </Mono>
             </View>
           </View>
@@ -792,6 +875,10 @@ export function MapView({
                 style={{ flex: 1, backgroundColor: '#f3f4f6' }}
                 javaScriptEnabled={true}
                 domStorageEnabled={true}
+                // Reuse street tiles already viewed, even when expired, so
+                // areas seen while online still draw offline (Android only).
+                cacheEnabled={true}
+                cacheMode="LOAD_CACHE_ELSE_NETWORK"
                 onMessage={handleWebViewMessage}
               />
             )}
