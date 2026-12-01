@@ -1,17 +1,31 @@
-// Admin API Key helper
-function getAdminHeaders() {
-  const params = new URLSearchParams(window.location.search);
-  const key = params.get('adminKey') || localStorage.getItem('ZAMBO_ADMIN_KEY') || '';
-  return key ? { 'X-Admin-Key': key } : {};
+// ── ZamboAlert Admin Control Dashboard Logic ────────────────────────────────
+//
+// Names, emails and ID numbers come from public sign-up forms. Never put them
+// into innerHTML: this page holds the admin key, so injected HTML could steal
+// it. Use el() / textContent / element properties instead.
+
+// Admin API key: kept for this browser tab only.
+const KEY_STORAGE = 'ZAMBO_ADMIN_KEY';
+localStorage.removeItem(KEY_STORAGE); // older versions of this page stored it permanently
+
+function getAdminKey() {
+  return sessionStorage.getItem(KEY_STORAGE) || '';
 }
 
-// ── ZamboAlert Admin Control Dashboard Logic ────────────────────────────────
-
 let rescuers = [];
-let stats = {};
+let officials = [];
 let currentFilter = 'all';
 
 // DOM Elements
+const keyPanel = document.getElementById('keyPanel');
+const keyForm = document.getElementById('keyForm');
+const keyInput = document.getElementById('adminKey');
+const keyMessage = document.getElementById('keyMessage');
+const adminContent = document.getElementById('adminContent');
+const viewTabs = document.querySelectorAll('.view-tab');
+const officialList = document.getElementById('officialList');
+const officialEmpty = document.getElementById('officialEmpty');
+const officialCount = document.getElementById('officialCount');
 const rescuerGrid = document.getElementById('rescuerGrid');
 const emptyState = document.getElementById('emptyState');
 const refreshBtn = document.getElementById('refreshBtn');
@@ -23,20 +37,37 @@ const statPending = document.getElementById('statPending');
 const statApproved = document.getElementById('statApproved');
 const statTotal = document.getElementById('statTotal');
 
+/** Creates an element; `text` is always inserted as plain text. */
+function el(tag, className, text) {
+  const node = document.createElement(tag);
+  if (className) node.className = className;
+  if (text !== undefined && text !== null) node.textContent = text;
+  return node;
+}
+
+function actionButton(label, className, onClick) {
+  const button = el('button', `btn ${className}`, label);
+  button.type = 'button';
+  button.addEventListener('click', async () => {
+    button.disabled = true;
+    try {
+      await onClick();
+    } finally {
+      button.disabled = false;
+    }
+  });
+  return button;
+}
+
 // Toast Notification Function
 function showToast(message, type = 'success') {
   const container = document.getElementById('toastContainer');
-  const toast = document.createElement('div');
-  toast.className = `toast ${type === 'success' ? 'toast-success' : 'toast-info'}`;
-  toast.innerHTML = `
-    <svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" class="toast-icon"><path d="M22 11.08V12a10 10 0 1 1-5.93-9.14"/><polyline points="22 4 12 14.01 9 11.01"/></svg>
-    <span>${message}</span>
-  `;
+  const toast = el('div', `toast toast-${type}`, message);
   container.appendChild(toast);
-  
+
   // Animate Entry
   setTimeout(() => toast.classList.add('show'), 10);
-  
+
   // Remove Toast
   setTimeout(() => {
     toast.classList.remove('show');
@@ -44,214 +75,297 @@ function showToast(message, type = 'success') {
   }, 3500);
 }
 
-// Fetch Stats from Backend
-async function fetchStats() {
+// ── Locking & requests ──────────────────────────────────────────────────────
+
+/** Forgets the key, drops all loaded account data and shows the key form. */
+function lock(message) {
+  sessionStorage.removeItem(KEY_STORAGE);
+  rescuers = [];
+  officials = [];
+  officialList.replaceChildren();
+  rescuerGrid.replaceChildren();
+  statPending.textContent = statApproved.textContent = statTotal.textContent = '-';
+  closeImageModal();
+  document.getElementById('modalImage').removeAttribute('src');
+  showKeyPanel(message);
+}
+
+function showKeyPanel(message) {
+  keyMessage.textContent = message;
+  keyPanel.classList.remove('hidden');
+  adminContent.classList.add('hidden');
+  refreshBtn.classList.add('hidden');
+}
+
+function showContent() {
+  keyMessage.textContent = '';
+  keyPanel.classList.add('hidden');
+  adminContent.classList.remove('hidden');
+  refreshBtn.classList.remove('hidden');
+}
+
+/** Calls an admin route. Throws an Error whose message can be shown to the user. */
+async function adminFetch(path, options = {}) {
+  const key = getAdminKey();
+  let res;
   try {
-    const res = await fetch('/api/admin/stats', { headers: getAdminHeaders() });
-    if (!res.ok) throw new Error('Failed to load stats');
-    stats = await res.json();
-    
-    // Update Stats UI
+    res = await fetch(path, { ...options, headers: key ? { 'X-Admin-Key': key } : {} });
+  } catch (e) {
+    throw new Error('Cannot reach the server. Check your connection and try again.');
+  }
+  const data = await res.json().catch(() => null);
+
+  if (res.status === 401) {
+    const message = key ? 'Wrong admin key. Try again.' : 'Enter the admin key to continue.';
+    lock(message);
+    throw new Error(message);
+  }
+  // A 503 with a JSON error means ADMIN_API_KEY is not set; a plain 503 is the host waking up.
+  if (res.status === 503 && data && data.error) {
+    lock(data.error);
+    throw new Error(data.error);
+  }
+  if (!res.ok || data === null) {
+    throw new Error((data && data.error) || `Request failed (${res.status}). Try again.`);
+  }
+  return data;
+}
+
+/** Loads everything. Returns true on success; otherwise shows why. */
+async function loadAll() {
+  try {
+    const [officialRows, stats, rescuerRows] = await Promise.all([
+      adminFetch('/api/admin/officials'),
+      adminFetch('/api/admin/stats'),
+      adminFetch('/api/admin/rescuers'),
+    ]);
+    officials = officialRows;
+    rescuers = rescuerRows;
     statPending.textContent = stats.pendingRescuers;
     statApproved.textContent = stats.approvedRescuers;
     statTotal.textContent = stats.totalRescuers;
+    renderOfficials();
+    renderRescuers();
+    showContent();
+    return true;
   } catch (error) {
-    console.error('Error fetching stats:', error);
-    showToast('Failed to load dashboard metrics.', 'error');
+    console.error('Error loading admin data:', error);
+    if (adminContent.classList.contains('hidden')) {
+      showKeyPanel(error.message);
+    } else {
+      showToast(error.message, 'error');
+    }
+    return false;
   }
 }
 
-// Fetch Rescuers list from Backend
-async function fetchRescuers() {
+/** Runs an approve/reject request, reports the result and reloads the lists. */
+async function runAction(path, fallbackMessage, type = 'success') {
   try {
-    const res = await fetch('/api/admin/rescuers', { headers: getAdminHeaders() });
-    if (!res.ok) throw new Error('Failed to load rescuers');
-    rescuers = await res.json();
-    renderRescuers();
+    const data = await adminFetch(path, { method: 'POST' });
+    showToast(data.message || fallbackMessage, type);
   } catch (error) {
-    console.error('Error fetching rescuers:', error);
-    showToast('Failed to load rescuers list.', 'error');
+    console.error('Admin action failed:', error);
+    showToast(error.message, 'error');
+    if (!keyPanel.classList.contains('hidden')) return; // locked: nothing to reload
   }
+  await loadAll();
 }
+
+// ── Barangay officials ──────────────────────────────────────────────────────
+
+// Only an explicit 0 means pending; older accounts without a value are approved.
+function isPending(official) {
+  return official.official_approved === 0;
+}
+
+function renderOfficials() {
+  const sorted = [...officials].sort((a, b) => Number(isPending(b)) - Number(isPending(a)));
+  const pendingCount = officials.filter(isPending).length;
+
+  officialCount.textContent = `${pendingCount} Pending`;
+  officialList.replaceChildren(...sorted.map(officialRow));
+  officialEmpty.classList.toggle('hidden', sorted.length > 0);
+}
+
+function officialRow(official) {
+  const pending = isPending(official);
+  const row = el('div', 'official-row');
+
+  const meta = el('div', 'profile-meta official-meta');
+  meta.append(el('h4', '', official.name), el('span', 'email', official.email));
+  if (pending && !official.is_verified) {
+    meta.append(el('span', 'phone', 'Email not verified yet'));
+  }
+
+  row.append(meta, el('span', `official-status ${pending ? 'badge-pending' : 'badge-approved'}`,
+    pending ? 'PENDING' : 'APPROVED'));
+
+  const actions = el('div', 'official-actions');
+  if (pending) {
+    const base = `/api/admin/officials/${encodeURIComponent(official.id)}`;
+    actions.append(
+      actionButton('Approve', 'btn-primary', () => runAction(`${base}/approve`, 'Barangay official approved.')),
+      actionButton('Reject', 'btn-danger', async () => {
+        if (!confirm(`Reject ${official.name} (${official.email})? This deletes the registration.`)) return;
+        await runAction(`${base}/reject`, 'Registration rejected.', 'info');
+      }),
+    );
+  }
+  row.append(actions);
+  return row;
+}
+
+// ── Rescuers ────────────────────────────────────────────────────────────────
 
 // Render Rescuers Card Grid
 function renderRescuers() {
   const query = searchInput.value.toLowerCase().trim();
-  
+
   // Filter list
   const filtered = rescuers.filter(r => {
-    // 1. Status Filter
-    if (currentFilter === 'pending' && r.isRescuerVerified !== false) return false;
-    if (currentFilter === 'approved' && r.isRescuerVerified !== true) return false;
-    
+    // 1. Status Filter (the server sends 1 / 0 / null)
+    if (currentFilter === 'pending' && r.isRescuerVerified) return false;
+    if (currentFilter === 'approved' && !r.isRescuerVerified) return false;
+
     // 2. Search query filter
     if (query) {
       const fullName = `${r.firstName} ${r.lastName}`.toLowerCase();
-      const email = r.email.toLowerCase();
+      const email = (r.email || '').toLowerCase();
       const idNum = (r.idNumber || '').toLowerCase();
       return fullName.includes(query) || email.includes(query) || idNum.includes(query);
     }
-    
+
     return true;
   });
 
   // Update List Count badge
   listCount.textContent = `${filtered.length} Listed`;
 
-  // Clear Grid
-  rescuerGrid.innerHTML = '';
-
-  if (filtered.length === 0) {
-    emptyState.classList.remove('hidden');
-    return;
-  }
-  
-  emptyState.classList.add('hidden');
-
-  filtered.forEach(rescuer => {
-    const card = document.createElement('div');
-    card.className = 'rescuer-card';
-    
-    const initials = `${rescuer.firstName[0] || ''}${rescuer.lastName[0] || ''}`.toUpperCase();
-    const isApproved = rescuer.isRescuerVerified;
-    const isEmailVerified = rescuer.isVerified;
-
-    let statusText = 'PENDING';
-    let statusClass = 'badge-pending';
-    if (isApproved) {
-      statusText = 'APPROVED';
-      statusClass = 'badge-approved';
-    } else if (!isEmailVerified) {
-      statusText = 'UNVERIFIED EMAIL';
-      statusClass = 'badge-unverified';
-    }
-
-    card.innerHTML = `
-      <span class="status-badge ${statusClass}">${statusText}</span>
-      
-      <div class="rescuer-card-header">
-        <div class="avatar-circle">${initials}</div>
-        <div class="profile-meta">
-          <h4>${rescuer.firstName} ${rescuer.lastName}</h4>
-          <span class="email">${rescuer.email}</span>
-          <span class="phone">${rescuer.contactNumber}</span>
-        </div>
-      </div>
-
-      <div class="credentials-info">
-        <p>ID Provided: <strong>${rescuer.idType || 'Barangay ID'}</strong></p>
-        <p>ID Number: <strong>${rescuer.idNumber || 'N/A'}</strong></p>
-      </div>
-
-      <!-- Simulated official Barangay ID graphic preview -->
-      <div class="id-card-preview">
-        <div class="id-card-header">
-          <div class="id-seal"></div>
-          <div class="id-header-text">
-            <h5>Republic of the Philippines</h5>
-            <p>Official ${rescuer.idType || 'Barangay ID'} Badge</p>
-          </div>
-        </div>
-        <div class="id-body">
-          <div class="id-photo-placeholder">
-            ${rescuer.idFrontUri 
-              ? `<img src="${rescuer.idFrontUri}" style="width: 100%; height: 100%; object-fit: cover; border-radius: 4px; cursor: zoom-in;" onclick="viewImage('${rescuer.idFrontUri}', '${rescuer.firstName} ${rescuer.lastName} - ID Front')" />`
-              : `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" class="id-photo-icon"><path d="M20 21v-2a4 4 0 0 0-4-4H8a4 4 0 0 0-4 4v2"/><circle cx="12" cy="7" r="4"/></svg>`
-            }
-          </div>
-          <div class="id-details-graph">
-            <h6>${rescuer.lastName.toUpperCase()}, ${rescuer.firstName}</h6>
-            <p>ID NO: ${rescuer.idNumber || 'BRGY-00000'}</p>
-            <p>TITLE: Barangay Emergency Responder</p>
-            <div class="id-barcode"></div>
-          </div>
-        </div>
-      </div>
-
-      <!-- Real uploaded ID photos preview -->
-      <div class="id-images-row">
-        <div class="id-image-wrapper">
-          <span>FRONT SIDE</span>
-          ${rescuer.idFrontUri 
-            ? `<img src="${rescuer.idFrontUri}" class="id-image-preview" onclick="viewImage('${rescuer.idFrontUri}', '${rescuer.firstName} ${rescuer.lastName} - ID Front')" />`
-            : `<div class="id-image-missing">No Front Photo</div>`
-          }
-        </div>
-        <div class="id-image-wrapper">
-          <span>BACK SIDE</span>
-          ${rescuer.idBackUri 
-            ? `<img src="${rescuer.idBackUri}" class="id-image-preview" onclick="viewImage('${rescuer.idBackUri}', '${rescuer.firstName} ${rescuer.lastName} - ID Back')" />`
-            : `<div class="id-image-missing">No Back Photo</div>`
-          }
-        </div>
-      </div>
-
-      <div class="card-actions">
-        ${!isApproved 
-          ? `<button class="btn btn-primary" onclick="approveRescuer('${rescuer.id}')">
-               <svg xmlns="http://www.w3.org/2000/svg" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><polyline points="20 6 9 17 4 12"/></svg>
-               Approve
-             </button>`
-          : `<button class="btn btn-danger" onclick="rejectRescuer('${rescuer.id}')">
-               <svg xmlns="http://www.w3.org/2000/svg" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>
-               Revoke Status
-             </button>`
-        }
-      </div>
-    `;
-
-    rescuerGrid.appendChild(card);
-  });
+  rescuerGrid.replaceChildren(...filtered.map(rescuerCard));
+  emptyState.classList.toggle('hidden', filtered.length > 0);
 }
 
-// Approve Rescuer Network Action
-async function approveRescuer(id) {
-  try {
-    const res = await fetch(`/api/admin/rescuers/${id}/approve`, {
-      method: 'POST',
-      headers: { ...getAdminHeaders() }
-    });
-    if (!res.ok) throw new Error('Approval request failed');
-    const data = await res.json();
-    showToast(data.message || 'Rescuer approved successfully.');
-    
-    // Refresh Data
-    await fetchStats();
-    await fetchRescuers();
-  } catch (error) {
-    console.error('Error approving rescuer:', error);
-    showToast('Failed to approve rescuer.', 'error');
-  }
+function idPhoto(uri, caption, className) {
+  const img = el('img', className);
+  img.src = uri;
+  img.alt = caption;
+  img.addEventListener('click', () => viewImage(uri, caption));
+  return img;
 }
 
-// Reject Rescuer Network Action
-async function rejectRescuer(id) {
-  if (!confirm('Are you sure you want to revoke verification for this rescuer? They will no longer be able to log in.')) return;
-  try {
-    const res = await fetch(`/api/admin/rescuers/${id}/reject`, {
-      method: 'POST',
-      headers: { ...getAdminHeaders() }
-    });
-    if (!res.ok) throw new Error('Revoke request failed');
-    const data = await res.json();
-    showToast(data.message || 'Rescuer status revoked.', 'info');
-    
-    // Refresh Data
-    await fetchStats();
-    await fetchRescuers();
-  } catch (error) {
-    console.error('Error revoking status:', error);
-    showToast('Failed to revoke status.', 'error');
-  }
+function idSide(label, uri, caption) {
+  const wrapper = el('div', 'id-image-wrapper');
+  wrapper.append(
+    el('span', '', label),
+    uri ? idPhoto(uri, caption, 'id-image-preview')
+      : el('div', 'id-image-missing', `No ${label === 'FRONT SIDE' ? 'Front' : 'Back'} Photo`),
+  );
+  return wrapper;
 }
 
-// Event Listeners
+function infoLine(label, value) {
+  const line = el('p', '', `${label}: `);
+  line.append(el('strong', '', value));
+  return line;
+}
+
+function rescuerCard(rescuer) {
+  const firstName = rescuer.firstName || '';
+  const lastName = rescuer.lastName || '';
+  const fullName = `${firstName} ${lastName}`;
+  const idType = rescuer.idType || 'Barangay ID';
+  const isApproved = Boolean(rescuer.isRescuerVerified);
+
+  let statusText = 'PENDING';
+  let statusClass = 'badge-pending';
+  if (isApproved) {
+    statusText = 'APPROVED';
+    statusClass = 'badge-approved';
+  } else if (!rescuer.isVerified) {
+    statusText = 'UNVERIFIED EMAIL';
+    statusClass = 'badge-unverified';
+  }
+
+  const card = el('div', 'rescuer-card');
+
+  const header = el('div', 'rescuer-card-header');
+  const meta = el('div', 'profile-meta');
+  meta.append(el('h4', '', fullName), el('span', 'email', rescuer.email), el('span', 'phone', rescuer.contactNumber));
+  header.append(el('div', 'avatar-circle', `${firstName[0] || ''}${lastName[0] || ''}`.toUpperCase()), meta);
+
+  const credentials = el('div', 'credentials-info');
+  credentials.append(infoLine('ID Provided', idType), infoLine('ID Number', rescuer.idNumber || 'N/A'));
+
+  // Simulated official Barangay ID graphic preview
+  const preview = el('div', 'id-card-preview');
+  const previewHeader = el('div', 'id-card-header');
+  const headerText = el('div', 'id-header-text');
+  headerText.append(el('h5', '', 'Republic of the Philippines'), el('p', '', `Official ${idType} Badge`));
+  previewHeader.append(el('div', 'id-seal'), headerText);
+
+  const body = el('div', 'id-body');
+  const photo = el('div', 'id-photo-placeholder');
+  if (rescuer.idFrontUri) {
+    photo.append(idPhoto(rescuer.idFrontUri, `${fullName} - ID Front`, 'id-photo-thumb'));
+  }
+  const details = el('div', 'id-details-graph');
+  details.append(
+    el('h6', '', `${lastName.toUpperCase()}, ${firstName}`),
+    el('p', '', `ID NO: ${rescuer.idNumber || 'BRGY-00000'}`),
+    el('p', '', 'TITLE: Barangay Emergency Responder'),
+    el('div', 'id-barcode'),
+  );
+  body.append(photo, details);
+  preview.append(previewHeader, body);
+
+  // Real uploaded ID photos preview
+  const images = el('div', 'id-images-row');
+  images.append(
+    idSide('FRONT SIDE', rescuer.idFrontUri, `${fullName} - ID Front`),
+    idSide('BACK SIDE', rescuer.idBackUri, `${fullName} - ID Back`),
+  );
+
+  const base = `/api/admin/rescuers/${encodeURIComponent(rescuer.id)}`;
+  const actions = el('div', 'card-actions');
+  actions.append(isApproved
+    ? actionButton('Revoke Status', 'btn-danger', async () => {
+      if (!confirm('Are you sure you want to revoke verification for this rescuer? They will no longer be able to log in.')) return;
+      await runAction(`${base}/reject`, 'Rescuer status revoked.', 'info');
+    })
+    : actionButton('Approve', 'btn-primary', () => runAction(`${base}/approve`, 'Rescuer approved successfully.')));
+
+  card.append(el('span', `status-badge ${statusClass}`, statusText), header, credentials, preview, images, actions);
+  return card;
+}
+
+// ── Event Listeners ─────────────────────────────────────────────────────────
+
+keyForm.addEventListener('submit', async event => {
+  event.preventDefault();
+  const key = keyInput.value.trim();
+  if (!key) return showKeyPanel('Enter the admin key to continue.');
+  // HTTP headers cannot carry other characters (e.g. curly quotes from a copy-paste).
+  if (/[^\x20-\x7e]/.test(key)) return showKeyPanel('The key has unusual characters. Copy it again.');
+
+  sessionStorage.setItem(KEY_STORAGE, key);
+  keyMessage.textContent = 'Checking… the server may take a minute to wake up.';
+  if (await loadAll()) keyInput.value = '';
+});
+
 refreshBtn.addEventListener('click', async () => {
   refreshBtn.disabled = true;
-  await fetchStats();
-  await fetchRescuers();
-  showToast('Dashboard metrics refreshed.', 'info');
+  if (await loadAll()) showToast('Lists refreshed.', 'info');
   refreshBtn.disabled = false;
+});
+
+viewTabs.forEach(tab => {
+  tab.addEventListener('click', () => {
+    viewTabs.forEach(t => t.classList.toggle('active', t === tab));
+    document.querySelectorAll('.view-panel').forEach(panel => {
+      panel.classList.toggle('hidden', panel.id !== tab.getAttribute('data-view'));
+    });
+  });
 });
 
 searchInput.addEventListener('input', renderRescuers);
@@ -265,18 +379,15 @@ filterTabs.forEach(tab => {
   });
 });
 
-// Initialization load
-window.addEventListener('DOMContentLoaded', async () => {
-  await fetchStats();
-  await fetchRescuers();
-});
+// Initialization load (works without a key only on a local dev server)
+window.addEventListener('DOMContentLoaded', loadAll);
 
 // Image Lightbox Functions
 function viewImage(src, caption) {
   const modal = document.getElementById('imageModal');
   const modalImg = document.getElementById('modalImage');
   const captionText = document.getElementById('modalCaption');
-  
+
   modal.classList.remove('hidden');
   modalImg.src = src;
   captionText.textContent = caption || 'ID Preview';

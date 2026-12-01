@@ -31,7 +31,7 @@
       <nav class="sidebar-menu">
         <a href="#" class="menu-item active">
           <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" class="menu-icon"><path d="M17 21v-2a4 4 0 0 0-4-4H5a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M23 21v-2a4 4 0 0 0-3-3.87"/><path d="M16 3.13a4 4 0 0 1 0 7.75"/></svg>
-          Rescuers Verification
+          Account Approval
         </a>
       </nav>
 
@@ -50,14 +50,49 @@
       <!-- Top Header -->
       <header class="header">
         <div class="header-title">
-          <h2>Rescuers Verification Control</h2>
-          <p>Review credentials and validate official Barangay IDs for disaster response officials.</p>
+          <h2>Account Approval</h2>
+          <p>Approve barangay officials and review rescuer credentials.</p>
         </div>
-        <button id="refreshBtn" class="btn btn-secondary">
+        <button id="refreshBtn" class="btn btn-secondary hidden">
           <svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" class="btn-icon"><path d="M23 4v6h-6M1 20v-6h6"/><path d="M3.51 9a9 9 0 0 1 14.85-3.36L23 10M1 14l4.64 4.36A9 9 0 0 0 20.49 15"/></svg>
           Refresh Panel
         </button>
       </header>
+
+      <!-- Admin Key (required on the online server) -->
+      <section id="keyPanel" class="section-card key-panel hidden">
+        <form id="keyForm" class="key-form">
+          <label for="adminKey">Admin key</label>
+          <input type="password" id="adminKey" autocomplete="off" placeholder="ADMIN_API_KEY">
+          <button type="submit" class="btn btn-primary">Unlock</button>
+        </form>
+        <p id="keyMessage" class="key-message" role="status"></p>
+      </section>
+
+      <div id="adminContent" class="hidden">
+
+      <div class="filter-tabs view-tabs">
+        <button class="view-tab filter-button active" data-view="officialsView">Officials</button>
+        <button class="view-tab filter-button" data-view="rescuersView">Rescuers</button>
+      </div>
+
+      <!-- Barangay Officials -->
+      <section id="officialsView" class="view-panel">
+        <div class="section-card">
+          <div class="section-card-header">
+            <h3>Barangay Officials</h3>
+            <span class="badge" id="officialCount">0 Pending</span>
+          </div>
+          <div id="officialEmpty" class="empty-state hidden">
+            <h4>No officials yet</h4>
+            <p>New barangay official sign-ups will appear here.</p>
+          </div>
+          <div id="officialList"></div>
+        </div>
+      </section>
+
+      <!-- Rescuers -->
+      <div id="rescuersView" class="view-panel hidden">
 
       <!-- Dashboard Statistics Grid -->
       <section class="stats-grid">
@@ -131,6 +166,9 @@
           </div>
         </div>
       </section>
+
+      </div>
+      </div>
 
     </main>
   </div>
