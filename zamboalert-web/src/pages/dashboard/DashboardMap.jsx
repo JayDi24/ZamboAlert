@@ -22,6 +22,7 @@ import {
   radioSummary,
 } from "./loraRange";
 import { DRIFT_THRESHOLD_M, useSteadyPodPositions } from "./podDriftFilter";
+import { MapPlaceSearch } from "./MapPlaceSearch";
 
 // Rescuer GPS older than this is drawn greyed out as possibly stale.
 const RESCUER_LOCATION_STALE_SEC = 120;
@@ -1359,15 +1360,19 @@ export function TacticalMap({
         </div>
       </div>
 
-      {/* Top Right: Location & Tactical Status */}
-      <div className="absolute top-3 right-3 z-[1000] bg-white/95 backdrop-blur-md px-3 py-1.5 rounded-xl border border-slate-200/80 shadow-md text-xs font-mono text-slate-700 flex items-center gap-2">
-        <MapPin size={13} className="text-red-600" />
-        <span>6.9214° N, 122.0790° E · Tumaga</span>
-        {is3D && (
-          <span className="text-[10px] bg-slate-900 text-amber-400 px-1.5 py-0.5 rounded font-bold">
-            3D MODELS
-          </span>
-        )}
+      <div className="absolute top-3 right-3 z-[1000] flex flex-col items-end gap-2">
+        <MapPlaceSearch mapRef={mapRef} token={mapboxToken} is3D={is3D} />
+
+        {/* Top Right: Location & Tactical Status */}
+        <div className="bg-white/95 backdrop-blur-md px-3 py-1.5 rounded-xl border border-slate-200/80 shadow-md text-xs font-mono text-slate-700 flex items-center gap-2">
+          <MapPin size={13} className="text-red-600" />
+          <span>6.9214° N, 122.0790° E · Tumaga</span>
+          {is3D && (
+            <span className="text-[10px] bg-slate-900 text-amber-400 px-1.5 py-0.5 rounded font-bold">
+              3D MODELS
+            </span>
+          )}
+        </div>
       </div>
 
       {/* Bottom Left: Map Legend */}
