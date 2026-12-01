@@ -1,6 +1,7 @@
 import { useState } from "react";
 import {
-  CheckCircle,
+  AlertTriangle,
+  ChevronRight,
   Compass,
   Download,
   Eye,
@@ -114,151 +115,72 @@ export default function DashboardContent({
     fetchRescuers();
   };
 
-  const renderMapTab = () => (
-    <>
-      <aside className="w-80 flex-shrink-0 bg-white rounded-2xl border border-slate-200 shadow-sm flex flex-col overflow-hidden">
-        <div className="p-4 border-b border-slate-100 bg-slate-50/60 flex items-center justify-between">
-          <div>
-            <h3 className="text-xs font-bold uppercase tracking-wider text-slate-900 font-mono">SOS Alerts Queue</h3>
-            <p className="text-[10px] text-slate-500">Live incoming emergency signals</p>
-          </div>
-          <span className="px-2 py-0.5 bg-red-50 text-red-700 border border-red-200 text-[10px] font-mono font-bold rounded-full">
-            {alerts.filter((alert) => alert.status !== "resolved").length} Active
+  const renderMapStatus = () => {
+    const activeSos = alerts.filter((alert) => alert.status !== "resolved");
+    // SOS without a GPS fix has no marker, so the chip is its only trace on this tab.
+    const withoutLocation = activeSos.filter((alert) => alert.lat == null || alert.lng == null).length;
+
+    return (
+      <>
+        {activeSos.length > 0 && (
+          <button
+            type="button"
+            onClick={() => setActiveTab("alerts")}
+            title="Open SOS Stream"
+            className="pointer-events-auto min-h-[48px] px-4 bg-red-700 hover:bg-red-800 text-white text-xs font-bold font-mono rounded-xl shadow-md flex items-center gap-2 cursor-pointer"
+          >
+            <AlertTriangle size={16} />
+            <span>
+              {activeSos.length} SOS{withoutLocation > 0 ? ` · ${withoutLocation} no location` : ""}
+            </span>
+            <ChevronRight size={14} />
+          </button>
+        )}
+        <div className="pointer-events-auto min-h-[34px] px-3 bg-white/95 backdrop-blur-md rounded-xl border border-slate-200/80 shadow-md text-[11px] font-mono text-slate-600 flex items-center gap-2">
+          <PingDot active={pods.length > 0} />
+          <span>
+            {pods.length > 0 ? `${pods.length} live pod${pods.length === 1 ? "" : "s"}` : "Waiting for live telemetry"}
           </span>
         </div>
+      </>
+    );
+  };
 
-        <div className="flex-1 overflow-y-auto custom-scrollbar p-3 space-y-2.5">
-          {alerts.length === 0 ? (
-            <div className="flex flex-col items-center justify-center py-16 text-center text-slate-400 gap-2">
-              <CheckCircle size={32} className="text-emerald-500" />
-              <span className="text-xs font-medium">All SOS requests are clear and resolved</span>
-            </div>
-          ) : (
-            alerts.map((alert) => {
-              const isSelected = selectedAlert === alert.id;
-              const isUnassigned = alert.status === "unassigned";
+  const renderQuickOperations = () => (
+    <div role="group" aria-label="Quick Operations" className="pointer-events-auto flex items-center gap-2 p-1.5 bg-white/95 backdrop-blur-md rounded-2xl border border-slate-200/80 shadow-lg">
+      <MapAction icon={Volume2} label="LoRa Mesh Broadcast" onClick={() => setShowBroadcast(true)} className="bg-red-700 hover:bg-red-800 text-white" />
+      <MapAction icon={MessageSquare} label="Message Rescuer" onClick={() => setShowCallRescuerModal(true)} className="bg-slate-800 hover:bg-slate-900 text-white" />
+      <MapAction icon={Home} label="Residents (SMS off)" title="Resident Broadcast (SMS not connected)" onClick={() => setActiveTab("residents")} className="bg-slate-50 hover:bg-slate-100 border border-slate-200 text-slate-700" />
+    </div>
+  );
 
-              return (
-                <div
-                  key={alert.id}
-                  onClick={() => setSelectedAlert(isSelected ? null : alert.id)}
-                  className={`p-4 rounded-xl border transition-all cursor-pointer ${
-                    isSelected
-                      ? "bg-red-50/40 border-red-300 shadow-sm"
-                      : isUnassigned
-                      ? "bg-red-50/15 border-red-200 animate-pulse-border-red"
-                      : "bg-white border-slate-200/80 hover:border-slate-300"
-                  }`}
-                >
-                  <div className="flex items-center justify-between">
-                    <span className="text-xs font-mono font-bold text-red-700">{alert.id}</span>
-                    <span className="text-[10px] font-mono text-slate-400">{alert.time}</span>
-                  </div>
-                  <div className="text-xs font-bold text-slate-900 mt-1">{alert.name}</div>
-                  <div className="text-[11px] text-slate-500 mt-0.5">{alert.zone}</div>
-                  {alert.message && (
-                    <div className="text-[11px] text-slate-600 italic bg-slate-50 p-2 rounded-lg border border-slate-100 mt-2 truncate">
-                      “{alert.message}”
-                    </div>
-                  )}
-                  <div className="mt-3 flex items-center justify-between pt-2 border-t border-slate-100">
-                    <StatusBadge status={alert.status} dispatchStatus={alert.dispatchStatus} assignedTo={alert.assignedTo} />
-                  </div>
-                  {isUnassigned && (
-                    <button
-                      onClick={(event) => {
-                        event.stopPropagation();
-                        setDispatchTarget(alert);
-                      }}
-                      className="mt-3 w-full py-2 bg-red-700 hover:bg-red-800 text-white font-bold text-xs uppercase tracking-wider rounded-lg transition-colors cursor-pointer flex items-center justify-center gap-1.5"
-                    >
-                      Dispatch Unit
-                    </button>
-                  )}
-                  {alert.status === "assigned" && (
-                    <button
-                      onClick={(event) => {
-                        event.stopPropagation();
-                        handleResolve(alert.id);
-                      }}
-                      className="mt-3 w-full py-2 bg-emerald-600 hover:bg-emerald-700 text-white font-bold text-xs uppercase tracking-wider rounded-lg transition-colors cursor-pointer flex items-center justify-center gap-1.5"
-                    >
-                      Mark Resolved
-                    </button>
-                  )}
-                </div>
-              );
-            })
-          )}
-        </div>
-      </aside>
-
-      <main className="flex-1 bg-white rounded-2xl border border-slate-200 shadow-sm overflow-hidden flex flex-col relative">
-        <div className="flex items-center justify-between px-4 py-3 border-b border-slate-200 bg-slate-50/60">
-          <div className="flex items-center gap-2 text-xs font-bold uppercase tracking-wider text-slate-700 font-mono">
-            <MapPinIcon />
-            <span>Field view</span>
-          </div>
-          <div className="flex items-center gap-2 text-[10px] font-mono text-slate-500">
-            <span className="inline-flex items-center gap-1.5">
-              <PingDot active={pods.length > 0} />
-              {(() => {
-                const activeSos = alerts.filter((a) => a.status !== "resolved").length;
-                const parts = [];
-                if (activeSos > 0) parts.push(`${activeSos} phone SOS`);
-                if (pods.length > 0) parts.push(`${pods.length} live pod${pods.length === 1 ? "" : "s"}`);
-                return parts.length > 0 ? parts.join(" · ") : "Waiting for live telemetry";
-              })()}
-            </span>
-          </div>
-        </div>
-
-        <div className="flex-1">
-          {/* Map rendering is kept in the extracted map module. */}
-          <TacticalMap
-            alerts={alerts}
-            rescuers={rescuers}
-            casualties={casualtyLogs}
-            pods={pods}
-            selected={selectedAlert}
-            onSelect={(id) => {
-              setSelectedAlert((previous) => (previous === id ? null : id));
-              setSelectedCasualtyId(null);
-            }}
-            selectedCasualtyId={selectedCasualtyId}
-            onSelectCasualty={(id) => {
-              setSelectedCasualtyId((previous) => (previous === id ? null : id));
-              setSelectedAlert(null);
-            }}
-            onDispatchToTarget={handleDispatch}
-          />
-        </div>
-      </main>
-
-      <aside className="w-72 flex-shrink-0 bg-white rounded-2xl border border-slate-200 shadow-sm flex flex-col overflow-hidden">
-        <div className="p-4 border-b border-slate-100 bg-slate-50/60">
-          <h3 className="text-xs font-bold uppercase tracking-wider text-slate-900 font-mono">Quick Operations</h3>
-          <p className="text-[10px] text-slate-500">Fast action emergency dispatches</p>
-        </div>
-
-        <div className="p-4 flex flex-col gap-2.5">
-          <button onClick={() => setShowBroadcast(true)} className="w-full py-3 px-4 bg-red-700 hover:bg-red-800 text-white font-bold text-xs rounded-xl transition-all shadow-sm flex items-center gap-2.5 cursor-pointer">
-            <Volume2 size={16} />
-            <span>LoRa Mesh Broadcast</span>
-          </button>
-
-          <button onClick={() => setShowCallRescuerModal(true)} className="w-full py-3 px-4 bg-slate-800 hover:bg-slate-900 text-white font-bold text-xs rounded-xl transition-all shadow-sm flex items-center gap-2.5 cursor-pointer">
-            <MessageSquare size={16} />
-            <span>Message Rescuer</span>
-          </button>
-
-          <button onClick={() => setActiveTab("residents")} className="w-full py-2.5 px-4 bg-slate-50 hover:bg-slate-100 border border-slate-200 text-slate-700 font-bold text-xs rounded-xl transition-all flex items-center gap-2.5 cursor-pointer">
-            <Home size={15} />
-            <span>Resident Broadcast (SMS not connected)</span>
-          </button>
-        </div>
-      </aside>
-    </>
+  const renderMapTab = () => (
+    <main className="flex-1 min-w-0 relative bg-white rounded-2xl border border-slate-200 shadow-sm overflow-hidden">
+      <div className="absolute inset-0">
+        {/* Map rendering is kept in the extracted map module. */}
+        <TacticalMap
+          alerts={alerts}
+          rescuers={rescuers}
+          casualties={casualtyLogs}
+          pods={pods}
+          selected={selectedAlert}
+          onSelect={(id) => {
+            setSelectedAlert((previous) => (previous === id ? null : id));
+            setSelectedCasualtyId(null);
+          }}
+          selectedCasualtyId={selectedCasualtyId}
+          onSelectCasualty={(id) => {
+            setSelectedCasualtyId((previous) => (previous === id ? null : id));
+            setSelectedAlert(null);
+          }}
+          onDispatchToTarget={handleDispatch}
+          onRequestDispatch={setDispatchTarget}
+          onResolve={handleResolve}
+          statusSlot={renderMapStatus()}
+          actionSlot={renderQuickOperations()}
+        />
+      </div>
+    </main>
   );
 
   const renderAlertsTab = () => (
@@ -678,7 +600,7 @@ export default function DashboardContent({
         </div>
       </header>
 
-      <div className="flex-1 flex overflow-hidden p-4 gap-4">
+      <div className={`flex-1 flex overflow-hidden gap-4 ${activeTab === "map" ? "p-2 md:p-3" : "p-4"}`}>
         {renderContent()}
       </div>
 
@@ -723,6 +645,18 @@ function StatCard({ label, value, tone = "slate" }) {
   );
 }
 
-function MapPinIcon() {
-  return <span className="inline-flex h-3.5 w-3.5 rounded-full bg-red-600 ring-4 ring-red-100" />;
+// Quick operation over the map: icon only on a narrow map, icon + label from 900px.
+function MapAction({ icon: Icon, label, title, onClick, className }) {
+  return (
+    <button
+      type="button"
+      onClick={onClick}
+      aria-label={title || label}
+      title={title || label}
+      className={`min-h-[48px] min-w-[48px] px-3 font-bold text-xs rounded-xl transition-colors cursor-pointer flex items-center justify-center gap-2 ${className}`}
+    >
+      <Icon size={18} />
+      <span className="hidden @min-[900px]:inline whitespace-nowrap">{label}</span>
+    </button>
+  );
 }
