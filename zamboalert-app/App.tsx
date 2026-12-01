@@ -16,6 +16,7 @@ import { colors } from './src/theme/colors';
 import { AuthProvider } from './src/context/AuthContext';
 import { AppStateProvider } from './src/context/AppStateContext';
 import RootNavigator from './src/navigation/RootNavigator';
+import BroadcastListener from './src/components/BroadcastListener';
 
 function AmbientBackground() {
   return (
@@ -49,6 +50,7 @@ export default function App() {
         <AuthProvider>
           <AppStateProvider>
             <StatusBar style="dark" />
+            <BroadcastListener />
             <View style={styles.appBackground}>
               <AmbientBackground />
               <View style={styles.contentLayer}>
