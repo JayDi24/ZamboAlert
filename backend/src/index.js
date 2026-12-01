@@ -43,6 +43,8 @@ const LOCKOUT_MS               = 15 * 60 * 1000;   // 15 min
 const MAX_CODE_ATTEMPTS        = 5;   // wrong guesses per email/2FA/reset code
 const MAX_LOGIN_FAILURES       = 5;   // wrong passwords before lockout
 const MAX_2FA_RESENDS          = 3;   // resends per password-verified 2FA challenge
+const DASHBOARD_SESSION_MS     = 60 * 60 * 1000;            // 1 h dashboard JWT
+const TRUSTED_DEVICE_TTL_MS    = 30 * 24 * 60 * 60 * 1000;  // 30 days, never extended
 // Citizen SOS: no heartbeat for 10 min = stale (no virtual pod on the map).
 const CITIZEN_SOS_TTL_MS       = 10 * 60 * 1000;   // 10 min
 const CITIZEN_SOS_LIST_MS      = 24 * 60 * 60 * 1000; // 24 h: open SOS stay in GET /api/sos
@@ -307,6 +309,56 @@ function twoFaEmailHtml(username, code) {
     <div style="font-size:24px;font-weight:bold;text-align:center;padding:15px;background:#fef2f2;border:1px dashed #f87171;color:#b91c1c;margin:20px 0;border-radius:4px;letter-spacing:4px;">${code}</div>
     <p style="font-size:12px;color:#6b7280;text-align:center;">Expires in 5 minutes.</p>
   </div>`;
+}
+
+// ── Dashboard session & trusted browsers ──────────────────────────────────────
+
+/** Response body that signs an official into the web dashboard. */
+function buildDashboardSession(user) {
+  const name = `${user.first_name} ${user.last_name}`.trim();
+  const token = jwt.sign(
+    { sub: name, email: user.email, role: user.role },
+    JWT_SECRET,
+    { expiresIn: Math.floor(DASHBOARD_SESSION_MS / 1000) }
+  );
+  return {
+    success: true, message: 'Login successful.', token,
+    user: name, expiry: Date.now() + DASHBOARD_SESSION_MS,
+  };
+}
+
+const hashDeviceToken = token => crypto.createHash('sha256').update(token).digest('hex');
+
+/**
+ * Remembers a browser that just passed the 2FA code and returns its token, or
+ * undefined if it could not be saved (sign-in must still succeed then).
+ */
+async function trustDevice(userId) {
+  const token = crypto.randomBytes(32).toString('hex');
+  try {
+    await dbRun('DELETE FROM trusted_devices WHERE user_id=? AND expires_at<=?', [userId, Date.now()]);
+    await dbRun('INSERT INTO trusted_devices (token_hash, user_id, expires_at) VALUES (?, ?, ?)',
+      [hashDeviceToken(token), userId, Date.now() + TRUSTED_DEVICE_TTL_MS]);
+    return token;
+  } catch (e) {
+    console.error('Could not remember this browser:', e.message);
+    return undefined;
+  }
+}
+
+/** True only for an unexpired token issued to this user. Errors mean "ask for a code". */
+async function isTrustedDevice(userId, token) {
+  if (typeof token !== 'string' || !token) return false;
+  try {
+    const row = await dbGet(
+      'SELECT 1 AS found FROM trusted_devices WHERE token_hash=? AND user_id=? AND expires_at>?',
+      [hashDeviceToken(token), userId, Date.now()]
+    );
+    return Boolean(row);
+  } catch (e) {
+    console.error('Could not check the remembered browser:', e.message);
+    return false;
+  }
 }
 
 // ── Middleware: Admin key guard ────────────────────────────────────────────────
@@ -1216,6 +1268,10 @@ app.post('/api/auth/login', async (req, res) => {
         if (isOfficialPending(user)) {
           return res.status(403).json({ error: OFFICIAL_PENDING_MSG, message: OFFICIAL_PENDING_MSG });
         }
+        // A browser that passed the code in the last 30 days needs no new one.
+        if (await isTrustedDevice(user.id, req.body.deviceToken)) {
+          return res.json({ ...buildDashboardSession(user), trustedDevice: true });
+        }
         const code = generateCode();
         const expires = Date.now() + TWO_FA_TTL_MS;
         // New password-verified challenge: hashed code, fresh attempt/resend counters.
@@ -1296,16 +1352,8 @@ app.post('/api/auth/verify-2fa', async (req, res) => {
     return fail(500, 'Database error.');
   }
 
-  const token = jwt.sign(
-    { sub: `${user.first_name} ${user.last_name}`.trim(), email: user.email, role: user.role },
-    JWT_SECRET,
-    { expiresIn: '1h' }
-  );
-  return res.json({
-    success: true, message: 'Login successful.', token,
-    user: `${user.first_name} ${user.last_name}`.trim(),
-    expiry: Date.now() + 60 * 60 * 1000,
-  });
+  const deviceToken = await trustDevice(user.id);
+  return res.json({ ...buildDashboardSession(user), deviceToken });
 });
 
 // POST /api/auth/forgot-password  /  POST /api/auth/request-reset
@@ -1374,6 +1422,8 @@ app.post('/api/auth/reset-password', async (req, res) => {
       [sha256(newPassword), bcryptHash, user.id, user.password_reset_code]
     );
     if (result.changes !== 1) return res.status(400).json(invalid);
+    // Every remembered browser must pass the 2FA code again.
+    await dbRun('DELETE FROM trusted_devices WHERE user_id=?', [user.id]);
     return res.json({ success: true, message: 'Password reset successfully.' });
   } catch (e) {
     return res.status(500).json({ error: 'Failed to reset password.', message: 'Failed to reset password.' });

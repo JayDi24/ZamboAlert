@@ -210,6 +210,17 @@ function createTables() {
     db.run('ALTER TABLE rescuer_reports ADD COLUMN latitude REAL', () => {});
     db.run('ALTER TABLE rescuer_reports ADD COLUMN longitude REAL', () => {});
 
+    // ── Trusted browsers (dashboard 2FA) ──────────────────────────────────────
+    // A browser that passed the 2FA code may sign in with the password only
+    // until expires_at (ms). Only the SHA-256 of its token is stored.
+    db.run(`
+      CREATE TABLE IF NOT EXISTS trusted_devices (
+        token_hash TEXT PRIMARY KEY,
+        user_id TEXT NOT NULL,
+        expires_at INTEGER NOT NULL
+      )
+    `);
+
     // ── Settings ──────────────────────────────────────────────────────────────
     db.run(`
       CREATE TABLE IF NOT EXISTS settings (

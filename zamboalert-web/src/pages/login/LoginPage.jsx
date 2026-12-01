@@ -19,6 +19,34 @@ import LoginFormCard from "./LoginFormCard";
 import ViewHeader from "./ViewHeader";
 import PasswordStrengthMeter from "./PasswordStrengthMeter";
 
+// Tokens that let this browser skip the 2FA code for 30 days, one per email so
+// two officials can share a PC. Logout keeps them. The password is still needed.
+const TRUSTED_BROWSER_KEY = "zamboalert_trusted_browser";
+
+function readTrustedTokens() {
+  try {
+    const saved = JSON.parse(localStorage.getItem(TRUSTED_BROWSER_KEY));
+    return saved && typeof saved === "object" ? saved : {};
+  } catch {
+    return {};
+  }
+}
+
+function getTrustedToken(login) {
+  return readTrustedTokens()[login.trim().toLowerCase()];
+}
+
+function saveTrustedToken(login, deviceToken) {
+  try {
+    localStorage.setItem(
+      TRUSTED_BROWSER_KEY,
+      JSON.stringify({ ...readTrustedTokens(), [login.trim().toLowerCase()]: deviceToken })
+    );
+  } catch {
+    // Storage blocked or full: the next sign-in asks for a code again.
+  }
+}
+
 export default function LoginPage() {
   const navigate = useNavigate();
 
@@ -176,6 +204,18 @@ export default function LoginPage() {
     return () => clearInterval(resendRef.current);
   }, [view, resendTimer === 60]);
 
+  const startSession = (data) => {
+    localStorage.setItem(
+      "zamboalert_auth",
+      JSON.stringify({
+        token: data.token,
+        user: data.user,
+        expiry: data.expiry,
+      })
+    );
+    navigate("/dashboard");
+  };
+
   const handleLogin = async (e) => {
     e.preventDefault();
     if (isLoggingInRef.current) return;
@@ -192,6 +232,7 @@ export default function LoginPage() {
           email: cleanEmail,
           username: cleanEmail,
           password,
+          deviceToken: getTrustedToken(cleanEmail),
         }),
       });
       const data = await response.json().catch(() => ({}));
@@ -201,6 +242,12 @@ export default function LoginPage() {
           setEmail(data.email || cleanEmail);
           setView("verify");
           showNotificationMsg("Your email is not verified yet. A verification code has been sent to your email.", "warning");
+          return;
+        }
+
+        // Remembered browser: signed in without a new code.
+        if (data.trustedDevice) {
+          startSession(data);
           return;
         }
 
@@ -309,15 +356,8 @@ export default function LoginPage() {
       const data = await response.json();
 
       if (response.ok) {
-        localStorage.setItem(
-          "zamboalert_auth",
-          JSON.stringify({
-            token: data.token,
-            user: data.user,
-            expiry: data.expiry,
-          })
-        );
-        navigate("/dashboard");
+        if (data.deviceToken) saveTrustedToken(username, data.deviceToken);
+        startSession(data);
       } else {
         showNotificationMsg(data.message || "Invalid MFA Code!", "error");
       }
