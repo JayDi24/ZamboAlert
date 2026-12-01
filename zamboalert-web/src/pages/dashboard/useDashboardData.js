@@ -11,7 +11,7 @@ import {
   Users,
 } from "lucide-react";
 import { useNavigate } from "react-router-dom";
-import { INITIAL_ALERTS, INITIAL_RESCUERS, useNow } from "./dashboardData";
+import { CITIZEN_APP_GATEWAY_ID, INITIAL_ALERTS, INITIAL_RESCUERS, useNow } from "./dashboardData";
 import { apiFetch, fetchCitizenSos, fetchTelemetry } from "./dashboardApi";
 
 const formatLat = (value) =>
@@ -61,7 +61,6 @@ export function useDashboardData() {
   const [rescuers, setRescuers] = useState(INITIAL_RESCUERS);
   const [selectedAlert, setSelectedAlert] = useState(null);
   const [dispatchTarget, setDispatchTarget] = useState(null);
-  const [showBroadcast, setShowBroadcast] = useState(false);
   const [showCallRescuerModal, setShowCallRescuerModal] = useState(false);
   const [activeTab, setActiveTab] = useState("map");
   const [isSidebarCollapsed, setIsSidebarCollapsed] = useState(false);
@@ -261,7 +260,13 @@ export function useDashboardData() {
     try {
       const response = await fetchTelemetry();
       if (!response.ok) throw new Error(`Pod telemetry request failed: ${response.status}`);
-      setPods(await response.json());
+      const telemetry = await response.json();
+      if (!Array.isArray(telemetry)) return;
+      // Phone SOS also comes back here as virtual pods (gateway CITIZEN-APP-GATEWAY).
+      // The dashboard already shows those from GET /api/sos, so keep only hardware
+      // pods: otherwise each phone SOS gets a second marker, a LoRa range ring,
+      // and counts as a "live pod".
+      setPods(telemetry.filter((pod) => pod.gatewayId !== CITIZEN_APP_GATEWAY_ID));
     } catch (error) {
       console.error("Failed to fetch pod telemetry", error);
     }
@@ -409,8 +414,6 @@ export function useDashboardData() {
     setSelectedCasualtyId,
     dispatchTarget,
     setDispatchTarget,
-    showBroadcast,
-    setShowBroadcast,
     showCallRescuerModal,
     setShowCallRescuerModal,
     activeTab,

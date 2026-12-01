@@ -5,6 +5,10 @@ export const INITIAL_RESCUERS = [];
 export const MESH_NODES = [];
 export const TUMAGA_BUILDINGS = [];
 
+// Citizen phone SOS reports are mirrored on GET /api/telemetry as virtual pods
+// under this gateway ID; it isn't a real device.
+export const CITIZEN_APP_GATEWAY_ID = "CITIZEN-APP-GATEWAY";
+
 export function useNow() {
   const [now, setNow] = useState(new Date());
   useEffect(() => {

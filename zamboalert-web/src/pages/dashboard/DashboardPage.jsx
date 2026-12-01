@@ -17,7 +17,7 @@ export default function DashboardPage() {
   }
 
   return (
-    <div className="h-screen w-screen bg-slate-100 flex overflow-hidden text-slate-800 antialiased font-sans">
+    <div className="h-dvh w-full bg-slate-100 flex overflow-hidden text-slate-800 antialiased font-sans">
       {dashboard.isMobileSidebarOpen && (
         <div
           onClick={() => dashboard.setIsMobileSidebarOpen(false)}
@@ -51,8 +51,6 @@ export default function DashboardPage() {
         setSelectedCasualtyId={dashboard.setSelectedCasualtyId}
         dispatchTarget={dashboard.dispatchTarget}
         setDispatchTarget={dashboard.setDispatchTarget}
-        showBroadcast={dashboard.showBroadcast}
-        setShowBroadcast={dashboard.setShowBroadcast}
         showCallRescuerModal={dashboard.showCallRescuerModal}
         setShowCallRescuerModal={dashboard.setShowCallRescuerModal}
         activeTab={dashboard.activeTab}

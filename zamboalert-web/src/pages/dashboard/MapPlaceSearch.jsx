@@ -224,7 +224,7 @@ export function MapPlaceSearch({ mapRef, token, is3D }) {
   const showClear = !loading && (query.length > 0 || hasPin);
 
   return (
-    <div ref={containerRef} className="relative w-72">
+    <div ref={containerRef} className="relative w-full">
       <div className="flex items-center gap-2 h-[34px] px-3 bg-white/95 backdrop-blur-md rounded-xl border border-slate-200/80 shadow-md text-xs focus-within:border-red-300 focus-within:ring-2 focus-within:ring-red-100">
         <Search size={14} className="text-slate-400 shrink-0" />
         <input

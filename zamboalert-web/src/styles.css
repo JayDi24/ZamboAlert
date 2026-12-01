@@ -195,21 +195,6 @@
   animation: dash-flow 1.2s linear infinite;
 }
 
-@keyframes pulse-border-red {
-  0%, 100% {
-    border-color: rgba(220, 38, 38, 0.2);
-    box-shadow: 0 0 0 0 rgba(220, 38, 38, 0);
-  }
-  50% {
-    border-color: rgba(220, 38, 38, 0.6);
-    box-shadow: 0 0 12px 2px rgba(220, 38, 38, 0.15);
-  }
-}
-
-.animate-pulse-border-red {
-  animation: pulse-border-red 2.5s cubic-bezier(0.4, 0, 0.6, 1) infinite;
-}
-
 /* Custom modern scrollbar styling */
 .custom-scrollbar::-webkit-scrollbar {
   width: 6px;
@@ -227,6 +212,11 @@
 }
 
 /* Mapbox GL Overrides */
+/* An open popup sits above the floating map controls so it stays usable on small screens. */
+.mapboxgl-popup {
+  z-index: 1020;
+}
+
 .mapboxgl-popup-content {
   border-radius: 12px !important;
   box-shadow: 0 10px 25px -5px rgba(0, 0, 0, 0.25), 0 8px 10px -6px rgba(0, 0, 0, 0.15) !important;
