@@ -23,9 +23,11 @@
 // its J-side pins have no free holes. Was GPIO 26.
 #define LORA_DIO0_PIN  4
 #define LORA_FREQ_HZ   433E6
-// Set to 2 dBm (minimum power, only ~18mA current) to guarantee zero brownout
-// while testing on USB power and breadboard. Still easily covers 50+ meters.
-#define LORA_TX_POWER_DBM 2
+// 17 dBm for field range. Wire the LoRa module's 3.3V and GND straight to the
+// ESP32 3V3/GND pins, not through the breadboard rails, or TX fails.
+// Drop to 2 dBm (minimum power, ~18mA) if the pod resets on transmit while
+// running on USB power.
+#define LORA_TX_POWER_DBM 17
 #define LORA_SF        9
 #define LORA_BW_HZ     125E3
 #define LORA_SYNC_WORD 0x12
