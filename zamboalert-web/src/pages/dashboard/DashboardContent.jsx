@@ -1,6 +1,5 @@
 import { useState } from "react";
 import {
-  BarChart2,
   CheckCircle,
   Compass,
   Download,
@@ -71,7 +70,7 @@ export default function DashboardContent({
     alerts: "SOS Emergency Stream",
     residents: "Resident Registry & Broadcast Log",
     units: "Units & Barangay Tanods",
-    reports: "ZCDRRMO Incident Reports & Analytics",
+    reports: "BDRRMO Incident Reports & Analytics",
     victims: "Victims Database & Casualty Logs",
     approvals: "Rescuer Verification Approvals",
     personnel: "Personnel Alert & Manpower Defense",
@@ -257,11 +256,6 @@ export default function DashboardContent({
             <Home size={15} />
             <span>Resident Broadcast (SMS not connected)</span>
           </button>
-
-          <button onClick={() => setActiveTab("reports")} className="w-full py-2.5 px-4 bg-slate-50 hover:bg-slate-100 border border-slate-200 text-slate-700 font-bold text-xs rounded-xl transition-all flex items-center gap-2.5 cursor-pointer">
-            <BarChart2 size={15} />
-            <span>ZCDRRMO Incident Logs</span>
-          </button>
         </div>
       </aside>
     </>
@@ -395,11 +389,8 @@ export default function DashboardContent({
 
   const renderReportsTab = () => (
     <div className="flex-1 bg-white rounded-2xl border border-slate-200 shadow-sm p-6 overflow-y-auto custom-scrollbar">
-      <div className="flex items-center justify-between mb-6">
-        <div>
-          <h2 className="text-base font-extrabold text-slate-900 tracking-tight">ZCDRRMO Incident Reports & Analytics</h2>
-          <p className="text-xs text-slate-500 mt-0.5">Historical disaster events, response times, and evacuation records</p>
-        </div>
+      <div className="flex flex-wrap items-center justify-between gap-3 mb-5">
+        <p className="text-xs text-slate-500">Historical disaster events, response times, and evacuation records</p>
         <div className="flex gap-2">
           <button onClick={() => downloadFile("/api/incidents/export", "incident-reports.csv").catch((e) => console.error(e))} className="px-4 py-2 bg-emerald-700 hover:bg-emerald-800 text-white text-xs font-bold rounded-xl transition-all cursor-pointer flex items-center gap-2">
             <Download size={13} />
@@ -412,7 +403,7 @@ export default function DashboardContent({
         </div>
       </div>
 
-      <div className="grid grid-cols-1 sm:grid-cols-4 gap-4 mb-6">
+      <div className="grid grid-cols-2 lg:grid-cols-5 gap-4 mb-6">
         <StatCard label="Recorded Events" value={incidents.length} tone="slate" />
         <StatCard
           label="Avg Response"
@@ -462,7 +453,7 @@ export default function DashboardContent({
         </table>
       </div>
 
-      <div className="flex items-center justify-between mt-8 mb-3">
+      <div className="flex items-center justify-between mt-6 mb-3">
         <div>
           <h3 className="text-sm font-extrabold text-slate-900 tracking-tight">Rescuer Field Logs</h3>
           <p className="text-xs text-slate-500 mt-0.5">
