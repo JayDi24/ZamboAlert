@@ -1,5 +1,6 @@
-import React, { useState, useRef } from 'react';
+import React, { useState, useRef, useEffect } from 'react';
 import {
+  Keyboard,
   View,
   Text,
   StyleSheet,
@@ -307,6 +308,22 @@ export function SelectedRoleBadge({
 }
 
 export function AuthCardWrapper({ children }: { children: React.ReactNode }) {
+  // Android: window may not resize for the keyboard (edge-to-edge), so the
+  // Confirm Password field and the submit button end up hidden behind it.
+  // Add the keyboard height as scroll padding so they can scroll into view.
+  const [keyboardHeight, setKeyboardHeight] = useState(0);
+  useEffect(() => {
+    if (Platform.OS !== 'android') return;
+    const show = Keyboard.addListener('keyboardDidShow', (e) =>
+      setKeyboardHeight(e.endCoordinates.height)
+    );
+    const hide = Keyboard.addListener('keyboardDidHide', () => setKeyboardHeight(0));
+    return () => {
+      show.remove();
+      hide.remove();
+    };
+  }, []);
+
   return (
     <SafeAreaView style={styles.safe} edges={['bottom', 'left', 'right']}>
       <View pointerEvents="none" style={styles.bgDecorCircleTop} />
@@ -318,7 +335,7 @@ export function AuthCardWrapper({ children }: { children: React.ReactNode }) {
       >
         <ScrollView
           style={styles.scrollView}
-          contentContainerStyle={styles.scroll}
+          contentContainerStyle={[styles.scroll, { paddingBottom: 70 + keyboardHeight }]}
           keyboardShouldPersistTaps="handled"
           showsVerticalScrollIndicator={false}
           bounces={true}
