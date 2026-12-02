@@ -361,20 +361,6 @@ async function isTrustedDevice(userId, token) {
   }
 }
 
-// ── Middleware: Admin key guard ────────────────────────────────────────────────
-function requireAdminKey(req, res, next) {
-  const expectedKey = process.env.ADMIN_API_KEY || '';
-  if (!expectedKey) {
-    if (IS_PROD) return res.status(503).json({ error: 'Admin API is not configured on this server.' });
-    return next(); // permissive in local dev only
-  }
-  const supplied = (req.get('X-Admin-Key') || req.query.adminKey || '').trim();
-  if (!supplied || supplied.length !== expectedKey.length || !crypto.timingSafeEqual(Buffer.from(supplied), Buffer.from(expectedKey))) {
-    return res.status(401).json({ error: 'Unauthorized: invalid or missing admin key.' });
-  }
-  next();
-}
-
 // ── Middleware: Web dashboard session guard ───────────────────────────────────
 // Requires the JWT issued by POST /api/auth/verify-2fa, sent as
 // "Authorization: Bearer <token>". Only dashboard roles may pass.
@@ -1926,7 +1912,7 @@ app.post('/api/rescuers/assign-zone', requireOfficial, (req, res) => {
 });
 
 // ── Legacy admin rescuers routes (mobile app uses these) ──────────────────────
-app.get('/api/admin/rescuers', requireAdminKey, (req, res) => {
+app.get('/api/admin/rescuers', (req, res) => {
   // Returns users table rescuers (mobile registrations)
   db.all("SELECT * FROM users WHERE role='rescuer'", [], (err, rows) => {
     if (err) return res.status(500).json({ error: err.message });
@@ -1995,7 +1981,7 @@ async function sendRescuerApprovalCode(userRow) {
   }
 }
 
-app.post('/api/admin/rescuers/:id/approve', requireAdminKey, async (req, res) => {
+app.post('/api/admin/rescuers/:id/approve', async (req, res) => {
   try {
     const user = await dbGet("SELECT id, email FROM users WHERE id=? AND role='rescuer'", [req.params.id]);
     if (!user) return res.status(404).json({ error: 'Rescuer account not found.' });
@@ -2006,7 +1992,7 @@ app.post('/api/admin/rescuers/:id/approve', requireAdminKey, async (req, res) =>
   }
 });
 
-app.post('/api/admin/rescuers/approve-by-email', requireAdminKey, async (req, res) => {
+app.post('/api/admin/rescuers/approve-by-email', async (req, res) => {
   const { email } = req.body;
   if (!email) return res.status(400).json({ error: 'email is required.' });
   try {
@@ -2019,7 +2005,7 @@ app.post('/api/admin/rescuers/approve-by-email', requireAdminKey, async (req, re
   }
 });
 
-app.post('/api/admin/rescuers/:id/reject', requireAdminKey, async (req, res) => {
+app.post('/api/admin/rescuers/:id/reject', async (req, res) => {
   try {
     const user = await dbGet("SELECT id, email FROM users WHERE id=? AND role='rescuer'", [req.params.id]);
     if (!user) return res.status(404).json({ error: 'Rescuer account not found.' });
@@ -2031,7 +2017,7 @@ app.post('/api/admin/rescuers/:id/reject', requireAdminKey, async (req, res) => 
 });
 
 // ── Barangay official approval (new web-dashboard accounts) ────────────────────
-// Shared by the admin-key routes (/api/admin/officials*) and the dashboard
+// Shared by the open admin routes (/api/admin/officials*) and the dashboard
 // routes (/api/officials*, official JWT).
 function listOfficialRows() {
   return dbAll(
@@ -2062,7 +2048,7 @@ const OFFICIAL_NOT_FOUND_MSG = 'Barangay official account not found.';
 const OFFICIAL_ALREADY_APPROVED_MSG = 'This account is already approved and cannot be rejected here.';
 const OFFICIAL_SELF_REJECT_MSG = 'You cannot reject your own account.';
 
-app.get('/api/admin/officials', requireAdminKey, async (req, res) => {
+app.get('/api/admin/officials', async (req, res) => {
   try {
     const rows = await listOfficialRows();
     res.json(rows.map(u => ({
@@ -2078,7 +2064,7 @@ app.get('/api/admin/officials', requireAdminKey, async (req, res) => {
   }
 });
 
-app.post('/api/admin/officials/:id/approve', requireAdminKey, async (req, res) => {
+app.post('/api/admin/officials/:id/approve', async (req, res) => {
   try {
     if (!(await approveOfficialAccount(req.params.id))) return res.status(404).json({ error: OFFICIAL_NOT_FOUND_MSG });
     res.json({ success: true, message: 'Barangay official approved.' });
@@ -2087,7 +2073,7 @@ app.post('/api/admin/officials/:id/approve', requireAdminKey, async (req, res) =
   }
 });
 
-app.post('/api/admin/officials/:id/reject', requireAdminKey, async (req, res) => {
+app.post('/api/admin/officials/:id/reject', async (req, res) => {
   try {
     const outcome = await rejectOfficialAccount(req.params.id);
     if (outcome === 'not_found') return res.status(404).json({ error: OFFICIAL_NOT_FOUND_MSG });
@@ -2144,7 +2130,7 @@ app.post('/api/officials/:id/reject', requireOfficial, async (req, res) => {
   }
 });
 
-app.get('/api/admin/stats', requireAdminKey, (req, res) => {
+app.get('/api/admin/stats', (req, res) => {
   db.all('SELECT role, is_rescuer_verified FROM users', [], (err, rows) => {
     if (err) return res.status(500).json({ error: err.message });
     const totalCitizens = rows.filter(u => u.role === 'citizen').length;

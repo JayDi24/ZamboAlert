@@ -1,27 +1,20 @@
 // ── ZamboAlert Admin Control Dashboard Logic ────────────────────────────────
 //
 // Names, emails and ID numbers come from public sign-up forms. Never put them
-// into innerHTML: this page holds the admin key, so injected HTML could steal
-// it. Use el() / textContent / element properties instead.
+// into innerHTML: injected HTML could run scripts on this page.
+// Use el() / textContent / element properties instead.
+//
+// This page has no admin key: it opens straight to the approval lists.
 
-// Admin API key: kept for this browser tab only.
-const KEY_STORAGE = 'ZAMBO_ADMIN_KEY';
-localStorage.removeItem(KEY_STORAGE); // older versions of this page stored it permanently
-
-function getAdminKey() {
-  return sessionStorage.getItem(KEY_STORAGE) || '';
-}
+// Older versions of this page stored an admin key; clear it.
+localStorage.removeItem('ZAMBO_ADMIN_KEY');
+sessionStorage.removeItem('ZAMBO_ADMIN_KEY');
 
 let rescuers = [];
 let officials = [];
 let currentFilter = 'all';
 
 // DOM Elements
-const keyPanel = document.getElementById('keyPanel');
-const keyForm = document.getElementById('keyForm');
-const keyInput = document.getElementById('adminKey');
-const keyMessage = document.getElementById('keyMessage');
-const adminContent = document.getElementById('adminContent');
 const viewTabs = document.querySelectorAll('.view-tab');
 const officialList = document.getElementById('officialList');
 const officialEmpty = document.getElementById('officialEmpty');
@@ -75,57 +68,19 @@ function showToast(message, type = 'success') {
   }, 3500);
 }
 
-// ── Locking & requests ──────────────────────────────────────────────────────
-
-/** Forgets the key, drops all loaded account data and shows the key form. */
-function lock(message) {
-  sessionStorage.removeItem(KEY_STORAGE);
-  rescuers = [];
-  officials = [];
-  officialList.replaceChildren();
-  rescuerGrid.replaceChildren();
-  statPending.textContent = statApproved.textContent = statTotal.textContent = '-';
-  closeImageModal();
-  document.getElementById('modalImage').removeAttribute('src');
-  showKeyPanel(message);
-}
-
-function showKeyPanel(message) {
-  keyMessage.textContent = message;
-  keyPanel.classList.remove('hidden');
-  adminContent.classList.add('hidden');
-  refreshBtn.classList.add('hidden');
-}
-
-function showContent() {
-  keyMessage.textContent = '';
-  keyPanel.classList.add('hidden');
-  adminContent.classList.remove('hidden');
-  refreshBtn.classList.remove('hidden');
-}
+// ── Requests ────────────────────────────────────────────────────────────────
 
 /** Calls an admin route. Throws an Error whose message can be shown to the user. */
 async function adminFetch(path, options = {}) {
-  const key = getAdminKey();
   let res;
   try {
-    res = await fetch(path, { ...options, headers: key ? { 'X-Admin-Key': key } : {} });
+    res = await fetch(path, options);
   } catch (e) {
     throw new Error('Cannot reach the server. Check your connection and try again.');
   }
   const data = await res.json().catch(() => null);
-
-  if (res.status === 401) {
-    const message = key ? 'Wrong admin key. Try again.' : 'Enter the admin key to continue.';
-    lock(message);
-    throw new Error(message);
-  }
-  // A 503 with a JSON error means ADMIN_API_KEY is not set; a plain 503 is the host waking up.
-  if (res.status === 503 && data && data.error) {
-    lock(data.error);
-    throw new Error(data.error);
-  }
   if (!res.ok || data === null) {
+    // A plain 503 is the free host waking up.
     throw new Error((data && data.error) || `Request failed (${res.status}). Try again.`);
   }
   return data;
@@ -146,15 +101,10 @@ async function loadAll() {
     statTotal.textContent = stats.totalRescuers;
     renderOfficials();
     renderRescuers();
-    showContent();
     return true;
   } catch (error) {
     console.error('Error loading admin data:', error);
-    if (adminContent.classList.contains('hidden')) {
-      showKeyPanel(error.message);
-    } else {
-      showToast(error.message, 'error');
-    }
+    showToast(error.message, 'error');
     return false;
   }
 }
@@ -167,7 +117,6 @@ async function runAction(path, fallbackMessage, type = 'success') {
   } catch (error) {
     console.error('Admin action failed:', error);
     showToast(error.message, 'error');
-    if (!keyPanel.classList.contains('hidden')) return; // locked: nothing to reload
   }
   await loadAll();
 }
@@ -341,18 +290,6 @@ function rescuerCard(rescuer) {
 
 // ── Event Listeners ─────────────────────────────────────────────────────────
 
-keyForm.addEventListener('submit', async event => {
-  event.preventDefault();
-  const key = keyInput.value.trim();
-  if (!key) return showKeyPanel('Enter the admin key to continue.');
-  // HTTP headers cannot carry other characters (e.g. curly quotes from a copy-paste).
-  if (/[^\x20-\x7e]/.test(key)) return showKeyPanel('The key has unusual characters. Copy it again.');
-
-  sessionStorage.setItem(KEY_STORAGE, key);
-  keyMessage.textContent = 'Checking… the server may take a minute to wake up.';
-  if (await loadAll()) keyInput.value = '';
-});
-
 refreshBtn.addEventListener('click', async () => {
   refreshBtn.disabled = true;
   if (await loadAll()) showToast('Lists refreshed.', 'info');
@@ -379,7 +316,7 @@ filterTabs.forEach(tab => {
   });
 });
 
-// Initialization load (works without a key only on a local dev server)
+// Initialization load
 window.addEventListener('DOMContentLoaded', loadAll);
 
 // Image Lightbox Functions

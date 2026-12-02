@@ -27,9 +27,8 @@ test('new official: register -> verify -> login 403 pending -> admin approve -> 
   const v = await h.api('POST', '/api/auth/verify-2fa', { username: email, code: '123456' });
   assert.equal(v.status, 403);
 
-  // Admin routes need the key
-  assert.equal((await h.api('GET', '/api/admin/officials')).status, 401);
-  const list = await h.api('GET', '/api/admin/officials', undefined, h.admin);
+  // Admin routes are open (no key)
+  const list = await h.api('GET', '/api/admin/officials');
   assert.equal(list.status, 200);
   const entry = list.body.find(o => o.email === email);
   assert.deepEqual(Object.keys(entry).sort(), ['created_at', 'email', 'id', 'is_verified', 'name', 'official_approved']);
@@ -37,7 +36,6 @@ test('new official: register -> verify -> login 403 pending -> admin approve -> 
   assert.equal(entry.is_verified, 1);
   assert.equal(entry.name, 'Ofi Cial');
 
-  assert.equal((await h.api('POST', `/api/admin/officials/${id}/approve`, {})).status, 401);
   await h.approveOfficial(id);
 
   const ok = await h.api('POST', '/api/auth/login', { email, password: 'Official#123' });
@@ -137,8 +135,6 @@ test('dashboard officials list/approve/reject need an official JWT and mark isSe
   assert.equal((await h.api('GET', '/api/officials')).status, 401);
   assert.equal((await h.api('POST', `/api/officials/${pendId}/approve`, {})).status, 401);
   assert.equal((await h.api('POST', `/api/officials/${pendId}/reject`, {})).status, 401);
-  // The admin key is not a dashboard session.
-  assert.equal((await h.api('GET', '/api/officials', undefined, h.admin)).status, 401);
 
   const list = await h.api('GET', '/api/officials', undefined, auth);
   assert.equal(list.status, 200, list.text);

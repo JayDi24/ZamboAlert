@@ -101,9 +101,6 @@ test('document upload and rescuers/register require the token; approval syncs bo
   assert.equal(rr.status, 'available');
   uu = await h.dbGet('SELECT is_rescuer_verified FROM users WHERE email=?', [email]);
   assert.equal(uu.is_rescuer_verified, 1);
-
-  // admin routes still require the key
-  assert.equal((await h.api('POST', '/api/admin/rescuers/approve-by-email', { email })).status, 401);
 });
 
 test('an expired docUploadToken is refused', async () => {

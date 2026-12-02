@@ -887,48 +887,6 @@ body {
   display: none !important;
 }
 
-/* Admin Key Form */
-.key-panel {
-  max-width: 520px;
-}
-
-.key-form {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 12px;
-}
-
-.key-form label {
-  width: 100%;
-  font-size: 13px;
-  font-weight: 600;
-  color: var(--text-secondary);
-}
-
-.key-form input {
-  flex: 1;
-  min-width: 200px;
-  background-color: var(--bg-primary);
-  border: 1px solid var(--border-color);
-  color: var(--text-primary);
-  padding: 10px 14px;
-  border-radius: 10px;
-  font-family: var(--font-family);
-  font-size: 14px;
-}
-
-.key-form input:focus {
-  outline: none;
-  border-color: var(--color-primary);
-}
-
-.key-message {
-  margin-top: 12px;
-  font-size: 13px;
-  color: var(--color-warning);
-}
-
 /* Officials / Rescuers switch */
 .view-tabs {
   display: inline-flex;

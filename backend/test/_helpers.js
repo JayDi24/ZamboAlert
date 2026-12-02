@@ -35,7 +35,6 @@ async function startApp(opts = {}) {
   process.env.JWT_SECRET = 'test-jwt-secret';
   process.env.NODE_ENV = 'test';
   process.env.GATEWAY_API_KEY = GATEWAY_KEY;
-  process.env.ADMIN_API_KEY = ADMIN_KEY;
   if (opts.beforeRequire) await opts.beforeRequire(dbPath);
 
   const app = require('../src/index.js');
