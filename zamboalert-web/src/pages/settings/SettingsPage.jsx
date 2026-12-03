@@ -107,6 +107,24 @@ export default function SettingsPage() {
   const circleRef = useRef(null);
   const tileLayerRef = useRef(null);
 
+  const [gatewayLat, setGatewayLat] = useState("");
+  const [gatewayLng, setGatewayLng] = useState("");
+  const [gatewaySaved, setGatewaySaved] = useState(false);
+  const [gatewaySaving, setGatewaySaving] = useState(false);
+  const gatewayMarkerRef = useRef(null);
+  // Latest gateway inputs, read when the map is created (the init effect runs after a delay).
+  const gatewayPosRef = useRef({ lat: "", lng: "" });
+  gatewayPosRef.current = { lat: gatewayLat, lng: gatewayLng };
+
+  const parseGatewayPosition = (latValue, lngValue) => {
+    if (latValue === "" || lngValue === "" || latValue === null || lngValue === null) return null;
+    const parsedLat = Number(latValue);
+    const parsedLng = Number(lngValue);
+    if (!Number.isFinite(parsedLat) || !Number.isFinite(parsedLng)) return null;
+    if (parsedLat < -90 || parsedLat > 90 || parsedLng < -180 || parsedLng > 180) return null;
+    return { lat: parsedLat, lng: parsedLng };
+  };
+
   useEffect(() => {
     if (activeTab !== "location" || !mapContainerRef.current) return;
 
@@ -170,6 +188,28 @@ export default function SettingsPage() {
         setLat(position.lat.toFixed(6));
         setLng(position.lng.toFixed(6));
       });
+
+      const gatewayStart =
+        parseGatewayPosition(gatewayPosRef.current.lat, gatewayPosRef.current.lng) ||
+        { lat: initialLat, lng: initialLng };
+      const gatewayIcon = L.divIcon({
+        className: "",
+        html: '<div style="width:16px;height:16px;border-radius:50%;background:#16a34a;border:2px solid #ffffff;box-shadow:0 1px 4px rgba(0,0,0,0.45);box-sizing:border-box;"></div>',
+        iconSize: [16, 16],
+        iconAnchor: [8, 8],
+      });
+      const gatewayMarker = L.marker([gatewayStart.lat, gatewayStart.lng], {
+        draggable: true,
+        icon: gatewayIcon,
+      }).addTo(map);
+      gatewayMarker.bindTooltip("Gateway", { direction: "top", offset: [0, -8] });
+      gatewayMarkerRef.current = gatewayMarker;
+
+      gatewayMarker.on("dragend", () => {
+        const position = gatewayMarker.getLatLng();
+        setGatewayLat(position.lat.toFixed(6));
+        setGatewayLng(position.lng.toFixed(6));
+      });
     }, 100);
 
     return () => {
@@ -178,6 +218,7 @@ export default function SettingsPage() {
         mapRef.current.remove();
         mapRef.current = null;
         markerRef.current = null;
+        gatewayMarkerRef.current = null;
         circleRef.current = null;
         tileLayerRef.current = null;
       }
@@ -206,6 +247,14 @@ export default function SettingsPage() {
 
     mapRef.current.panTo(newLatLng);
   }, [lat, lng, radius]);
+
+  // Gateway inputs move the green pin; no panTo so it does not fight the command-center pan.
+  useEffect(() => {
+    if (!gatewayMarkerRef.current) return;
+    const position = parseGatewayPosition(gatewayLat, gatewayLng);
+    if (!position) return;
+    gatewayMarkerRef.current.setLatLng([position.lat, position.lng]);
+  }, [gatewayLat, gatewayLng]);
 
   useEffect(() => {
     if (!mapRef.current) return;
@@ -261,6 +310,14 @@ export default function SettingsPage() {
                 ? data.allow_guest_sos === "1" || data.allow_guest_sos === true
                 : prev.allowGuestSOS,
           }));
+          if (
+            data.gateway_lat !== undefined && data.gateway_lat !== null && data.gateway_lat !== "" &&
+            data.gateway_lng !== undefined && data.gateway_lng !== null && data.gateway_lng !== ""
+          ) {
+            setGatewayLat(String(data.gateway_lat));
+            setGatewayLng(String(data.gateway_lng));
+            setGatewaySaved(true);
+          }
         }
       } catch (err) {
         console.error("Failed to fetch settings from backend", err);
@@ -294,6 +351,55 @@ export default function SettingsPage() {
       mapRef.current.setView([6.9214, 122.0790], 14);
     }
     showToast("Reset map to default Tumaga Barangay Hall coordinates.");
+  };
+
+  const putGatewayLocation = async (body) => {
+    const response = await apiFetch("/api/settings/gateway-location", {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+    });
+    if (!response.ok) {
+      const errData = await response.json().catch(() => ({}));
+      throw new Error(errData.message || "Failed to save gateway position.");
+    }
+    return response.json().catch(() => ({}));
+  };
+
+  const handleGatewaySave = async (e) => {
+    e.preventDefault();
+    const position = parseGatewayPosition(gatewayLat, gatewayLng);
+    if (!position) {
+      showToast("Enter a valid gateway position: latitude -90 to 90, longitude -180 to 180.");
+      return;
+    }
+    setGatewaySaving(true);
+    try {
+      await putGatewayLocation({ lat: position.lat, lng: position.lng });
+      setGatewaySaved(true);
+      showToast("Gateway position saved.");
+    } catch (err) {
+      console.error("Failed to save gateway position", err);
+      showToast(err.message || "Failed to save gateway position.");
+    } finally {
+      setGatewaySaving(false);
+    }
+  };
+
+  const handleGatewayReset = async () => {
+    setGatewaySaving(true);
+    try {
+      await putGatewayLocation({ lat: null, lng: null });
+      setGatewaySaved(false);
+      setGatewayLat("");
+      setGatewayLng("");
+      showToast("Gateway position reset to firmware value.");
+    } catch (err) {
+      console.error("Failed to reset gateway position", err);
+      showToast(err.message || "Failed to save gateway position.");
+    } finally {
+      setGatewaySaving(false);
+    }
   };
 
   const [activitySearch, setActivitySearch] = useState("");
@@ -564,6 +670,14 @@ export default function SettingsPage() {
                   mapContainerRef={mapContainerRef}
                   handleLocationSave={handleLocationSave}
                   handleRecenterMap={handleRecenterMap}
+                  gatewayLat={gatewayLat}
+                  setGatewayLat={setGatewayLat}
+                  gatewayLng={gatewayLng}
+                  setGatewayLng={setGatewayLng}
+                  gatewaySaved={gatewaySaved}
+                  gatewaySaving={gatewaySaving}
+                  handleGatewaySave={handleGatewaySave}
+                  handleGatewayReset={handleGatewayReset}
                 />
               )}
             </div>

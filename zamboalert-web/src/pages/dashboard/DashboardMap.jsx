@@ -405,7 +405,7 @@ function fillGatewayPopup(container, gw, pods) {
   if (gw.isPlaceholder) {
     rows.push(
       line(
-        "Location not set: placeholder from firmware config (set GATEWAY_LAT/LNG in secrets.h).",
+        "Location not set: placeholder from firmware. Set it in Settings → Location.",
         "color:#b45309;font-weight:600;margin-top:2px"
       )
     );

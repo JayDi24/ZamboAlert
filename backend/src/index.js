@@ -561,15 +561,38 @@ app.post('/api/telemetry', (req, res) => {
   return res.status(202).json({ message: 'Telemetry received.', nodeId });
 });
 
+const GATEWAY_LOCATION_KEYS = ['gateway_lat', 'gateway_lng'];
+
+/** Dashboard-set gateway position { lat, lng }, or null when unset/invalid or on a DB error. */
+function readGatewayLocation() {
+  return new Promise(resolve => {
+    db.all('SELECT key, value FROM settings WHERE key IN (?, ?)', GATEWAY_LOCATION_KEYS, (err, rows) => {
+      if (err || !rows) return resolve(null);
+      const m = Object.fromEntries(rows.map(r => [r.key, r.value]));
+      const lat = Number(m.gateway_lat), lng = Number(m.gateway_lng);
+      if (m.gateway_lat == null || m.gateway_lng == null ||
+          !validNumber(lat, -90, 90) || !validNumber(lng, -180, 180)) return resolve(null);
+      resolve({ lat, lng });
+    });
+  });
+}
+
 // Hardware pods come from the in-memory podTelemetry store; phone SOS shows up
 // as virtual "CITIZEN-APP-GATEWAY" pods built on the fly from citizen_sos, so
 // a backend restart does not drop them from the map.
 app.get('/api/telemetry', requireReader, async (req, res) => {
   const podCutoff = Date.now() - POD_TTL_MS;
-  const pods = podTelemetry.filter(r => {
+  let pods = podTelemetry.filter(r => {
     const t = Date.parse(r.receivedAt);
     return Number.isFinite(t) && t >= podCutoff;
   });
+  // The gateway still reports its compile-time GATEWAY_LAT/LNG. When an official
+  // has set the gateway position on the dashboard (PUT /api/settings/gateway-location),
+  // show that instead on every hardware pod. Copies only: the stored reports keep
+  // the firmware value, and citizen virtual pods are untouched. A DB error here
+  // falls back to the gateway-sent values.
+  const gw = await readGatewayLocation();
+  if (gw) pods = pods.map(p => ({ ...p, gatewayLat: gw.lat, gatewayLng: gw.lng }));
   let virtualPods;
   try {
     virtualPods = await citizenVirtualPods();
@@ -2238,9 +2261,36 @@ app.get('/api/settings', requireOfficial, (req, res) => {
   });
 });
 
+// Gateway map position set from the dashboard. Overrides the compile-time
+// GATEWAY_LAT/LNG the gateway firmware sends (see GET /api/telemetry).
+// Both null clears it, so the firmware value shows again.
+app.put('/api/settings/gateway-location', requireOfficial, (req, res) => {
+  const { lat, lng } = req.body || {};
+  if (lat === null && lng === null) {
+    return db.run(`DELETE FROM settings WHERE key IN (${GATEWAY_LOCATION_KEYS.map(() => '?').join(',')})`,
+      GATEWAY_LOCATION_KEYS, err => {
+        if (err) return res.status(500).json({ message: 'Failed to clear gateway location.' });
+        res.json({ lat: null, lng: null });
+      });
+  }
+  if (!validNumber(lat, -90, 90) || !validNumber(lng, -180, 180)) {
+    return res.status(400).json({ message: 'lat must be a number from -90 to 90 and lng from -180 to 180, or both null to clear.' });
+  }
+  const latStr = lat.toFixed(6), lngStr = lng.toFixed(6);
+  // One statement, so both keys are written or neither is.
+  db.run('INSERT OR REPLACE INTO settings (key, value) VALUES (?, ?), (?, ?)',
+    ['gateway_lat', latStr, 'gateway_lng', lngStr], err => {
+      if (err) return res.status(500).json({ message: 'Failed to save gateway location.' });
+      res.json({ lat: Number(latStr), lng: Number(lngStr) });
+    });
+});
+
 app.post('/api/settings', requireOfficial, (req, res) => {
   const { key, value } = req.body;
   if (!key) return res.status(400).json({ message: 'Setting key is required.' });
+  if (GATEWAY_LOCATION_KEYS.includes(key)) {
+    return res.status(400).json({ message: 'Use PUT /api/settings/gateway-location to set the gateway location.' });
+  }
   const valStr = typeof value === 'boolean' ? (value ? '1' : '0') : String(value);
   db.run('INSERT OR REPLACE INTO settings (key, value) VALUES (?, ?)', [key, valStr], err => {
     if (err) return res.status(500).json({ message: 'Failed to save setting', error: err.message });
