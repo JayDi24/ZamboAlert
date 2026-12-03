@@ -594,10 +594,39 @@ const OPEN_SOS_STATUSES = new Set(['active', 'assigned', 'accepted', 'arrived'])
 // Same statuses as an SQL list (constant text, never user input).
 const OPEN_SOS_SQL = "('active','assigned','accepted','arrived')";
 
-// SOS row plus the name of its assigned rescuer (LEFT JOIN: null when none or deleted).
+// SOS row plus the name of its assigned rescuer (LEFT JOIN: null when none or
+// deleted) and when its photo was uploaded (null when none; the bytes stay in
+// citizen_sos_photos and are only read by GET /api/sos/:id/photo).
 const SOS_WITH_RESCUER_SQL = `
-  SELECT s.*, r.first_name AS rescuer_first_name, r.last_name AS rescuer_last_name
+  SELECT s.*, r.first_name AS rescuer_first_name, r.last_name AS rescuer_last_name,
+    (SELECT p.created_at FROM citizen_sos_photos p WHERE p.sos_id = s.id) AS photo_at
   FROM citizen_sos s LEFT JOIN rescuers r ON r.id = s.assigned_rescuer_id`;
+
+// Largest decoded SOS photo accepted (the JSON body limit is 10 MB of base64).
+const SOS_PHOTO_MAX_BYTES = 3 * 1024 * 1024;
+
+/**
+ * Decode an SOS photo sent as plain base64 or a data:image/...;base64, URL.
+ * Returns a non-empty Buffer, or null when the text is not valid base64.
+ */
+function decodeSosPhoto(photo) {
+  if (typeof photo !== 'string') return null;
+  let text = photo.trim();
+  const dataUrl = /^data:image\/[A-Za-z0-9.+-]+;base64,/i.exec(text);
+  if (dataUrl) text = text.slice(dataUrl[0].length);
+  text = text.replace(/\s+/g, '');
+  if (!text || !/^[A-Za-z0-9+/_-]+={0,2}$/.test(text) || text.length % 4 === 1) return null;
+  const buf = Buffer.from(text, 'base64');
+  return buf.length > 0 ? buf : null;
+}
+
+/** Image type from the file's magic bytes (never from what the client claims). */
+function sosPhotoMime(buf) {
+  if (buf.length >= 3 && buf[0] === 0xFF && buf[1] === 0xD8 && buf[2] === 0xFF) return 'image/jpeg';
+  if (buf.length >= 4 && buf[0] === 0x89 && buf[1] === 0x50 && buf[2] === 0x4E && buf[3] === 0x47) return 'image/png';
+  if (buf.length >= 12 && buf.toString('latin1', 0, 4) === 'RIFF' && buf.toString('latin1', 8, 12) === 'WEBP') return 'image/webp';
+  return null;
+}
 
 // "Release a rescuer": free for a new dispatch, no target, no progress.
 const RELEASE_RESCUER_SET = `status='available', assigned_target_type=NULL, assigned_target_id=NULL,
@@ -660,6 +689,8 @@ function sosListItem(row, now) {
     acceptedAt: row.accepted_at || null,
     arrivedAt: row.arrived_at || null,
     resolvedAt: row.resolved_at || null,
+    hasPhoto: Boolean(row.photo_at),
+    photoAt: row.photo_at || null,
   };
 }
 
@@ -846,6 +877,52 @@ app.get('/api/sos/:id/status', async (req, res) => {
     const row = await loadOwnedSos(req, res);
     if (!row) return;
     return res.json(sosStatusObject(row));
+  } catch (e) {
+    return res.status(500).json({ message: 'Database error.' });
+  }
+});
+
+// PUT /api/sos/:id/photo — the phone attaches one photo to its open SOS
+// (X-SOS-Key). Body: { photo: base64 or data URL, mimeType (ignored) }. A new
+// upload replaces the earlier photo. The type comes from the magic bytes.
+app.put('/api/sos/:id/photo', async (req, res) => {
+  try {
+    const row = await loadOwnedSos(req, res);
+    if (!row) return;
+    if (!OPEN_SOS_STATUSES.has(row.status)) return res.status(409).json(sosStatusObject(row));
+
+    const data = decodeSosPhoto((req.body || {}).photo);
+    if (!data) return res.status(400).json({ message: 'Photo must be a base64-encoded image.' });
+    if (data.length > SOS_PHOTO_MAX_BYTES) return res.status(413).json({ message: 'Photo is too large.' });
+    const mime = sosPhotoMime(data);
+    if (!mime) return res.status(400).json({ message: 'Photo must be a JPEG, PNG, or WEBP image.' });
+
+    // Only while the SOS is still open, so an upload racing a resolve/cancel
+    // does not attach to a closed SOS.
+    const r = await dbRun(
+      `INSERT INTO citizen_sos_photos (sos_id, mime, data, created_at)
+       SELECT ?, ?, ?, ? WHERE EXISTS (SELECT 1 FROM citizen_sos WHERE id=? AND status IN ${OPEN_SOS_SQL})
+       ON CONFLICT(sos_id) DO UPDATE SET mime=excluded.mime, data=excluded.data, created_at=excluded.created_at`,
+      [row.id, mime, data, new Date().toISOString(), row.id]
+    );
+    if (!r.changes) return res.status(409).json(sosStatusObject(await getSosWithRescuer(row.id)));
+    return res.json({ id: row.id, hasPhoto: true });
+  } catch (e) {
+    return res.status(500).json({ message: 'Could not save the photo.' });
+  }
+});
+
+// GET /api/sos/:id/photo — officials and approved rescuers view the SOS photo.
+app.get('/api/sos/:id/photo', requireReader, async (req, res) => {
+  try {
+    const photo = await dbGet('SELECT mime, data FROM citizen_sos_photos WHERE sos_id=?', [String(req.params.id)]);
+    if (!photo) return res.status(404).json({ message: 'No photo for this SOS.' });
+    res.set({
+      'Content-Type': photo.mime,
+      'Cache-Control': 'private, no-store',
+      'X-Content-Type-Options': 'nosniff',
+    });
+    return res.send(photo.data);
   } catch (e) {
     return res.status(500).json({ message: 'Database error.' });
   }

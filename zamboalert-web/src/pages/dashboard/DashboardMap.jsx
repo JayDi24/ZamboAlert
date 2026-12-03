@@ -12,7 +12,10 @@ import {
   Box,
   RadioTower,
   X,
+  ImageOff,
+  CameraOff,
 } from "lucide-react";
+import { useSosPhoto } from "./useSosPhoto";
 import { CITIZEN_APP_GATEWAY_ID, TUMAGA_BUILDINGS, formatAlertLocation, parseCoordinate, signalBars } from "./dashboardData";
 import {
   GATEWAY_RANGE_TIERS,
@@ -410,10 +413,73 @@ function fillGatewayPopup(container, gw, pods) {
   container.replaceChildren(...rows);
 }
 
+// Small grey notice used in place of a photo that is missing or failed to load.
+function PhotoNotice({ icon: Icon, children, className = "" }) {
+  return (
+    <div className={`h-10 bg-slate-100 text-slate-500 text-[11px] flex items-center justify-center gap-1.5 ${className}`}>
+      <Icon size={14} aria-hidden="true" />
+      {children}
+    </div>
+  );
+}
+
+// Preview shown while the pointer is over an SOS marker. It ignores the
+// pointer (see the hover popup below), so it carries no actions.
+function SosHoverCard({ alert }) {
+  const photo = useSosPhoto(alert.id, alert.hasPhoto, alert.photoAt);
+  return (
+    <div className="w-60 font-sans text-xs text-slate-700 overflow-hidden">
+      {photo.state === "loading" && <div className="w-full h-40 rounded-t bg-slate-100 animate-pulse" />}
+      {photo.state === "ready" && (
+        <img src={photo.url} alt={`Photo sent by ${alert.name}`} className="block w-full h-40 object-cover rounded-t" />
+      )}
+      {photo.state === "error" && (
+        <PhotoNotice icon={ImageOff} className="rounded-t">Photo unavailable</PhotoNotice>
+      )}
+      {photo.state === "none" && (
+        <PhotoNotice icon={CameraOff} className="rounded-t">No photo sent</PhotoNotice>
+      )}
+      <div className="p-3">
+        <div className="font-mono font-bold text-red-700 break-all">{alert.id}</div>
+        <div className="text-sm font-bold text-slate-900 break-words">{alert.name}</div>
+        <div className="text-[11px] text-slate-500">
+          {alert.zone} · {alert.time}
+        </div>
+        <div className="mt-2">
+          <StatusBadge status={alert.status} dispatchStatus={alert.dispatchStatus} assignedTo={alert.assignedTo} />
+        </div>
+        <div className="text-[10px] text-slate-400 mt-2">Click the marker for actions</div>
+      </div>
+    </div>
+  );
+}
+
+// Photo block for the click popup (touch screens can't hover). Nothing when
+// the citizen sent no photo; the loaded photo opens full size in a new tab.
+function SosCardPhoto({ alert }) {
+  const photo = useSosPhoto(alert.id, alert.hasPhoto, alert.photoAt);
+  if (photo.state === "none") return null;
+  if (photo.state === "loading") return <div className="w-full h-36 rounded-lg mb-2 bg-slate-100 animate-pulse" />;
+  if (photo.state === "error") {
+    return <PhotoNotice icon={ImageOff} className="rounded-lg mb-2">Photo unavailable</PhotoNotice>;
+  }
+  return (
+    <button
+      type="button"
+      onClick={() => window.open(photo.url, "_blank", "noopener")}
+      aria-label="Open full photo"
+      className="block w-full mb-2 cursor-pointer"
+    >
+      <img src={photo.url} alt={`Photo sent by ${alert.name}`} className="block w-full h-36 object-cover rounded-lg" />
+    </button>
+  );
+}
+
 // Popup body for the selected SOS marker: details plus the next action.
 function SosCard({ alert, onDispatch, onResolve, onClose }) {
   return (
     <div className="w-60 p-3 font-sans text-xs text-slate-700">
+      <SosCardPhoto alert={alert} />
       <div className="flex items-center justify-between gap-2">
         <span className="font-mono font-bold text-red-700 break-all">{alert.id}</span>
         <button
@@ -532,7 +598,10 @@ function VictimCard({ victim, rescuers, onDispatch, onClose }) {
 // A popup for the selected item, kept apart from the markers (which are rebuilt
 // on every refresh) so it stays open while the data updates. Open while `id`,
 // `lat` and `lng` are all set; render its content into the returned node.
-function useSelectionPopup(mapRef, id, lat, lng) {
+// Options: `className` is added to the popup element; `passThrough` makes the
+// whole popup ignore the pointer (used by the hover preview, so it never
+// steals the hover from the marker beneath it).
+function useSelectionPopup(mapRef, id, lat, lng, { className, passThrough = false } = {}) {
   const [node] = useState(() => document.createElement("div"));
   const popupRef = useRef(null);
   const openId = id !== null && lat !== null && lng !== null ? id : null;
@@ -547,16 +616,24 @@ function useSelectionPopup(mapRef, id, lat, lng) {
       closeOnClick: false,
       focusAfterOpen: false,
       maxWidth: "none",
+      ...(className ? { className } : {}),
     })
       .setLngLat([lng, lat])
       .setDOMContent(node)
       .addTo(map);
+    if (passThrough) {
+      // mapbox-gl.css sets pointer-events: auto on the content box, so the
+      // override goes inline on both the popup and its content.
+      const element = popup.getElement();
+      element.style.pointerEvents = "none";
+      element.querySelector(".mapboxgl-popup-content")?.style.setProperty("pointer-events", "none");
+    }
     popupRef.current = popup;
     return () => {
       popup.remove();
       popupRef.current = null;
     };
-  }, [openId, node]);
+  }, [openId, node, className, passThrough]);
 
   useEffect(() => {
     if (openId !== null) popupRef.current?.setLngLat([lng, lat]);
@@ -989,6 +1066,23 @@ export function TacticalMap({
     parseCoordinate(selectedSos?.lng),
   );
 
+  // Hover preview for SOS markers. The marker listeners only call the stable
+  // setter, so hoveredSosId stays out of the markers effect's dependencies and
+  // hovering never rebuilds the markers. Hidden while that alert's click
+  // popup is open, and once the alert is gone, resolved, or has no position.
+  const [hoveredSosId, setHoveredSosId] = useState(null);
+  const hoveredSos =
+    hoveredSosId !== null && hoveredSosId !== selected
+      ? alerts.find((a) => a.id === hoveredSosId && a.status !== "resolved")
+      : undefined;
+  const hoverPopupNode = useSelectionPopup(
+    mapRef,
+    hoveredSos?.id ?? null,
+    parseCoordinate(hoveredSos?.lat || hoveredSos?.latitude),
+    parseCoordinate(hoveredSos?.lng || hoveredSos?.longitude),
+    { className: "sos-hover-popup", passThrough: true },
+  );
+
   const selectedVictim = casualties.find((c) => c.id === selectedCasualtyId);
   const victimPopupNode = useSelectionPopup(
     mapRef,
@@ -1076,6 +1170,12 @@ export function TacticalMap({
         el.addEventListener("click", () => {
           onSelect(a.id);
         });
+        // Hover preview: only the stable state setter is used here, so this
+        // effect does not depend on (or re-run for) the hovered id.
+        el.addEventListener("mouseenter", () => setHoveredSosId(a.id));
+        el.addEventListener("mouseleave", () =>
+          setHoveredSosId((current) => (current === a.id ? null : current)),
+        );
 
         const marker = new mapboxgl.Marker({ element: el, anchor: "center" })
           .setLngLat([lng, lat])
@@ -1509,6 +1609,8 @@ export function TacticalMap({
           />,
           sosPopupNode,
         )}
+
+      {hoverPopupNode && createPortal(<SosHoverCard alert={hoveredSos} />, hoverPopupNode)}
 
       {victimPopupNode &&
         createPortal(

@@ -50,6 +50,8 @@ function mapSosReport(report) {
     time: received.toLocaleTimeString("en-PH", { hour12: false }),
     zone: disaster,
     message: report.stale === true ? `${baseMessage} · signal lost, last seen ${formatClock(report.lastSeenAt)}` : baseMessage,
+    hasPhoto: report.hasPhoto === true,
+    photoAt: report.photoAt || null,
   };
 }
 

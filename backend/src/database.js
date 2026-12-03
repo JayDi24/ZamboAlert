@@ -16,6 +16,7 @@
  *  - manpower_transfers (cross-barangay mutual aid)
  *  - manpower_escalations (external agency escalations)
  *  - citizen_sos      (citizen phone GPS SOS and its dispatch progress)
+ *  - citizen_sos_photos (one optional photo per citizen SOS)
  *  - broadcasts       (official broadcasts to rescuers, citizens, or both)
  *
  * In-memory structures (NOT persisted — reset on restart):
@@ -171,6 +172,17 @@ function createTables() {
     `);
     db.run('CREATE INDEX IF NOT EXISTS idx_citizen_sos_status ON citizen_sos(status)');
     db.run('CREATE INDEX IF NOT EXISTS idx_citizen_sos_user ON citizen_sos(user_id)');
+
+    // One optional photo per SOS. Kept out of citizen_sos so the `SELECT s.*`
+    // behind every dashboard poll never loads the image bytes.
+    db.run(`
+      CREATE TABLE IF NOT EXISTS citizen_sos_photos (
+        sos_id TEXT PRIMARY KEY,
+        mime TEXT NOT NULL,
+        data BLOB NOT NULL,
+        created_at TEXT NOT NULL
+      )
+    `);
 
     // ── Casualty / Victim logs ────────────────────────────────────────────────
     db.run(`

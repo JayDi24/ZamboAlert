@@ -186,7 +186,8 @@ test('list items have exactly the contract fields (never clientId or ownerKey)',
   assert.ok(items.length > 0);
   const expected = [
     'acceptedAt', 'arrivedAt', 'assignedAt', 'assignedRescuerId', 'assignedRescuerName', 'createdAt',
-    'disasterType', 'id', 'lastSeenAt', 'lat', 'lng', 'name', 'receivedAt', 'resolvedAt', 'stale', 'status',
+    'disasterType', 'hasPhoto', 'id', 'lastSeenAt', 'lat', 'lng', 'name', 'photoAt', 'receivedAt', 'resolvedAt',
+    'stale', 'status',
   ];
   for (const item of items) assert.deepEqual(Object.keys(item).sort(), expected);
   const mine = items.find(s => s.id === id);

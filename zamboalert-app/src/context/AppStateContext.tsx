@@ -7,6 +7,7 @@ const BLEAdvertiser = require('react-native-ble-advertiser') as typeof import('r
 import { API_BASE_URL } from '../config';
 import { useAuth } from './AuthContext';
 import { isCitizenSessionRejected } from '../services/citizenSession';
+import { putSosPhoto, PhotoUploadOutcome, SosPhoto } from '../services/sosPhotoUpload';
 
 const SOS_SERVICE_UUID = 'fef10001-7b82-4b93-b2c2-0f81ea3300a1';
 // The server hides an SOS from the live map 10 min after its last heartbeat;
@@ -27,7 +28,21 @@ type LogEntry = {
 type Coords = {
   lat: number;
   lng: number;
+  /** Horizontal accuracy radius in metres, when the OS reports one. */
+  accuracy?: number | null;
+  /** When the fix was taken (ms since epoch). */
+  fixedAt?: number;
 };
+
+function toCoords(pos: Location.LocationObject): Coords {
+  const acc = pos.coords.accuracy;
+  return {
+    lat: pos.coords.latitude,
+    lng: pos.coords.longitude,
+    accuracy: typeof acc === 'number' && Number.isFinite(acc) ? acc : null,
+    fixedAt: pos.timestamp || Date.now(),
+  };
+}
 
 type DisasterType = 'earthquake' | 'flood' | 'landslide' | null;
 
@@ -42,6 +57,9 @@ export type SosServerStatus =
 const SOS_STATUSES: SosServerStatus[] = [
   'active', 'assigned', 'accepted', 'arrived', 'resolved', 'cancelled',
 ];
+
+/** Delivery state of the photo attached to the current SOS. */
+export type SosPhotoStatus = 'none' | 'sending' | 'sent' | 'retrying' | 'failed';
 
 /** Subset of the server's SOS status object that the app uses. */
 type SosStatusPayload = {
@@ -60,8 +78,14 @@ type AppStateContextType = {
   sosServerStatus: SosServerStatus | null;
   /** Name of the rescuer assigned to the SOS, when the server reports one. */
   sosRescuerName: string | null;
+  /** Whether the SOS photo has reached the server. */
+  sosPhotoStatus: SosPhotoStatus;
+  /** Local URI of the photo attached to the active SOS, for preview. */
+  sosPhotoUri: string | null;
   startBeacon: (type: string) => Promise<void>;
   stopBeacon: () => Promise<void>;
+  /** Attaches a photo to the active SOS and sends it to the server. */
+  attachSosPhoto: (photo: SosPhoto) => void;
   /** Clears a resolved/cancelled status so its banner goes away. */
   dismissSosStatus: () => void;
 };
@@ -103,7 +127,9 @@ export function AppStateProvider({ children }: { children: ReactNode }) {
   const [coords, setCoords]             = useState<Coords | null>(null);
   const [sosServerStatus, setSosServerStatus] = useState<SosServerStatus | null>(null);
   const [sosRescuerName, setSosRescuerName]   = useState<string | null>(null);
-  const [log, setLog]                   = useState<LogEntry[]>([
+  const [sosPhotoStatus, setSosPhotoStatus]   = useState<SosPhotoStatus>('none');
+  const [sosPhotoUri, setSosPhotoUri]         = useState<string | null>(null);
+  const [log, setLog]                  = useState<LogEntry[]>([
     { id: '1', type: 'info', message: 'App initialized', time: nowLabel() },
   ]);
 
@@ -122,6 +148,12 @@ export function AppStateProvider({ children }: { children: ReactNode }) {
   const pollTimerRef         = useRef<ReturnType<typeof setInterval> | null>(null);
   const pollInFlightRef      = useRef(false);
   const lastStatusAtRef      = useRef(0);
+  // SOS photo: the image, the SOS id it reached, the upload in flight (one at a
+  // time) and whether the server refused it for good.
+  const sosPhotoRef          = useRef<SosPhoto | null>(null);
+  const sosPhotoSentToRef    = useRef<string | null>(null);
+  const photoInFlightRef     = useRef<SosPhoto | null>(null);
+  const photoFailedRef       = useRef(false);
 
   useEffect(() => {
     coordsRef.current = coords;
@@ -148,18 +180,40 @@ export function AppStateProvider({ children }: { children: ReactNode }) {
     };
   }, [session?.token]);
 
+  // Keep the position fresh while the app is open (a fix every ~10 s or 10 m),
+  // so the Status screen never shows a position from app start.
   useEffect(() => {
+    let sub: Location.LocationSubscription | null = null;
+    let cancelled = false;
     (async () => {
       try {
         const { status } = await Location.requestForegroundPermissionsAsync();
-        if (status !== 'granted') return;
-        const pos = await Location.getCurrentPositionAsync({});
-        setCoords({ lat: pos.coords.latitude, lng: pos.coords.longitude });
+        if (status !== 'granted' || cancelled) return;
+        const first = await Location.getCurrentPositionAsync({});
+        if (cancelled) return;
+        setCoords(toCoords(first));
         setGpsLocked(true);
+        const watcher = await Location.watchPositionAsync(
+          {
+            accuracy: Location.Accuracy.Balanced,
+            timeInterval: 10000,
+            distanceInterval: 10,
+          },
+          (pos) => {
+            setCoords(toCoords(pos));
+            setGpsLocked(true);
+          },
+        );
+        if (cancelled) watcher.remove();
+        else sub = watcher;
       } catch (e) {
-        setGpsLocked(false);
+        if (!cancelled && !coordsRef.current) setGpsLocked(false);
       }
     })();
+    return () => {
+      cancelled = true;
+      sub?.remove();
+    };
   }, []);
 
   function addLog(type: LogEntry['type'], message: string) {
@@ -173,7 +227,7 @@ export function AppStateProvider({ children }: { children: ReactNode }) {
       const pos = await Location.getCurrentPositionAsync({
         accuracy: Location.Accuracy.High,
       });
-      const next = { lat: pos.coords.latitude, lng: pos.coords.longitude };
+      const next = toCoords(pos);
       coordsRef.current = next;
       setCoords(next);
       setGpsLocked(true);
@@ -261,6 +315,8 @@ export function AppStateProvider({ children }: { children: ReactNode }) {
       // Stop syncing; the local Bluetooth beacon keeps running.
       clearSosCredentials();
       stopHeartbeat();
+      // With no server SOS left, a photo that never arrived can't be delivered.
+      if (sosPhotoSentToRef.current === null) failSosPhoto(generation, 'SOS closed on the server');
       setSosServerStatus(null);
       setSosRescuerName(null);
       addLog('info', 'SOS was closed on the server (Bluetooth still active)');
@@ -269,6 +325,92 @@ export function AppStateProvider({ children }: { children: ReactNode }) {
 
     setSosServerStatus(payload.status);
     setSosRescuerName(payload.rescuerName);
+  }
+
+  // ─── SOS photo ────────────────────────────────────────────────────────────
+
+  function clearSosPhoto() {
+    sosPhotoRef.current = null;
+    sosPhotoSentToRef.current = null;
+    photoInFlightRef.current = null;
+    photoFailedRef.current = false;
+    setSosPhotoUri(null);
+    setSosPhotoStatus('none');
+  }
+
+  /** The photo can never reach the server for this SOS; stop retrying. */
+  function failSosPhoto(generation: number, reason: string) {
+    if (sosGenerationRef.current !== generation) return;
+    if (!sosPhotoRef.current || photoFailedRef.current) return;
+    photoFailedRef.current = true;
+    setSosPhotoStatus('failed');
+    addLog('info', `Photo could not be sent to responders (${reason})`);
+  }
+
+  /**
+   * Sends the stored photo to the current server SOS unless it already reached
+   * that id. Safe to call any time: it does nothing without a photo, after a
+   * permanent failure, or while another upload is running.
+   */
+  async function uploadSosPhoto(generation: number) {
+    const photo = sosPhotoRef.current;
+    if (!photo || photoFailedRef.current) return;
+    if (sosGenerationRef.current !== generation || !sosActiveRef.current) return;
+    if (photoInFlightRef.current) return;
+
+    const id = sosIdRef.current;
+    const key = sosOwnerKeyRef.current;
+    if (!id || !key) {
+      // No server SOS yet; the photo goes up right after the POST succeeds.
+      if (sessionTokenRef.current?.startsWith('offline-')) {
+        failSosPhoto(generation, 'offline session');
+        return;
+      }
+      // Until a send has failed, the first POST is still being attempted.
+      setSosPhotoStatus(heartbeatFailedRef.current ? 'retrying' : 'sending');
+      return;
+    }
+    if (sosPhotoSentToRef.current === id) return;
+
+    photoInFlightRef.current = photo;
+    setSosPhotoStatus('sending');
+    let outcome: PhotoUploadOutcome;
+    try {
+      outcome = await putSosPhoto(fetch, API_BASE_URL, id, key, photo);
+    } finally {
+      if (photoInFlightRef.current === photo) photoInFlightRef.current = null;
+    }
+    // Stopped, restarted or replaced while uploading: leave the new state alone.
+    if (sosGenerationRef.current !== generation || sosPhotoRef.current !== photo) return;
+
+    if (outcome === 'rejected') {
+      failSosPhoto(generation, 'refused by the server');
+      return;
+    }
+    if (outcome === 'sent') {
+      sosPhotoSentToRef.current = id;
+      addLog('info', 'Photo sent to responders');
+    }
+    // 'gone' / 'retry': the heartbeat re-creates a lost SOS and retries the photo.
+    setSosPhotoStatus(outcome === 'sent' ? 'sent' : 'retrying');
+    // The SOS was re-created under a new id while this upload ran.
+    if (sosIdRef.current && sosIdRef.current !== id) void uploadSosPhoto(generation);
+  }
+
+  /** Attach a photo to the active SOS; it is sent now or as soon as the SOS reaches the server. */
+  function attachSosPhoto(photo: SosPhoto) {
+    if (!sosActiveRef.current) return;
+    const generation = sosGenerationRef.current;
+    sosPhotoRef.current = photo;
+    sosPhotoSentToRef.current = null;
+    photoInFlightRef.current = null;
+    photoFailedRef.current = false;
+    setSosPhotoUri(photo.uri);
+    if (!photo.base64) {
+      failSosPhoto(generation, 'no image data');
+      return;
+    }
+    void uploadSosPhoto(generation);
   }
 
   // ─── Server calls ─────────────────────────────────────────────────────────
@@ -323,6 +465,7 @@ export function AppStateProvider({ children }: { children: ReactNode }) {
     const token = sessionTokenRef.current;
     if (!token) {
       reportSendFailure(mode, SIGN_IN_AGAIN_MSG);
+      void uploadSosPhoto(generation);
       return;
     }
     if (token.startsWith('offline-')) {
@@ -356,7 +499,11 @@ export function AppStateProvider({ children }: { children: ReactNode }) {
       });
 
       if (response.status === 401) {
-        if (sosGenerationRef.current === generation) reportSendFailure(mode, SIGN_IN_AGAIN_MSG);
+        if (sosGenerationRef.current === generation) {
+          reportSendFailure(mode, SIGN_IN_AGAIN_MSG);
+          // Shows a waiting photo as "retrying" (it goes up once a POST succeeds).
+          void uploadSosPhoto(generation);
+        }
         return;
       }
       if (!response.ok) {
@@ -387,10 +534,13 @@ export function AppStateProvider({ children }: { children: ReactNode }) {
         generation,
       );
       startStatusPolling(generation);
+      // New server SOS (first send or re-created): it needs the photo too.
+      void uploadSosPhoto(generation);
     } catch (error) {
       console.error('Failed to post citizen SOS GPS', error);
       if (sosGenerationRef.current === generation) {
         reportSendFailure(mode, 'Could not reach server to place SOS on web map (BLE still active)');
+        void uploadSosPhoto(generation);
       }
     } finally {
       postInFlightRef.current = false;
@@ -470,6 +620,8 @@ export function AppStateProvider({ children }: { children: ReactNode }) {
         } else {
           await postCitizenSos(type, position, generation, 'heartbeat');
         }
+        // Retry a photo that has not reached the current server SOS yet.
+        void uploadSosPhoto(generation);
       } finally {
         heartbeatInFlightRef.current = false;
       }
@@ -493,6 +645,7 @@ export function AppStateProvider({ children }: { children: ReactNode }) {
     lastStatusAtRef.current = 0;
     setSosServerStatus(null);
     setSosRescuerName(null);
+    clearSosPhoto();
     setDisasterType(type as DisasterType);
     addLog('sos', `SOS started — ${type.toUpperCase()} emergency`);
 
@@ -561,6 +714,7 @@ export function AppStateProvider({ children }: { children: ReactNode }) {
     sosActiveRef.current = false;
     sosGenerationRef.current += 1;
     stopHeartbeat();
+    clearSosPhoto();
     setDisasterType(null);
     setBluetoothOn(false);
 
@@ -600,8 +754,8 @@ export function AppStateProvider({ children }: { children: ReactNode }) {
     <AppStateContext.Provider
       value={{
         sosActive, disasterType, bluetoothOn, gpsLocked, coords, log,
-        sosServerStatus, sosRescuerName,
-        startBeacon, stopBeacon, dismissSosStatus,
+        sosServerStatus, sosRescuerName, sosPhotoStatus, sosPhotoUri,
+        startBeacon, stopBeacon, attachSosPhoto, dismissSosStatus,
       }}
     >
       {children}

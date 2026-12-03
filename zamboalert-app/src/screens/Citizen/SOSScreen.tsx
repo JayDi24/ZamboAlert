@@ -12,7 +12,8 @@ import Header from '../../components/Header';
 import AlertBanner from '../../components/AlertBanner';
 import Card from '../../components/Card';
 import SosStatusBanner from '../../components/SosStatusBanner';
-import { useAppState } from '../../context/AppStateContext';
+import { useAppState, SosPhotoStatus } from '../../context/AppStateContext';
+import { prepareSosPhoto } from '../../services/sosPhotoResize';
 
 // ─── Types ──────────────────────────────────────────────────────────────────
 type Disaster = {
@@ -63,15 +64,24 @@ const DISASTERS: Disaster[] = [
   },
 ];
 
+// Line under the SOS photo, by delivery state.
+const PHOTO_STATUS_TEXT: Record<SosPhotoStatus, string> = {
+  none: '',
+  sending: 'Sending photo to responders…',
+  sent: 'Photo sent to responders.',
+  retrying: 'Photo not sent yet. Retrying…',
+  failed: 'Photo could not be sent.',
+};
+
 // ─── Screen ─────────────────────────────────────────────────────────────────
 export default function SOSScreen({ navigation }: any) {
   const {
     sosActive, disasterType,
     bluetoothOn, gpsLocked,
-    startBeacon, stopBeacon,
+    startBeacon, stopBeacon, attachSosPhoto,
     sosServerStatus, sosRescuerName, dismissSosStatus,
+    sosPhotoStatus, sosPhotoUri,
   } = useAppState();
-  const [photoProofUri, setPhotoProofUri] = React.useState<string | null>(null);
   const [pendingDisaster, setPendingDisaster] = React.useState<Disaster | null>(null);
 
   const activeDisaster = DISASTERS.find((d) => d.id === disasterType);
@@ -80,25 +90,32 @@ export default function SOSScreen({ navigation }: any) {
     ? 'SOS beacon broadcasting over Bluetooth'
     : 'Tap your emergency to send SOS instantly';
 
+  /** Opens the camera; null when permission is denied, cancelled or it fails. */
   async function capturePhotoProof() {
-    const { status } = await ImagePicker.requestCameraPermissionsAsync();
-    if (status !== 'granted') return null;
+    try {
+      const { status } = await ImagePicker.requestCameraPermissionsAsync();
+      if (status !== 'granted') return null;
 
-    const result = await ImagePicker.launchCameraAsync({
-      mediaTypes: ['images'],
-      allowsEditing: true,
-      quality: 0.8,
-    });
+      const result = await ImagePicker.launchCameraAsync({
+        mediaTypes: ['images'],
+        allowsEditing: true,
+        quality: 0.8,
+      });
 
-    if (result.canceled || !result.assets?.[0]?.uri) return null;
-    return result.assets[0].uri;
+      const asset = result.canceled ? null : result.assets?.[0];
+      if (!asset?.uri) return null;
+      // Shrink before upload so it stays under the backend's 3 MB limit.
+      return await prepareSosPhoto(asset.uri, asset.width, asset.height);
+    } catch (error) {
+      console.warn('Camera or photo resize failed; SOS stays sent without a photo', error);
+      return null;
+    }
   }
 
   async function handleTap(disaster: Disaster) {
     if (sosActive) {
       if (disasterType === disaster.id) {
         Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Heavy).catch(() => {});
-        setPhotoProofUri(null);
         setPendingDisaster(null);
         stopBeacon();
       }
@@ -112,13 +129,13 @@ export default function SOSScreen({ navigation }: any) {
   async function handleSendPhoto() {
     if (!pendingDisaster) return;
 
-    const proofUri = await capturePhotoProof();
-    if (proofUri) setPhotoProofUri(proofUri);
-    else setPhotoProofUri(null);
-
+    // The SOS goes out first; the camera never delays it.
     Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success).catch(() => {});
-    startBeacon(pendingDisaster.id);
+    void startBeacon(pendingDisaster.id);
     setPendingDisaster(null);
+
+    const photo = await capturePhotoProof();
+    if (photo) attachSosPhoto(photo);
   }
 
   function handleSendWithoutPhoto() {
@@ -201,7 +218,7 @@ export default function SOSScreen({ navigation }: any) {
               <Text style={styles.actionTitle}>{pendingDisaster?.label || 'Emergency'} emergency</Text>
               <Pressable onPress={handleSendPhoto} style={styles.primaryAction}>
                 <Ionicons name="camera-outline" size={18} color={colors.textOnPrimary} />
-                <Text style={styles.primaryActionText}>Add photo (stays on this phone)</Text>
+                <Text style={styles.primaryActionText}>Add photo</Text>
               </Pressable>
               <Pressable onPress={handleSendWithoutPhoto} style={styles.secondaryAction}>
                 <Ionicons name="send-outline" size={18} color={colors.textPrimary} />
@@ -215,11 +232,21 @@ export default function SOSScreen({ navigation }: any) {
           </Pressable>
         </Modal>
 
-        {photoProofUri && sosActive && (
+        {sosPhotoUri && sosActive && (
           <Card style={styles.proofCard}>
             <Text style={[typography.eyebrow, { marginBottom: 8 }]}>Photo proof</Text>
-            <Image source={{ uri: photoProofUri }} style={styles.proofImage} />
-            <Text style={[typography.meta, { marginTop: 8 }]}>This photo stays on this phone. It is not sent with your SOS yet.</Text>
+            <Image source={{ uri: sosPhotoUri }} style={styles.proofImage} />
+            {PHOTO_STATUS_TEXT[sosPhotoStatus] ? (
+              <Text
+                style={[
+                  typography.meta,
+                  { marginTop: 8 },
+                  sosPhotoStatus === 'failed' && { color: colors.primary },
+                ]}
+              >
+                {PHOTO_STATUS_TEXT[sosPhotoStatus]}
+              </Text>
+            ) : null}
           </Card>
         )}
 
