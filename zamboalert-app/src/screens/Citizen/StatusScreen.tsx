@@ -1,5 +1,5 @@
 // src/screens/StatusScreen.js
-import React from 'react';
+import React, { useEffect, useState } from 'react';
 import { View, Text, StyleSheet, ScrollView } from 'react-native';
 import { Ionicons } from '@expo/vector-icons';
 import { colors } from '../../theme/colors';
@@ -10,11 +10,34 @@ import StatusDot from '../../components/StatusDot';
 import SosStatusBanner from '../../components/SosStatusBanner';
 import { useAppState } from '../../context/AppStateContext';
 
+const STALE_AFTER_MS = 2 * 60 * 1000;
+
+function ageLabel(ms: number): string {
+  const s = Math.max(0, Math.round(ms / 1000));
+  if (s < 5) return 'just now';
+  if (s < 60) return `${s}s ago`;
+  const m = Math.floor(s / 60);
+  if (m < 60) return `${m} min ago`;
+  return `${Math.floor(m / 60)} h ago`;
+}
+
 export default function StatusScreen({ navigation }: any) {
   const {
     sosActive, coords, gpsLocked,
     sosServerStatus, sosRescuerName, dismissSosStatus,
   } = useAppState();
+
+  // Re-render every few seconds so the "updated … ago" text keeps counting.
+  const [now, setNow] = useState(Date.now());
+  useEffect(() => {
+    const t = setInterval(() => setNow(Date.now()), 5000);
+    return () => clearInterval(t);
+  }, []);
+
+  const age = coords?.fixedAt ? now - coords.fixedAt : null;
+  const stale = age !== null && age > STALE_AFTER_MS;
+  const accuracy =
+    typeof coords?.accuracy === 'number' ? `±${Math.round(coords.accuracy)} m` : 'accuracy unknown';
 
   return (
     <View style={styles.screen}>
@@ -35,8 +58,10 @@ export default function StatusScreen({ navigation }: any) {
           <View style={styles.cardHeaderRow}>
             <Text style={typography.h2}>Last known position</Text>
             <View style={styles.cachedBadge}>
-              <View style={styles.cachedDot} />
-              <Text style={styles.cachedText}>{gpsLocked ? 'GPS' : 'NO FIX'}</Text>
+              <View style={[styles.cachedDot, stale && styles.staleDot]} />
+              <Text style={styles.cachedText}>
+                {!gpsLocked ? 'NO FIX' : stale ? 'STALE' : 'GPS'}
+              </Text>
             </View>
           </View>
 
@@ -46,6 +71,14 @@ export default function StatusScreen({ navigation }: any) {
               {coords ? `${coords.lat.toFixed(5)}, ${coords.lng.toFixed(5)}` : 'No GPS fix yet'}
             </Text>
           </View>
+
+          {coords && (
+            <Text style={[typography.meta, styles.fixMeta, stale && styles.fixMetaStale]}>
+              {age !== null ? `Updated ${ageLabel(age)} · ` : ''}
+              {accuracy}
+              {stale ? ' · position may be outdated' : ''}
+            </Text>
+          )}
 
           <View style={styles.legendRow}>
             <StatusDot color={colors.statusSelf} label="You" />
@@ -84,6 +117,9 @@ const styles = StyleSheet.create({
     padding: 12,
     marginTop: 12,
   },
+  staleDot: { backgroundColor: colors.statusUnknown },
+  fixMeta: { marginTop: 8 },
+  fixMetaStale: { color: colors.primary },
   legendRow: { flexDirection: 'row', gap: 18, marginTop: 14 },
   cardLabel: { marginBottom: 10 },
   emptyState: { alignItems: 'center', gap: 8, paddingVertical: 18 },
