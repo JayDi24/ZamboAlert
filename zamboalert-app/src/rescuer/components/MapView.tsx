@@ -918,10 +918,6 @@ export function MapView({
 
         <View style={styles.legendContainer}>
           <View style={styles.legendItem}>
-            <View style={[styles.legendDot, { backgroundColor: '#dc2626' }]} />
-            <Mono style={styles.legendText}>Live SOS (pod GPS location)</Mono>
-          </View>
-          <View style={styles.legendItem}>
             <View style={[styles.legendDot, { backgroundColor: '#334155', borderRadius: 3 }]} />
             <Mono style={styles.legendText}>Pod (LoRa node)</Mono>
           </View>

@@ -52,8 +52,8 @@ function podHasSos(pod) {
   return pod.msgType === 1 || pod.bleVictims > 0;
 }
 
-function podColor(pod) {
-  return podHasSos(pod) ? "#dc2626" : "#2563eb";
+function podColor() {
+  return "#2563eb";
 }
 
 // Citizen phone SOS virtual pods (CITIZEN_APP_GATEWAY_ID) are not a real
