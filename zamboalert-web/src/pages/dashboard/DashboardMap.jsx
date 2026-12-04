@@ -1357,7 +1357,7 @@ export function TacticalMap({
           width:28px;height:28px;border-radius:9px;
           background:${color};border:2px solid white;color:white;
           font:bold 10px monospace;box-shadow:0 3px 10px rgba(15,23,42,.35)
-        ">${activeSos ? "SOS" : "POD"}</div>
+        ">POD</div>
       `;
       el.setAttribute("aria-label", `${activeSos ? "SOS " : ""}Pod ${pod.nodeId}`);
 
