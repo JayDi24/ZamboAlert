@@ -74,7 +74,7 @@ export default function GatewaySetupTab({
               Sync Version
             </div>
             <div className="text-xs font-semibold text-slate-900 truncate font-mono">
-              {configVersion > 0 ? `v${configVersion}` : "Using firmware defaults (secrets.h)"}
+              {configVersion > 0 ? `v${configVersion}` : "Using firmware defaults"}
             </div>
           </div>
         </div>
