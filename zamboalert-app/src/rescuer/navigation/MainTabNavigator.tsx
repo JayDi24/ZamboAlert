@@ -37,6 +37,7 @@ import {
   CitizenSosReport,
   TelemetryAuthError,
 } from "../services/telemetry";
+import { useRescuerBleOffline } from "../services/bleOffline";
 import {
   useRescuerAssignment,
   useRescuerGps,
@@ -94,6 +95,7 @@ export function MainTabNavigator() {
     );
   };
   const sessionToken = isRescuerSession ? currentSession?.token : null;
+  const { bleStatus, connectedPodName, blePods, directVictims } = useRescuerBleOffline(isRescuerSession);
   useRescuerSessionGuard(sessionToken, handleSessionRevoked);
   useRescuerLocationSync(sessionToken, rescuerCoords, () => handleSessionRevoked());
 
@@ -236,9 +238,25 @@ export function MainTabNavigator() {
 
   const liveVictims = victimsList;
 
-  // 1. Live SOS reports from hardware LoRa pods (or gateway)
-  const podSosVictims = gatewayTelemetry
-    .filter(() => gatewayStatus !== "offline")
+  // Merge online gateway telemetry with offline BLE pod/mesh telemetry.
+  const effectiveTelemetry = (() => {
+    const byNode = new Map<string, PodTelemetry>();
+    if (gatewayStatus !== "offline") {
+      for (const report of gatewayTelemetry) {
+        byNode.set(report.nodeId, report);
+      }
+    }
+    for (const bleReport of blePods) {
+      const existing = byNode.get(bleReport.nodeId);
+      if (!existing || new Date(bleReport.receivedAt).getTime() >= new Date(existing.receivedAt).getTime()) {
+        byNode.set(bleReport.nodeId, bleReport);
+      }
+    }
+    return Array.from(byNode.values());
+  })();
+
+  // 1. Live SOS reports from hardware LoRa pods (online gateway or offline BLE pod bridge)
+  const podSosVictims = effectiveTelemetry
     .filter((report) => (report.msgType === 1 || report.bleVictims > 0) && report.gatewayId !== "CITIZEN-APP-GATEWAY")
     .map((report) => {
       const hasGpsFix = report.fix && report.sats > 0 && report.lat !== null && report.lng !== null;
@@ -291,7 +309,25 @@ export function MainTabNavigator() {
     };
   });
 
-  const liveSosVictims = [...citizenSosVictims, ...podSosVictims];
+  // 3. Direct Citizen SOS beacons heard over Bluetooth (works 100% offline)
+  const bleDirectSosVictims = directVictims.map((v) => ({
+    id: `BLE-${v.id}`,
+    label: v.name ? `Nearby SOS (${v.name})` : "Nearby Citizen SOS (BLE)",
+    distance: null,
+    bearing: null,
+    floor: null,
+    signalStrength: v.rssi,
+    situation: "trapped",
+    lastPing: "BLE direct",
+    disasterType: "",
+    lat: null,
+    lng: null,
+    hasLocation: false,
+    hasGpsFix: false,
+    isLive: true,
+  }));
+
+  const liveSosVictims = [...citizenSosVictims, ...podSosVictims, ...bleDirectSosVictims];
 
   useEffect(() => {
     if (!selectedVictim || ![...liveVictims, ...liveSosVictims].some((victim) => victim.id === selectedVictim)) {
@@ -343,7 +379,14 @@ export function MainTabNavigator() {
           <View style={[styles.row, { marginTop: 4 }]}>
             <PulsingDot color={liveSosVictims.length > 0 ? "#ef4444" : "#22c55e"} />
             <Mono style={styles.headerSubtitle}>
-              {liveSosVictims.length} live SOS · {gatewayTelemetry.length} pods · gateway {gatewayStatus}
+              {liveSosVictims.length} live SOS · {effectiveTelemetry.length} pods ·{" "}
+              {gatewayStatus !== "offline"
+                ? `gateway ${gatewayStatus}`
+                : bleStatus === "connected"
+                ? `BLE ${connectedPodName || "Pod"}`
+                : bleStatus === "scanning"
+                ? "BLE offline scan"
+                : `gateway ${gatewayStatus}`}
             </Mono>
           </View>
         </View>
@@ -426,11 +469,7 @@ export function MainTabNavigator() {
             userPos={userPos}
             setUserPos={setUserPos}
             rescuerCoords={rescuerCoords}
-            pods={
-              gatewayStatus === "offline"
-                ? []
-                : gatewayTelemetry.filter((report) => report.gatewayId !== "CITIZEN-APP-GATEWAY")
-            }
+            pods={effectiveTelemetry.filter((report) => report.gatewayId !== "CITIZEN-APP-GATEWAY")}
             isNavigating={isNavigating}
             setIsNavigating={setIsNavigating}
             toast={toast}
@@ -441,7 +480,7 @@ export function MainTabNavigator() {
         )}
         {tab === "pods" && (
           <PodsView
-            nodes={gatewayTelemetry.map((report) => ({
+            nodes={effectiveTelemetry.map((report) => ({
               id: report.nodeId,
               rssi: report.loraRssi,
               snr: report.loraSnr,

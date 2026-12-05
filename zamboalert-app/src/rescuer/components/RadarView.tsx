@@ -80,9 +80,24 @@ export function RadarView({
 
         {!hasDirection ? (
           <View style={styles.radarWrapper}>
-            <Mono style={styles.cardSubtitle}>
-              Direction unavailable — gateway telemetry does not include victim bearing or distance.
-            </Mono>
+            {typeof target.signalStrength === 'number' ? (
+              <View style={{ alignItems: 'center', gap: 6 }}>
+                <Mono style={{ fontSize: 24, fontWeight: '700', color: '#dc2626' }}>
+                  {target.signalStrength} dBm
+                </Mono>
+                <Mono style={styles.cardSubtitle}>
+                  {target.signalStrength >= -60
+                    ? 'BLE SIGNAL: VERY CLOSE'
+                    : target.signalStrength >= -78
+                    ? 'BLE SIGNAL: NEARBY'
+                    : 'BLE SIGNAL: WEAK / FAR'}
+                </Mono>
+              </View>
+            ) : (
+              <Mono style={styles.cardSubtitle}>
+                Direction unavailable — gateway telemetry does not include victim bearing or distance.
+              </Mono>
+            )}
           </View>
         ) : (
           <View style={styles.radarWrapper}>

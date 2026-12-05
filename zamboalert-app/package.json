@@ -35,6 +35,7 @@
     "react": "19.3.0",
     "react-native": "0.88.1",
     "react-native-ble-advertiser": "^0.0.17",
+    "react-native-ble-plx": "^3.5.1",
     "react-native-gesture-handler": "~3.3.0",
     "react-native-safe-area-context": "~5.11.1",
     "react-native-screens": "~4.30.0",

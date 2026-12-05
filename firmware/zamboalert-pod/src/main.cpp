@@ -5,6 +5,9 @@
 #include <BLEDevice.h>
 #include <BLEScan.h>
 #include <BLEAdvertisedDevice.h>
+#include <BLEServer.h>
+#include <BLEUtils.h>
+#include <BLE2902.h>
 #include "soc/soc.h"
 #include "soc/rtc_cntl_reg.h"
 #include "mesh_packet.h"
@@ -97,6 +100,10 @@
 HardwareSerial GPSserial(2);
 TinyGPSPlus gps;
 BLEScan* bleScan = nullptr;
+BLEServer* bleServer = nullptr;
+BLECharacteristic* bleTelemetryChar = nullptr;
+volatile bool bleClientConnected = false;
+volatile bool bleRestartAdvertising = false;
 SeenFilter seenFilter;
 
 uint32_t nodeId;
@@ -272,8 +279,65 @@ void processVictimScan() {
     }
 }
 
+// =====================================================================
+// BLE GATT bridge (streams local + LoRa-relayed packets to rescuer app)
+// =====================================================================
+#pragma pack(push, 1)
+struct BleTelemetryFrame {
+    MeshPacket pkt;
+    int16_t loraRssi;
+    int8_t  loraSnr;
+    uint8_t isLocal;
+};
+#pragma pack(pop)
+static_assert(sizeof(BleTelemetryFrame) == 40, "BleTelemetryFrame layout changed size unexpectedly");
+
+class PodServerCallbacks : public BLEServerCallbacks {
+    void onConnect(BLEServer*) override {
+        bleClientConnected = true;
+    }
+    void onDisconnect(BLEServer*) override {
+        bleClientConnected = false;
+        bleRestartAdvertising = true;
+    }
+};
+
+void notifyBleClient(const MeshPacket& pkt, int16_t loraRssi, int8_t loraSnr, uint8_t isLocal) {
+    if (!bleTelemetryChar) return;
+    BleTelemetryFrame frame;
+    frame.pkt = pkt;
+    frame.loraRssi = loraRssi;
+    frame.loraSnr = loraSnr;
+    frame.isLocal = isLocal;
+    bleTelemetryChar->setValue((uint8_t*)&frame, sizeof(frame));
+    if (bleClientConnected) {
+        bleTelemetryChar->notify();
+    }
+}
+
 void setupBle() {
-    BLEDevice::init("ZamboAlert-Pod");
+    char bleName[28];
+    snprintf(bleName, sizeof(bleName), "ZamboAlert-Pod-%04X", (uint16_t)(nodeId & 0xFFFF));
+    BLEDevice::init(bleName);
+    BLEDevice::setMTU(128);
+
+    bleServer = BLEDevice::createServer();
+    bleServer->setCallbacks(new PodServerCallbacks());
+
+    BLEService* podService = bleServer->createService(POD_GATT_SERVICE_UUID);
+    bleTelemetryChar = podService->createCharacteristic(
+        POD_GATT_CHAR_UUID,
+        BLECharacteristic::PROPERTY_READ | BLECharacteristic::PROPERTY_NOTIFY
+    );
+    bleTelemetryChar->addDescriptor(new BLE2902());
+    podService->start();
+
+    BLEAdvertising* advertising = BLEDevice::getAdvertising();
+    advertising->addServiceUUID(POD_GATT_SERVICE_UUID);
+    advertising->setScanResponse(true);
+    advertising->setMinPreferred(0x06);
+    BLEDevice::startAdvertising();
+
     bleScan = BLEDevice::getScan();
     bleScan->setAdvertisedDeviceCallbacks(new VictimBLECallbacks());
     bleScan->setActiveScan(true);   // active scan needed to reliably read device names
@@ -526,6 +590,7 @@ void sendPacket(uint8_t msgType) {
 
     bool sent = transmitPacket(pkt);
     seenFilter.seenBefore(pkt.nodeId, pkt.seq); // mark our own packet as seen so we never re-relay it
+    notifyBleClient(pkt, 0, 0, 1);
 
     Serial.println();
     Serial.print(msgType == ZA_MSG_SOS ? "[LoRa TX: SOS] " : "[LoRa TX: telemetry] ");
@@ -604,11 +669,14 @@ void handleLoraRx() {
         MeshPacket pkt;
         if (decodePacket(data, len, pkt)) {
             if (pkt.nodeId != nodeId && !seenFilter.seenBefore(pkt.nodeId, pkt.seq)) {
+                int16_t rxRssi = (int16_t)LoRa.packetRssi();
+                int8_t rxSnr = (int8_t)LoRa.packetSnr();
                 Serial.println();
                 Serial.print("[LoRa RX] from node=");
                 Serial.print(pkt.nodeId, HEX);
                 Serial.print(" seq="); Serial.print(pkt.seq);
                 Serial.print(" type="); Serial.println(pkt.msgType == ZA_MSG_SOS ? "SOS" : "telemetry");
+                notifyBleClient(pkt, rxRssi, rxSnr, 0);
                 relayPacket(pkt);
             }
         }
@@ -699,6 +767,10 @@ void loop() {
     // next poll, so loop() has to come round quickly.
     txThisLoop = false;
     readGps();
+    if (bleRestartAdvertising) {
+        bleRestartAdvertising = false;
+        BLEDevice::startAdvertising();
+    }
     const unsigned long now = millis();
 
     // Poll LoRa first, so a packet that just finished arriving is read out

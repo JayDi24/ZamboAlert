@@ -46,6 +46,10 @@
 // The name prefix remains supported for older beacon implementations.
 #define VICTIM_BLE_NAME_PREFIX "ZA-SOS"
 #define SOS_SERVICE_UUID "fef10001-7b82-4b93-b2c2-0f81ea3300a1"
+// BLE GATT service/characteristic exposed by this pod so a paired rescuer
+// phone can read live telemetry & relayed LoRa SOS packets completely offline.
+#define POD_GATT_SERVICE_UUID "fef10002-7b82-4b93-b2c2-0f81ea3300a1"
+#define POD_GATT_CHAR_UUID    "fef10003-7b82-4b93-b2c2-0f81ea3300a1"
 // RSSI (dBm) at which the pod considers itself "close enough" to buzz/light.
 // -85 is realistic for smartphones indoors or at normal room distances (was -65 which was too strict).
 #define PROXIMITY_RSSI_THRESHOLD -85

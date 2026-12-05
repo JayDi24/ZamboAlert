@@ -4,6 +4,8 @@
 #include <WiFi.h>
 #include <WiFiClientSecure.h>
 #include <HTTPClient.h>
+#include <WebServer.h>
+#include <DNSServer.h>
 #include <Preferences.h>
 #include <ArduinoJson.h>
 #include <PubSubClient.h>
@@ -120,6 +122,14 @@ unsigned long lastConfigSync = 0;
 Preferences prefs;
 String cfgWifiSsid;
 String cfgWifiPassword;
+
+// Wi-Fi Setup Portal (AP fallback when offline or BOOT button held)
+#define WIFI_PORTAL_AP_SSID "ZamboAlert-Gateway-Setup"
+#define WIFI_BOOT_BTN_PIN 0
+DNSServer dnsServer;
+WebServer portalServer(80);
+bool portalActive = false;
+unsigned long portalStopAt = 0;
 String cfgServerUrl;
 uint64_t cfgVersion = 0;
 String serialLineBuf;
@@ -291,7 +301,81 @@ void connectWifi() {
     }
 }
 
+void stopWifiPortal() {
+    if (!portalActive) return;
+    portalServer.stop();
+    dnsServer.stop();
+    WiFi.softAPdisconnect(true);
+    WiFi.mode(WIFI_STA);
+    portalActive = false;
+    portalStopAt = 0;
+    Serial.println("[Portal] Wi-Fi Setup Portal stopped.");
+}
+
+void startWifiPortal() {
+    if (portalActive) return;
+    WiFi.mode(WIFI_AP_STA);
+    WiFi.softAP(WIFI_PORTAL_AP_SSID);
+    IPAddress apIp = WiFi.softAPIP();
+    dnsServer.start(53, "*", apIp);
+
+    portalServer.on("/", HTTP_GET, []() {
+        String html = F(
+            "<!DOCTYPE html><html><head><meta name='viewport' content='width=device-width,initial-scale=1'>"
+            "<title>ZamboAlert Gateway Wi-Fi Setup</title>"
+            "<style>body{font-family:sans-serif;max-width:420px;margin:24px auto;padding:0 16px;background:#0f172a;color:#f8fafc}"
+            "h2{color:#38bdf8}label{display:block;margin-top:12px;font-size:14px;color:#cbd5e1}"
+            "input{width:100%;padding:10px;margin-top:4px;border-radius:6px;border:1px solid #334155;background:#1e293b;color:#fff;box-sizing:border-box}"
+            "button{width:100%;margin-top:18px;padding:12px;border:0;border-radius:6px;background:#0284c7;color:#fff;font-size:16px;font-weight:bold;cursor:pointer}"
+            ".info{font-size:12px;color:#94a3b8;margin-top:8px}</style></head><body>"
+            "<h2>ZamboAlert Gateway Wi-Fi</h2>"
+            "<p class='info'>Gateway: ");
+        html += gatewayId;
+        html += F(" | Current SSID: ");
+        html += cfgWifiSsid;
+        html += F("</p><form method='POST' action='/save'>"
+            "<label>Wi-Fi Name (SSID, 2.4 GHz)</label><input name='ssid' required placeholder='Enter Wi-Fi name'>"
+            "<label>Wi-Fi Password</label><input name='pass' type='password' placeholder='Enter Wi-Fi password'>"
+            "<button type='submit'>Save & Connect</button></form></body></html>");
+        portalServer.send(200, "text/html", html);
+    });
+
+    portalServer.on("/save", HTTP_POST, []() {
+        String ssid = portalServer.arg("ssid");
+        String pass = portalServer.arg("pass");
+        ssid.trim();
+        if (ssid.length() == 0) {
+            portalServer.send(400, "text/plain", "SSID cannot be empty.");
+            return;
+        }
+        portalServer.send(200, "text/html",
+            "<html><body style='font-family:sans-serif;background:#0f172a;color:#f8fafc;padding:24px'>"
+            "<h2 style='color:#4ade80'>Saved!</h2>"
+            "<p>Connecting to <b>" + ssid + "</b>... You can close this page.</p></body></html>");
+        applyGatewayConfig(ssid, pass, cfgServerUrl, cfgVersion);
+        portalStopAt = millis() + 2000;
+    });
+
+    portalServer.onNotFound([]() {
+        portalServer.sendHeader("Location", String("http://") + WiFi.softAPIP().toString() + "/", true);
+        portalServer.send(302, "text/plain", "");
+    });
+
+    portalServer.begin();
+    portalActive = true;
+    Serial.printf("[Portal] Started AP '%s' at http://%s\n", WIFI_PORTAL_AP_SSID, apIp.toString().c_str());
+}
+
 void maintainWifi() {
+    if (portalActive) {
+        dnsServer.processNextRequest();
+        portalServer.handleClient();
+        if (portalStopAt != 0 && millis() >= portalStopAt) {
+            stopWifiPortal();
+        } else if (WiFi.status() == WL_CONNECTED && portalStopAt == 0) {
+            stopWifiPortal();
+        }
+    }
     if (WiFi.status() == WL_CONNECTED) return;
     unsigned long now = millis();
     if (now - lastWifiAttempt < WIFI_RECONNECT_INTERVAL_MS) return;
@@ -490,9 +574,13 @@ void setup() {
     Serial.println(".");
 
     loadGatewayConfig();
+    pinMode(WIFI_BOOT_BTN_PIN, INPUT_PULLUP);
 
 #if FORWARD_VIA_HTTP || FORWARD_VIA_MQTT
     connectWifi();
+    if (WiFi.status() != WL_CONNECTED) {
+        startWifiPortal();
+    }
 #endif
 #if FORWARD_VIA_MQTT
     mqttClient.setServer(MQTT_BROKER_HOST, MQTT_BROKER_PORT);
@@ -580,6 +668,17 @@ void triggerTestPacket(char ch) {
 
 void loop() {
 #if FORWARD_VIA_HTTP || FORWARD_VIA_MQTT
+    // Hold BOOT button (GPIO 0) for 2 seconds to open Wi-Fi Setup Portal
+    static unsigned long bootHoldStart = 0;
+    if (digitalRead(WIFI_BOOT_BTN_PIN) == LOW) {
+        if (bootHoldStart == 0) bootHoldStart = millis();
+        else if (millis() - bootHoldStart >= 2000 && !portalActive) {
+            startWifiPortal();
+        }
+    } else {
+        bootHoldStart = 0;
+    }
+
     maintainWifi();
     pollGatewayConfig();
 #endif
