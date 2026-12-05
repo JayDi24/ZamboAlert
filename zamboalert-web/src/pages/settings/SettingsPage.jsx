@@ -9,6 +9,7 @@ import ActivityTab from "./ActivityTab";
 import RescuersTab from "./RescuersTab";
 import OfficialsTab from "./OfficialsTab";
 import LocationTab from "./LocationTab";
+import GatewaySetupTab from "./GatewaySetupTab";
 import { apiFetch } from "../dashboard/dashboardApi";
 import ConfirmDeleteRescuerModal from "../../components/ConfirmDeleteRescuerModal";
 
@@ -111,6 +112,16 @@ export default function SettingsPage() {
   const [gatewayLng, setGatewayLng] = useState("");
   const [gatewaySaved, setGatewaySaved] = useState(false);
   const [gatewaySaving, setGatewaySaving] = useState(false);
+
+  const [gwWifiSsid, setGwWifiSsid] = useState("");
+  const [gwWifiPassword, setGwWifiPassword] = useState("");
+  const [gwHasPassword, setGwHasPassword] = useState(false);
+  const [gwServerUrl, setGwServerUrl] = useState("");
+  const [gwConfigVersion, setGwConfigVersion] = useState(0);
+  const [gwSerialConnected, setGwSerialConnected] = useState(false);
+  const [gwSerialPort, setGwSerialPort] = useState(null);
+  const [gwConfigSaving, setGwConfigSaving] = useState(false);
+  const [gwConfigLoading, setGwConfigLoading] = useState(false);
   const gatewayMarkerRef = useRef(null);
   // Latest gateway inputs, read when the map is created (the init effect runs after a delay).
   const gatewayPosRef = useRef({ lat: "", lng: "" });
@@ -325,9 +336,69 @@ export default function SettingsPage() {
     };
 
     fetchBackendSettings();
+    fetchGatewayConfig();
     fetchRescuers();
     fetchOfficials();
   }, []);
+
+  const fetchGatewayConfig = async () => {
+    setGwConfigLoading(true);
+    try {
+      const response = await apiFetch("/api/settings/gateway-config");
+      if (response.ok) {
+        const data = await response.json();
+        setGwWifiSsid(data.wifiSsid || "");
+        setGwHasPassword(Boolean(data.hasPassword));
+        setGwServerUrl(data.serverUrl || "");
+        setGwConfigVersion(Number(data.configVersion || 0));
+        setGwSerialConnected(Boolean(data.serialConnected));
+        setGwSerialPort(data.serialPort || null);
+      }
+    } catch (err) {
+      console.error("Failed to fetch gateway config", err);
+    } finally {
+      setGwConfigLoading(false);
+    }
+  };
+
+  const handleSaveGatewayConfig = async (e) => {
+    e.preventDefault();
+    setGwConfigSaving(true);
+    try {
+      const payload = {
+        wifiSsid: gwWifiSsid.trim(),
+        serverUrl: gwServerUrl.trim(),
+      };
+      if (gwWifiPassword) {
+        payload.wifiPassword = gwWifiPassword;
+      }
+      const response = await apiFetch("/api/settings/gateway-config", {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload),
+      });
+      const data = await response.json().catch(() => ({}));
+      if (!response.ok) {
+        showToast(data.message || "Failed to update gateway configuration.");
+        return;
+      }
+      setGwWifiSsid(data.wifiSsid || "");
+      setGwHasPassword(Boolean(data.hasPassword));
+      setGwServerUrl(data.serverUrl || "");
+      setGwConfigVersion(Number(data.configVersion || 0));
+      setGwWifiPassword("");
+      showToast(
+        data.serialPushed
+          ? "Gateway Wi-Fi saved and pushed immediately via USB Serial."
+          : "Gateway Wi-Fi saved. Online gateway will sync within 60 seconds."
+      );
+    } catch (err) {
+      console.error("Failed to save gateway config", err);
+      showToast("Error saving gateway configuration.");
+    } finally {
+      setGwConfigSaving(false);
+    }
+  };
 
   useEffect(() => {
     if (activeTab === "rescuers") {
@@ -335,6 +406,9 @@ export default function SettingsPage() {
     }
     if (activeTab === "officials") {
       fetchOfficials();
+    }
+    if (activeTab === "gateway") {
+      fetchGatewayConfig();
     }
   }, [activeTab]);
 
@@ -678,6 +752,25 @@ export default function SettingsPage() {
                   gatewaySaving={gatewaySaving}
                   handleGatewaySave={handleGatewaySave}
                   handleGatewayReset={handleGatewayReset}
+                />
+              )}
+
+              {activeTab === "gateway" && (
+                <GatewaySetupTab
+                  wifiSsid={gwWifiSsid}
+                  setWifiSsid={setGwWifiSsid}
+                  wifiPassword={gwWifiPassword}
+                  setWifiPassword={setGwWifiPassword}
+                  hasPassword={gwHasPassword}
+                  serverUrl={gwServerUrl}
+                  setServerUrl={setGwServerUrl}
+                  configVersion={gwConfigVersion}
+                  serialConnected={gwSerialConnected}
+                  serialPort={gwSerialPort}
+                  gatewayConfigSaving={gwConfigSaving}
+                  gatewayConfigLoading={gwConfigLoading}
+                  onRefreshGatewayConfig={fetchGatewayConfig}
+                  onSaveGatewayConfig={handleSaveGatewayConfig}
                 />
               )}
             </div>

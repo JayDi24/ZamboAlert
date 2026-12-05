@@ -512,16 +512,8 @@ app.get('/health', (req, res) => {
 // SECTION 1: LoRa Gateway Telemetry (Hardware Pods)
 // ══════════════════════════════════════════════════════════════════════════════
 
-app.post('/api/telemetry', (req, res) => {
-  const expectedKey = process.env.GATEWAY_API_KEY || '';
-  const suppliedKey = req.get('X-Gateway-Key') || '';
-  if (!expectedKey) return res.status(503).json({ message: 'Gateway telemetry is not configured on this server.' });
-  const sb = Buffer.from(suppliedKey), eb = Buffer.from(expectedKey);
-  if (sb.length !== eb.length || !crypto.timingSafeEqual(sb, eb)) {
-    return res.status(401).json({ message: 'Invalid gateway key.' });
-  }
-
-  const body = req.body || {};
+function ingestTelemetryPacket(rawBody) {
+  const body = rawBody || {};
   const nodeId = typeof body.nodeId === 'string' ? body.nodeId.toUpperCase() : '';
   const gatewayId = typeof body.gatewayId === 'string' ? body.gatewayId : '';
   const fix = body.fix === true;
@@ -543,7 +535,7 @@ app.post('/api/telemetry', (req, res) => {
     Number.isInteger(body.loraRssi) && body.loraRssi >= -164 && body.loraRssi <= 10 &&
     validNumber(body.loraSnr, -50, 50);
 
-  if (!valid) return res.status(400).json({ message: 'Invalid telemetry packet.' });
+  if (!valid) return null;
 
   const receivedAt = new Date().toISOString();
   const report = {
@@ -558,7 +550,76 @@ app.post('/api/telemetry', (req, res) => {
   };
   const idx = podTelemetry.findIndex(p => p.nodeId === nodeId);
   if (idx === -1) podTelemetry.push(report); else podTelemetry[idx] = report;
-  return res.status(202).json({ message: 'Telemetry received.', nodeId });
+  return report;
+}
+
+function requireGatewayKey(req, res, next) {
+  const expectedKey = process.env.GATEWAY_API_KEY || '';
+  const suppliedKey = req.get('X-Gateway-Key') || '';
+  if (!expectedKey) return res.status(503).json({ message: 'Gateway telemetry is not configured on this server.' });
+  const sb = Buffer.from(suppliedKey), eb = Buffer.from(expectedKey);
+  if (sb.length !== eb.length || !crypto.timingSafeEqual(sb, eb)) {
+    return res.status(401).json({ message: 'Invalid gateway key.' });
+  }
+  return next();
+}
+
+app.post('/api/telemetry', requireGatewayKey, (req, res) => {
+  const report = ingestTelemetryPacket(req.body);
+  if (!report) return res.status(400).json({ message: 'Invalid telemetry packet.' });
+  return res.status(202).json({ message: 'Telemetry received.', nodeId: report.nodeId });
+});
+
+const GATEWAY_CONFIG_KEYS = [
+  'gateway_wifi_ssid',
+  'gateway_wifi_password',
+  'gateway_server_url',
+  'gateway_config_version',
+];
+
+let serialGatewayHandle = {
+  getStatus: () => ({ connected: false, portPath: null }),
+  sendWifiConfig: () => false,
+};
+
+/** Reads saved gateway WiFi & server config from settings. */
+function readGatewayConfig() {
+  return new Promise((resolve, reject) => {
+    db.all(
+      `SELECT key, value FROM settings WHERE key IN (${GATEWAY_CONFIG_KEYS.map(() => '?').join(',')})`,
+      GATEWAY_CONFIG_KEYS,
+      (err, rows) => {
+        if (err) return reject(err);
+        const m = Object.fromEntries((rows || []).map(r => [r.key, r.value]));
+        const versionNum = Number(m.gateway_config_version);
+        resolve({
+          wifiSsid: m.gateway_wifi_ssid || '',
+          wifiPassword: m.gateway_wifi_password || '',
+          serverUrl: m.gateway_server_url || '',
+          configVersion: Number.isFinite(versionNum) && versionNum > 0 ? versionNum : 0,
+        });
+      }
+    );
+  });
+}
+
+app.get('/api/gateway/config', requireGatewayKey, async (req, res) => {
+  try {
+    const cfg = await readGatewayConfig();
+    const clientVer = Number(req.query.version || 0);
+    if (!cfg.wifiSsid || (Number.isFinite(clientVer) && clientVer >= cfg.configVersion)) {
+      return res.json({ upToDate: true, version: cfg.configVersion });
+    }
+    return res.json({
+      upToDate: false,
+      version: cfg.configVersion,
+      ssid: cfg.wifiSsid,
+      password: cfg.wifiPassword,
+      serverUrl: cfg.serverUrl,
+    });
+  } catch (err) {
+    return res.status(500).json({ message: 'Failed to read gateway config.' });
+  }
 });
 
 const GATEWAY_LOCATION_KEYS = ['gateway_lat', 'gateway_lng'];
@@ -2253,12 +2314,93 @@ app.get('/api/settings', requireOfficial, (req, res) => {
     if (err) return res.status(500).json({ message: 'Failed to fetch settings', error: err.message });
     const out = {};
     rows.forEach(r => {
+      if (r.key === 'gateway_wifi_password') return; // Never expose WiFi password in generic settings dump
       if (r.key === 'require_rescuer_approval') out.requireRescuerApproval = r.value === '1';
       else out[r.key] = r.value;
     });
     if (out.requireRescuerApproval === undefined) out.requireRescuerApproval = true;
     res.json(out);
   });
+});
+
+app.get('/api/settings/gateway-config', requireOfficial, async (req, res) => {
+  try {
+    const cfg = await readGatewayConfig();
+    const serial = serialGatewayHandle.getStatus();
+    return res.json({
+      wifiSsid: cfg.wifiSsid,
+      hasPassword: cfg.wifiPassword.length > 0,
+      serverUrl: cfg.serverUrl,
+      configVersion: cfg.configVersion,
+      serialConnected: serial.connected,
+      serialPort: serial.portPath,
+    });
+  } catch (err) {
+    return res.status(500).json({ message: 'Failed to fetch gateway configuration.' });
+  }
+});
+
+app.put('/api/settings/gateway-config', requireOfficial, async (req, res) => {
+  const body = req.body && !Array.isArray(req.body) ? req.body : {};
+  const wifiSsid = typeof body.wifiSsid === 'string' ? body.wifiSsid.trim() : '';
+  const hasNewPassword = typeof body.wifiPassword === 'string' && body.wifiPassword.length > 0;
+  const wifiPasswordInput = typeof body.wifiPassword === 'string' ? body.wifiPassword : '';
+  const serverUrl = typeof body.serverUrl === 'string' ? body.serverUrl.trim() : '';
+
+  if (!wifiSsid || Buffer.byteLength(wifiSsid, 'utf8') > 32) {
+    return res.status(400).json({ message: 'wifiSsid must be a non-empty string up to 32 bytes.' });
+  }
+  if (wifiPasswordInput.length > 63) {
+    return res.status(400).json({ message: 'wifiPassword must be at most 63 characters.' });
+  }
+  if (serverUrl) {
+    let parsed;
+    try {
+      parsed = new URL(serverUrl);
+    } catch {
+      return res.status(400).json({ message: 'serverUrl must be a valid http:// or https:// URL.' });
+    }
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+      return res.status(400).json({ message: 'serverUrl must use http:// or https://.' });
+    }
+  }
+
+  try {
+    const existing = await readGatewayConfig();
+    const nextPassword = hasNewPassword ? wifiPasswordInput : existing.wifiPassword;
+    const nextVersion = Math.max(Date.now(), existing.configVersion + 1);
+    const nextServerUrl = serverUrl || existing.serverUrl;
+
+    await new Promise((resolve, reject) => {
+      db.run(
+        'INSERT OR REPLACE INTO settings (key, value) VALUES (?, ?), (?, ?), (?, ?), (?, ?)',
+        [
+          'gateway_wifi_ssid', wifiSsid,
+          'gateway_wifi_password', nextPassword,
+          'gateway_server_url', nextServerUrl,
+          'gateway_config_version', String(nextVersion),
+        ],
+        (err) => (err ? reject(err) : resolve())
+      );
+    });
+
+    const serialPushed = serialGatewayHandle.sendWifiConfig({
+      ssid: wifiSsid,
+      password: nextPassword,
+      serverUrl: nextServerUrl,
+      version: nextVersion,
+    });
+
+    return res.json({
+      wifiSsid,
+      hasPassword: nextPassword.length > 0,
+      serverUrl: nextServerUrl,
+      configVersion: nextVersion,
+      serialPushed,
+    });
+  } catch (err) {
+    return res.status(500).json({ message: 'Failed to save gateway configuration.' });
+  }
 });
 
 // Gateway map position set from the dashboard. Overrides the compile-time
@@ -2290,6 +2432,9 @@ app.post('/api/settings', requireOfficial, (req, res) => {
   if (!key) return res.status(400).json({ message: 'Setting key is required.' });
   if (GATEWAY_LOCATION_KEYS.includes(key)) {
     return res.status(400).json({ message: 'Use PUT /api/settings/gateway-location to set the gateway location.' });
+  }
+  if (GATEWAY_CONFIG_KEYS.includes(key)) {
+    return res.status(400).json({ message: 'Use PUT /api/settings/gateway-config to set the gateway configuration.' });
   }
   const valStr = typeof value === 'boolean' ? (value ? '1' : '0') : String(value);
   db.run('INSERT OR REPLACE INTO settings (key, value) VALUES (?, ?)', [key, valStr], err => {
@@ -2738,11 +2883,13 @@ app.get('/api/manpower/export', requireOfficial, (req, res) => {
 // Only when run directly (npm start / npm run dev). Tests require() the app and
 // listen on their own ephemeral port.
 if (require.main === module) {
+  const { startSerialGatewayReader } = require('./serialGateway');
   app.listen(PORT, '0.0.0.0', () => {
     console.log(`\n🚨 ZamboAlert Unified Backend running on http://0.0.0.0:${PORT}`);
     console.log(`   LoRa telemetry, Citizen SOS, Mobile Auth, Web Admin API — all on :${PORT}`);
     console.log(`   SQLite DB: ${require('./database').db ? 'connected' : 'initializing...'}\n`);
     startKeepAwake();
+    serialGatewayHandle = startSerialGatewayReader((packet) => Boolean(ingestTelemetryPacket(packet)));
   });
 }
 

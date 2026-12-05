@@ -2,7 +2,10 @@
 #include <SPI.h>
 #include <LoRa.h>
 #include <WiFi.h>
+#include <WiFiClientSecure.h>
 #include <HTTPClient.h>
+#include <Preferences.h>
+#include <ArduinoJson.h>
 #include <PubSubClient.h>
 #include "mesh_packet.h"
 #include "config.h"
@@ -104,10 +107,22 @@
 #ifndef HTTP_BACKOFF_MS
 #define HTTP_BACKOFF_MS 10000
 #endif
+#ifndef CONFIG_SYNC_INTERVAL_MS
+#define CONFIG_SYNC_INTERVAL_MS 60000
+#endif
 
 String gatewayId;
 unsigned long rxCount = 0;
 unsigned long lastWifiAttempt = 0;
+unsigned long lastConfigSync = 0;
+
+// Runtime WiFi & Server config (loaded from ESP32 NVS, falling back to secrets.h)
+Preferences prefs;
+String cfgWifiSsid;
+String cfgWifiPassword;
+String cfgServerUrl;
+uint64_t cfgVersion = 0;
+String serialLineBuf;
 
 // Duplicate filter: the same pod packet can arrive several times via
 // different relay pods. Only the first copy is printed/forwarded.
@@ -148,7 +163,7 @@ void onWifiDisconnected(WiFiEvent_t event, WiFiEventInfo_t info) {
                   WiFi.disconnectReasonName((wifi_err_reason_t)reason));
 }
 
-// Lists the networks this board can hear, to compare with WIFI_SSID.
+// Lists the networks this board can hear, to compare with cfgWifiSsid.
 void printWifiScan() {
     WiFi.disconnect();
     delay(200);
@@ -158,18 +173,108 @@ void printWifiScan() {
         Serial.printf("  '%s' ch %d, %d dBm, auth %d, BSSID %s%s\n",
                       WiFi.SSID(i).c_str(), (int)WiFi.channel(i), (int)WiFi.RSSI(i),
                       (int)WiFi.encryptionType(i), WiFi.BSSIDstr(i).c_str(),
-                      WiFi.SSID(i) == WIFI_SSID ? "  <-- target" : "");
+                      WiFi.SSID(i) == cfgWifiSsid ? "  <-- target" : "");
     }
     WiFi.scanDelete();
 }
 
+void loadGatewayConfig() {
+    prefs.begin("zambo_gw", true);
+    cfgWifiSsid = prefs.getString("ssid", WIFI_SSID);
+    cfgWifiPassword = prefs.getString("pass", WIFI_PASSWORD);
+    cfgServerUrl = prefs.getString("url", SERVER_URL);
+    cfgVersion = prefs.getULong64("ver", 0);
+    prefs.end();
+
+    if (cfgWifiSsid.length() == 0) cfgWifiSsid = WIFI_SSID;
+    if (cfgServerUrl.length() == 0) cfgServerUrl = SERVER_URL;
+}
+
+void applyGatewayConfig(const String& ssid, const String& pass, const String& url, uint64_t ver) {
+    bool wifiChanged = (ssid != cfgWifiSsid) || (pass != cfgWifiPassword);
+
+    prefs.begin("zambo_gw", false);
+    prefs.putString("ssid", ssid);
+    prefs.putString("pass", pass);
+    prefs.putString("url", url);
+    prefs.putULong64("ver", ver);
+    prefs.end();
+
+    cfgWifiSsid = ssid;
+    cfgWifiPassword = pass;
+    cfgServerUrl = url;
+    cfgVersion = ver;
+    httpBackoffActive = false;
+
+    Serial.printf("[Config] Applied config v%llu (SSID='%s', URL='%s')\n",
+                  (unsigned long long)cfgVersion, cfgWifiSsid.c_str(), cfgServerUrl.c_str());
+
+    if (wifiChanged) {
+        Serial.println("[Config] WiFi credentials changed, reconnecting...");
+        WiFi.disconnect();
+        delay(100);
+        WiFi.begin(cfgWifiSsid.c_str(), cfgWifiPassword.c_str());
+    }
+}
+
+bool beginHttpClient(HTTPClient& http, WiFiClientSecure& secureClient, const String& url) {
+    http.setConnectTimeout(HTTP_CONNECT_TIMEOUT_MS);
+    http.setTimeout(HTTP_TIMEOUT_MS);
+    if (url.startsWith("https://")) {
+        secureClient.setInsecure();
+        return http.begin(secureClient, url);
+    }
+    return http.begin(url);
+}
+
+String buildConfigUrl(const String& serverUrl, uint64_t ver) {
+    int schemeIdx = serverUrl.indexOf("://");
+    int pathIdx = schemeIdx >= 0 ? serverUrl.indexOf('/', schemeIdx + 3) : serverUrl.indexOf('/');
+    String origin = pathIdx >= 0 ? serverUrl.substring(0, pathIdx) : serverUrl;
+    char verBuf[24];
+    snprintf(verBuf, sizeof(verBuf), "%llu", (unsigned long long)ver);
+    return origin + "/api/gateway/config?version=" + String(verBuf);
+}
+
+void pollGatewayConfig() {
+#if FORWARD_VIA_HTTP
+    if (WiFi.status() != WL_CONNECTED || httpBackoffActive) return;
+    unsigned long now = millis();
+    if (now - lastConfigSync < CONFIG_SYNC_INTERVAL_MS) return;
+    lastConfigSync = now;
+
+    String configUrl = buildConfigUrl(cfgServerUrl, cfgVersion);
+    WiFiClientSecure secureClient;
+    HTTPClient http;
+    if (!beginHttpClient(http, secureClient, configUrl)) return;
+    http.addHeader("X-Gateway-Key", GATEWAY_API_KEY);
+    int code = http.GET();
+    if (code == 200) {
+        String body = http.getString();
+        JsonDocument doc;
+        DeserializationError err = deserializeJson(doc, body);
+        if (!err && !doc["upToDate"].as<bool>()) {
+            const char* ssid = doc["ssid"] | "";
+            const char* pass = doc["password"] | "";
+            const char* url = doc["serverUrl"] | "";
+            uint64_t ver = doc["version"] | 0ULL;
+            if (strlen(ssid) > 0 && ver > cfgVersion) {
+                String nextUrl = strlen(url) > 0 ? String(url) : cfgServerUrl;
+                applyGatewayConfig(String(ssid), String(pass), nextUrl, ver);
+            }
+        }
+    }
+    http.end();
+#endif
+}
+
 void connectWifi() {
     Serial.print("Connecting to WiFi '");
-    Serial.print(WIFI_SSID);
+    Serial.print(cfgWifiSsid);
     Serial.print("' ");
     WiFi.mode(WIFI_STA);
     WiFi.onEvent(onWifiDisconnected, ARDUINO_EVENT_WIFI_STA_DISCONNECTED);
-    WiFi.begin(WIFI_SSID, WIFI_PASSWORD);
+    WiFi.begin(cfgWifiSsid.c_str(), cfgWifiPassword.c_str());
 
     unsigned long start = millis();
     while (WiFi.status() != WL_CONNECTED && millis() - start < 10000) {
@@ -193,7 +298,7 @@ void maintainWifi() {
     lastWifiAttempt = now;
     Serial.println("WiFi not connected, retrying...");
     WiFi.disconnect();
-    WiFi.begin(WIFI_SSID, WIFI_PASSWORD);
+    WiFi.begin(cfgWifiSsid.c_str(), cfgWifiPassword.c_str());
 }
 #endif
 
@@ -306,10 +411,9 @@ void processPacket(const uint8_t* data, int len, int rssi, float snr) {
     } else if (httpBackoffActive) {
         Serial.println("HTTP forward: skipped (backoff)");
     } else {
+        WiFiClientSecure secureClient;
         HTTPClient http;
-        http.setConnectTimeout(HTTP_CONNECT_TIMEOUT_MS);
-        http.setTimeout(HTTP_TIMEOUT_MS);
-        http.begin(SERVER_URL);
+        beginHttpClient(http, secureClient, cfgServerUrl);
         http.addHeader("Content-Type", "application/json");
         http.addHeader("X-Gateway-Key", GATEWAY_API_KEY);
         int code = http.POST((uint8_t*)json, strlen(json));
@@ -385,6 +489,8 @@ void setup() {
     Serial.print(", sync 0x"); Serial.print(LORA_SYNC_WORD, HEX);
     Serial.println(".");
 
+    loadGatewayConfig();
+
 #if FORWARD_VIA_HTTP || FORWARD_VIA_MQTT
     connectWifi();
 #endif
@@ -392,7 +498,7 @@ void setup() {
     mqttClient.setServer(MQTT_BROKER_HOST, MQTT_BROKER_PORT);
 #endif
 #if FORWARD_VIA_HTTP
-    Serial.print("HTTP forwarding to: "); Serial.println(SERVER_URL);
+    Serial.print("HTTP forwarding to: "); Serial.println(cfgServerUrl);
 #endif
 #if FORWARD_VIA_MQTT
     Serial.print("MQTT forwarding to: "); Serial.print(MQTT_BROKER_HOST);
@@ -407,57 +513,100 @@ void setup() {
     Serial.println("Interactive testing: Type 't' in Serial for test Telemetry, 's' for test SOS.");
 }
 
+void processSerialCommand(const String& cmd) {
+    if (cmd.startsWith("SET_WIFI:")) {
+        JsonDocument doc;
+        DeserializationError err = deserializeJson(doc, cmd.substring(9));
+        if (err) {
+            Serial.println("WIFI_UPDATED:ERR invalid_json");
+            return;
+        }
+        const char* ssid = doc["ssid"] | "";
+        const char* pass = doc["password"] | "";
+        const char* url = doc["serverUrl"] | "";
+        uint64_t ver = doc["version"] | (cfgVersion + 1);
+        if (strlen(ssid) == 0) {
+            Serial.println("WIFI_UPDATED:ERR missing_ssid");
+            return;
+        }
+        String nextUrl = strlen(url) > 0 ? String(url) : cfgServerUrl;
+        applyGatewayConfig(String(ssid), String(pass), nextUrl, ver);
+        Serial.println("WIFI_UPDATED:OK");
+    }
+}
+
+void triggerTestPacket(char ch) {
+    // Test packets share one fake nodeId, so each injection gets a fresh
+    // seq - otherwise the duplicate filter would drop repeated 't'/'s'.
+    static uint32_t testSeq = 900;
+    if (ch == 't' || ch == 'T') {
+        Serial.println("[TEST] Generating simulated Telemetry to test HTTP / Dashboard...");
+        MeshPacket testPkt;
+        testPkt.magic = ZA_MAGIC;
+        testPkt.msgType = ZA_MSG_TELEMETRY;
+        testPkt.nodeId = 0xAA11BB22;
+        testPkt.seq = ++testSeq;
+        testPkt.lat_e6 = (int32_t)(GATEWAY_LAT * 1e6);
+        testPkt.lng_e6 = (int32_t)(GATEWAY_LNG * 1e6);
+        testPkt.sats = 6;
+        testPkt.gpsFix = 1;
+        testPkt.bleVictims = 0;
+        testPkt.nearestRssi = -127;
+        memset(testPkt.victimId, 0, sizeof(testPkt.victimId));
+        testPkt.victimStatus = 0;
+        testPkt.hopCount = 4;
+        testPkt.uptimeSec = millis() / 1000;
+        processPacket((const uint8_t*)&testPkt, sizeof(MeshPacket), -65, 8.5);
+    } else if (ch == 's' || ch == 'S') {
+        Serial.println("[TEST] Generating simulated SOS to test HTTP / Dashboard...");
+        MeshPacket testPkt;
+        testPkt.magic = ZA_MAGIC;
+        testPkt.msgType = ZA_MSG_SOS;
+        testPkt.nodeId = 0xAA11BB22;
+        testPkt.seq = ++testSeq;
+        testPkt.lat_e6 = (int32_t)(GATEWAY_LAT * 1e6);
+        testPkt.lng_e6 = (int32_t)(GATEWAY_LNG * 1e6);
+        testPkt.sats = 6;
+        testPkt.gpsFix = 1;
+        testPkt.bleVictims = 1;
+        testPkt.nearestRssi = -55;
+        strncpy(testPkt.victimId, "VIC-01", 8);
+        testPkt.victimStatus = 0;
+        testPkt.hopCount = 4;
+        testPkt.uptimeSec = millis() / 1000;
+        processPacket((const uint8_t*)&testPkt, sizeof(MeshPacket), -55, 9.0);
+    }
+}
+
 void loop() {
 #if FORWARD_VIA_HTTP || FORWARD_VIA_MQTT
     maintainWifi();
+    pollGatewayConfig();
 #endif
 #if FORWARD_VIA_MQTT
     maintainMqtt();
 #endif
     handleLoraRx();
 
-    // Check for interactive Serial test commands
-    // Test packets share one fake nodeId, so each injection gets a fresh
-    // seq - otherwise the duplicate filter would drop repeated 't'/'s'.
-    static uint32_t testSeq = 900;
-    if (Serial.available()) {
-        char ch = Serial.read();
-        if (ch == 't' || ch == 'T') {
-            Serial.println("[TEST] Generating simulated Telemetry to test HTTP / Dashboard...");
-            MeshPacket testPkt;
-            testPkt.magic = ZA_MAGIC;
-            testPkt.msgType = ZA_MSG_TELEMETRY;
-            testPkt.nodeId = 0xAA11BB22;
-            testPkt.seq = ++testSeq;
-            testPkt.lat_e6 = (int32_t)(GATEWAY_LAT * 1e6);
-            testPkt.lng_e6 = (int32_t)(GATEWAY_LNG * 1e6);
-            testPkt.sats = 6;
-            testPkt.gpsFix = 1;
-            testPkt.bleVictims = 0;
-            testPkt.nearestRssi = -127;
-            memset(testPkt.victimId, 0, sizeof(testPkt.victimId));
-            testPkt.victimStatus = 0;
-            testPkt.hopCount = 4;
-            testPkt.uptimeSec = millis() / 1000;
-            processPacket((const uint8_t*)&testPkt, sizeof(MeshPacket), -65, 8.5);
-        } else if (ch == 's' || ch == 'S') {
-            Serial.println("[TEST] Generating simulated SOS to test HTTP / Dashboard...");
-            MeshPacket testPkt;
-            testPkt.magic = ZA_MAGIC;
-            testPkt.msgType = ZA_MSG_SOS;
-            testPkt.nodeId = 0xAA11BB22;
-            testPkt.seq = ++testSeq;
-            testPkt.lat_e6 = (int32_t)(GATEWAY_LAT * 1e6);
-            testPkt.lng_e6 = (int32_t)(GATEWAY_LNG * 1e6);
-            testPkt.sats = 6;
-            testPkt.gpsFix = 1;
-            testPkt.bleVictims = 1;
-            testPkt.nearestRssi = -55;
-            strncpy(testPkt.victimId, "VIC-01", 8);
-            testPkt.victimStatus = 0;
-            testPkt.hopCount = 4;
-            testPkt.uptimeSec = millis() / 1000;
-            processPacket((const uint8_t*)&testPkt, sizeof(MeshPacket), -55, 9.0);
+    // Check for interactive Serial test commands and SET_WIFI provisioning lines
+    while (Serial.available()) {
+        char ch = (char)Serial.read();
+        if (ch == '\r') continue;
+        if (ch == '\n') {
+            serialLineBuf.trim();
+            if (serialLineBuf.length() == 1 &&
+                (serialLineBuf[0] == 't' || serialLineBuf[0] == 'T' ||
+                 serialLineBuf[0] == 's' || serialLineBuf[0] == 'S')) {
+                triggerTestPacket(serialLineBuf[0]);
+            } else if (serialLineBuf.length() > 0) {
+                processSerialCommand(serialLineBuf);
+            }
+            serialLineBuf = "";
+        } else if (serialLineBuf.length() == 0 &&
+                   (ch == 't' || ch == 'T' || ch == 's' || ch == 'S')) {
+            triggerTestPacket(ch);
+        } else if (serialLineBuf.length() < 512) {
+            serialLineBuf += ch;
         }
     }
 

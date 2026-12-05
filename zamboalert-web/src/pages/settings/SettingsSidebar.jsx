@@ -1,4 +1,4 @@
-import { Activity, LogOut, MapPin, Settings, Shield, Sliders, User, UserCheck } from "lucide-react";
+import { Activity, LogOut, MapPin, Settings, Shield, Sliders, User, UserCheck, Wifi } from "lucide-react";
 import { SETTINGS_TABS, getInitials } from "./settingsUtils";
 
 export default function SettingsSidebar({ profile, activeTab, setActiveTab, handleLogout, badges = {} }) {
@@ -25,6 +25,7 @@ export default function SettingsSidebar({ profile, activeTab, setActiveTab, hand
               rescuers: Shield,
               officials: UserCheck,
               location: MapPin,
+              gateway: Wifi,
             };
             const Icon = iconMap[tab.id] || User;
             const isActive = activeTab === tab.id;

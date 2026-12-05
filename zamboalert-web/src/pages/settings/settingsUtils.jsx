@@ -4,6 +4,7 @@ export const SETTINGS_TABS = [
   { id: "rescuers", label: "Rescuer Logs" },
   { id: "officials", label: "Officials" },
   { id: "location", label: "Location & Geofence" },
+  { id: "gateway", label: "Gateway Setup" },
 ];
 
 export const NOTIFICATION_ITEMS = [
