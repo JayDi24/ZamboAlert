@@ -88,6 +88,28 @@ export function parseSosBeaconPayload(data: Uint8Array | number[] | null | undef
   return { name, disasterType: disasterFromCode(meta & 0x0f) };
 }
 
+/**
+ * True when two SOS reports look like the same citizen: one name starts the
+ * other once both are cut to beacon form (a beacon carries at most 8 letters,
+ * sometimes 4), and the SOS types agree when both are known. Reports without a
+ * name never match. Two citizens with the same first name and SOS type would
+ * be taken as one.
+ */
+export function sameSosCitizen(
+  nameA: string | null | undefined,
+  typeA: string | null | undefined,
+  nameB: string | null | undefined,
+  typeB: string | null | undefined,
+): boolean {
+  const a = beaconName(nameA).toLowerCase();
+  const b = beaconName(nameB).toLowerCase();
+  if (!a || !b) return false;
+  if (!a.startsWith(b) && !b.startsWith(a)) return false;
+  const ta = (typeA || '').toLowerCase();
+  const tb = (typeB || '').toLowerCase();
+  return !ta || !tb || ta === tb;
+}
+
 /** "Jp · FLOOD", "Jp", "FLOOD", or '' — for labels. */
 export function describeSosBeacon(name: string | null | undefined, type: string | null | undefined): string {
   const parts: string[] = [];

@@ -6,8 +6,21 @@ import {
   beaconNameForUser,
   describeSosBeacon,
   parseSosBeaconPayload,
+  sameSosCitizen,
   sosBeaconPayloads,
 } from '../src/services/sosBeacon.ts';
+
+test('the same citizen is matched across server name and short beacon name', () => {
+  // Server full name vs beacon first name / 4-letter fallback.
+  assert.equal(sameSosCitizen('Jacob Caleb', 'landslide', 'Jacob', 'landslide'), true);
+  assert.equal(sameSosCitizen('Jacob Caleb', 'LANDSLIDE', 'Jaco', null), true);
+  assert.equal(sameSosCitizen('Jacob', null, 'Jacob', 'flood'), true);
+  // Different SOS type, different name, or no name: not the same.
+  assert.equal(sameSosCitizen('Jacob Caleb', 'flood', 'Jacob', 'landslide'), false);
+  assert.equal(sameSosCitizen('Jacob Caleb', 'flood', 'Ana', 'flood'), false);
+  assert.equal(sameSosCitizen('', 'flood', '', 'flood'), false);
+  assert.equal(sameSosCitizen(null, 'flood', 'Jacob', 'flood'), false);
+});
 
 const withCompany = (payload) => [0xff, 0xff, ...payload];
 

@@ -39,7 +39,7 @@ import {
 } from "../services/telemetry";
 import { useRescuerBleOffline } from "../services/bleOffline";
 import { useRescuerLogOutbox } from "../services/useRescuerLogOutbox";
-import { describeSosBeacon } from "../../services/sosBeacon";
+import { sameSosCitizen } from "../../services/sosBeacon";
 import { storeKeyFor } from "../services/logOutbox";
 import { loadJson, saveJson } from "../../services/localStore";
 import {
@@ -102,7 +102,11 @@ export function MainTabNavigator() {
     );
   };
   const sessionToken = isRescuerSession ? currentSession?.token : null;
-  const { bleStatus, connectedPodName, blePods, directVictims } = useRescuerBleOffline(isRescuerSession);
+  const { bleStatus, bleError, bleDetail, connectedPodName, blePods, directVictims } = useRescuerBleOffline(isRescuerSession);
+  // A failed Bluetooth scan hides every offline SOS and pod: say why.
+  useEffect(() => {
+    if (bleError) toast.error("Bluetooth scan failed", { description: bleError });
+  }, [bleError]);
   useRescuerSessionGuard(sessionToken, handleSessionRevoked);
   useRescuerLocationSync(sessionToken, rescuerCoords, () => handleSessionRevoked());
   const rescuerUserId = isRescuerSession ? currentUser?.id ?? null : null;
@@ -310,6 +314,12 @@ export function MainTabNavigator() {
     .filter((report) => (report.msgType === 1 || report.bleVictims > 0) && report.gatewayId !== "CITIZEN-APP-GATEWAY")
     .map((report) => {
       const hasGpsFix = report.fix && report.sats > 0 && report.lat !== null && report.lng !== null;
+      // A pod with no GPS fix that this phone is connected to over Bluetooth
+      // is within Bluetooth range of the rescuer, and the citizen is within
+      // Bluetooth range of the pod: pin it at the rescuer's own position,
+      // marked approximate. Pods relayed over LoRa may be far away: no pin.
+      const nearRescuer =
+        !hasGpsFix && report.gatewayId === "BLE-POD-LOCAL" && rescuerCoords ? rescuerCoords : null;
       const situationByStatus: Record<number, string> = {
         1: "safe",
         2: "injured",
@@ -318,10 +328,12 @@ export function MainTabNavigator() {
       };
       return {
         id: `LIVE-${report.nodeId}`,
-        label: (() => {
-          const who = describeSosBeacon(report.nearestVictimId, report.disasterType);
-          return who ? `SOS Pod ${report.nodeId} (${who})` : `SOS Pod ${report.nodeId}`;
-        })(),
+        // Shown as the citizen's SOS; the pod is only how it got here.
+        label: `${report.nearestVictimId || "Citizen"} (${
+          report.disasterType ? report.disasterType.toUpperCase() : "EMERGENCY"
+        })`,
+        matchName: report.nearestVictimId,
+        matchType: report.disasterType,
         distance: null,
         bearing: null,
         floor: null,
@@ -331,11 +343,11 @@ export function MainTabNavigator() {
         // Pod-to-citizen signal: it does not change as the rescuer walks.
         signalSource: "pod" as const,
         situation: situationByStatus[report.victimStatus] || "SOS",
-        lastPing: "live",
+        lastPing: `via Pod ${report.nodeId}`,
         disasterType: report.disasterType || "",
-        lat: hasGpsFix ? report.lat : null,
-        lng: hasGpsFix ? report.lng : null,
-        hasLocation: hasGpsFix,
+        lat: hasGpsFix ? report.lat : nearRescuer?.lat ?? null,
+        lng: hasGpsFix ? report.lng : nearRescuer?.lng ?? null,
+        hasLocation: hasGpsFix || nearRescuer !== null,
         hasGpsFix,
         isLive: true,
       };
@@ -347,6 +359,8 @@ export function MainTabNavigator() {
     return {
       id: sos.id,
       label: `${sos.name || 'Citizen'} (${sos.disasterType ? sos.disasterType.toUpperCase() : 'EMERGENCY'})`,
+      matchName: sos.name,
+      matchType: sos.disasterType,
       distance: null,
       bearing: null,
       floor: null,
@@ -365,10 +379,9 @@ export function MainTabNavigator() {
   // 3. Direct Citizen SOS beacons heard over Bluetooth (works 100% offline)
   const bleDirectSosVictims = directVictims.map((v) => ({
     id: `BLE-${v.id}`,
-    label: (() => {
-      const who = describeSosBeacon(v.name, v.disasterType);
-      return who ? `Nearby SOS (${who})` : "Nearby Citizen SOS (BLE)";
-    })(),
+    label: `${v.name || "Citizen"} (${v.disasterType ? v.disasterType.toUpperCase() : "EMERGENCY"})`,
+    matchName: v.name,
+    matchType: v.disasterType,
     distance: null,
     bearing: null,
     floor: null,
@@ -377,7 +390,7 @@ export function MainTabNavigator() {
     signalSource: "direct" as const,
     signalTrend: v.trend,
     situation: "trapped",
-    lastPing: "BLE direct",
+    lastPing: "heard by your phone",
     disasterType: v.disasterType || "",
     lat: null,
     lng: null,
@@ -386,7 +399,36 @@ export function MainTabNavigator() {
     isLive: true,
   }));
 
-  const liveSosVictims = [...citizenSosVictims, ...podSosVictims, ...bleDirectSosVictims];
+  // One entry per citizen, however many ways their SOS arrived: the server
+  // entry first (phone GPS), then a pod relay (pod GPS), then this phone's own
+  // Bluetooth reading, which supplies the on-foot signal guide.
+  const liveSosVictims: any[] = citizenSosVictims.map((v) => ({ ...v }));
+  const findSameCitizen = (v: { matchName?: string | null; matchType?: string | null }) =>
+    liveSosVictims.find((e) => sameSosCitizen(e.matchName, e.matchType, v.matchName, v.matchType));
+  for (const pod of podSosVictims) {
+    const same = findSameCitizen(pod);
+    if (!same) {
+      liveSosVictims.push({ ...pod });
+      continue;
+    }
+    if (!same.hasLocation && pod.hasLocation) {
+      Object.assign(same, { lat: pod.lat, lng: pod.lng, hasLocation: true, hasGpsFix: pod.hasGpsFix });
+    }
+    same.lastPing = `${same.lastPing} · ${pod.lastPing}`;
+  }
+  for (const direct of bleDirectSosVictims) {
+    const same = findSameCitizen(direct);
+    if (!same) {
+      liveSosVictims.push({ ...direct });
+      continue;
+    }
+    Object.assign(same, {
+      signalStrength: direct.signalStrength,
+      signalSource: direct.signalSource,
+      signalTrend: direct.signalTrend,
+      lastPing: `${same.lastPing} · ${direct.lastPing}`,
+    });
+  }
 
   useEffect(() => {
     if (!selectedVictim || ![...liveVictims, ...liveSosVictims].some((victim) => victim.id === selectedVictim)) {
@@ -441,12 +483,18 @@ export function MainTabNavigator() {
             <PulsingDot color={liveSosVictims.length > 0 ? "#ef4444" : "#22c55e"} />
             <Mono style={styles.headerSubtitle}>
               {liveSosVictims.length} live SOS · {effectiveTelemetry.length} pods ·{" "}
-              {gatewayStatus !== "offline"
+              {bleStatus === "error"
+                ? "BLE scan failed"
+                : bleStatus === "off"
+                ? "Bluetooth off"
+                : bleStatus === "denied"
+                ? "BLE permission denied"
+                : gatewayStatus !== "offline"
                 ? `gateway ${gatewayStatus}`
                 : bleStatus === "connected"
                 ? `BLE ${connectedPodName || "Pod"}`
                 : bleStatus === "scanning"
-                ? "BLE offline scan"
+                ? `BLE scan: ${bleDetail}`
                 : `gateway ${gatewayStatus}`}
             </Mono>
           </View>

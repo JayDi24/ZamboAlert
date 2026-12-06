@@ -16,7 +16,9 @@ export type BleOfflineStatus =
   | 'denied'
   | 'off'
   | 'scanning'
-  | 'connected';
+  | 'connected'
+  /** The scan failed to start or stopped; see bleError. Retried every few seconds. */
+  | 'error';
 
 export interface DirectBleVictim {
   id: string;
@@ -37,6 +39,19 @@ const VICTIM_PUBLISH_MS = 500;
 /** Android ScanSettings.SCAN_MODE_LOW_LATENCY. The library default (low power)
  *  listens ~0.5 s every 5 s: too few readings to follow the signal on foot. */
 const SCAN_MODE_LOW_LATENCY = 2;
+/** Wait before restarting a scan that failed (Android refuses >5 starts in 30 s). */
+const SCAN_RETRY_MS = 7000;
+/** react-native-ble-plx BleErrorCode.LocationServicesDisabled. */
+const BLE_ERROR_LOCATION_OFF = 601;
+
+/** Short, readable reason for a failed scan. */
+function describeScanError(error: any): string {
+  if (error?.errorCode === BLE_ERROR_LOCATION_OFF) {
+    return 'Location is off: Android needs Location on to scan for Bluetooth';
+  }
+  const code = error?.errorCode != null ? ` (code ${error.errorCode})` : '';
+  return `${error?.reason || error?.message || 'unknown error'}${code}`;
+}
 
 interface HeardVictim {
   id: string;
@@ -52,6 +67,16 @@ try {
   BleManagerClass = require('react-native-ble-plx')?.BleManager ?? null;
 } catch {
   BleManagerClass = null;
+}
+
+// One manager for the app's lifetime. ble-plx returns a shared instance from
+// `new BleManager()` and clears it only after destroy() resolves, so a screen
+// that unmounts and mounts again could get the instance being destroyed and
+// wait forever for Bluetooth state. Never destroying it avoids that.
+let sharedManager: any = null;
+function getBleManager(): any {
+  if (!sharedManager && BleManagerClass) sharedManager = new BleManagerClass();
+  return sharedManager;
 }
 
 async function requestBleScanPermissions(): Promise<boolean> {
@@ -94,6 +119,9 @@ export function useRescuerBleOffline(enabled: boolean) {
   const [connectedPodName, setConnectedPodName] = useState<string | null>(null);
   const [blePods, setBlePods] = useState<PodTelemetry[]>([]);
   const [directVictims, setDirectVictims] = useState<DirectBleVictim[]>([]);
+  const [bleError, setBleError] = useState<string | null>(null);
+  /** Where the scan is: permission, Bluetooth state, or how much it hears. For field testing. */
+  const [bleDetail, setBleDetail] = useState<string>('starting');
 
   const podMapRef = useRef<Map<string, PodTelemetry>>(new Map());
   const victimMapRef = useRef<Map<string, HeardVictim>>(new Map());
@@ -105,7 +133,10 @@ export function useRescuerBleOffline(enabled: boolean) {
     }
 
     let active = true;
-    const manager = new BleManagerClass();
+    const manager = getBleManager();
+    // Scan results since the scan started: every device, and ours only.
+    let heardDevices = 0;
+    let heardZambo = 0;
     let stateSub: { remove?: () => void } | null = null;
     let monitorSub: { remove?: () => void } | null = null;
     let disconnectSub: { remove?: () => void } | null = null;
@@ -114,6 +145,24 @@ export function useRescuerBleOffline(enabled: boolean) {
     let scanning = false;
     let lastVictimPublishAt = 0;
     let victimPublishTimer: ReturnType<typeof setTimeout> | null = null;
+    let scanRetryTimer: ReturnType<typeof setTimeout> | null = null;
+    let scanErrorShown = false;
+
+    const onScanFailed = (error: unknown) => {
+      scanning = false;
+      const reason = describeScanError(error);
+      console.warn('[BLE] Rescuer scan failed:', reason, error);
+      scanErrorShown = true;
+      setBleError(reason);
+      setBleDetail(`scan failed: ${reason}`);
+      if (!connectedDevice) setBleStatus('error');
+      if (!scanRetryTimer) {
+        scanRetryTimer = setTimeout(() => {
+          scanRetryTimer = null;
+          startScan();
+        }, SCAN_RETRY_MS);
+      }
+    };
 
     const publishVictims = () => {
       if (!active) return;
@@ -249,17 +298,34 @@ export function useRescuerBleOffline(enabled: boolean) {
       if (!active || scanning) return;
       scanning = true;
       if (!connectedDevice) setBleStatus('scanning');
+      heardDevices = 0;
+      heardZambo = 0;
+      setBleDetail('scan started, heard nothing yet');
       try {
+        // No service-UUID filter: on some phones the chip's 128-bit UUID
+        // filter drops matching beacons. Ours are picked out below instead.
         manager.startDeviceScan(
-          [SOS_SERVICE_UUID, POD_GATT_SERVICE_UUID],
+          null,
           { allowDuplicates: true, scanMode: SCAN_MODE_LOW_LATENCY },
           (error: unknown, device: any) => {
             if (!active) return;
             if (error) {
-              scanning = false;
+              onScanFailed(error);
               return;
             }
             if (!device) return;
+            heardDevices++;
+            if (
+              hasServiceUuid(device, SOS_SERVICE_UUID) ||
+              hasServiceUuid(device, POD_GATT_SERVICE_UUID)
+            ) {
+              heardZambo++;
+            }
+            if (scanErrorShown) {
+              scanErrorShown = false;
+              setBleError(null);
+              if (!connectedDevice) setBleStatus('scanning');
+            }
 
             if (hasServiceUuid(device, SOS_SERVICE_UUID)) {
               const now = Date.now();
@@ -289,8 +355,8 @@ export function useRescuerBleOffline(enabled: boolean) {
             }
           },
         );
-      } catch {
-        scanning = false;
+      } catch (error) {
+        onScanFailed(error);
       }
     };
 
@@ -307,18 +373,25 @@ export function useRescuerBleOffline(enabled: boolean) {
     const pruneTimer = setInterval(() => {
       flushVictims();
       flushPods();
+      if (scanning) {
+        setBleDetail(`heard ${heardDevices} BLE adverts, ${heardZambo} ZamboAlert`);
+      }
     }, 3000);
 
     (async () => {
+      setBleDetail('asking Bluetooth permission');
       const granted = await requestBleScanPermissions();
       if (!active) return;
       if (!granted) {
+        setBleDetail('Bluetooth permission denied');
         setBleStatus('denied');
         return;
       }
 
+      setBleDetail('waiting for Bluetooth state');
       stateSub = manager.onStateChange((state: string) => {
         if (!active) return;
+        if (state !== 'PoweredOn') setBleDetail(`Bluetooth state: ${state}`);
         if (state === 'PoweredOn') {
           startScan();
         } else {
@@ -333,22 +406,21 @@ export function useRescuerBleOffline(enabled: boolean) {
       active = false;
       clearInterval(pruneTimer);
       if (victimPublishTimer) clearTimeout(victimPublishTimer);
+      if (scanRetryTimer) clearTimeout(scanRetryTimer);
       stopScan();
       stateSub?.remove?.();
       if (connectedDevice) {
         void connectedDevice.cancelConnection().catch(() => {});
       }
       cleanupConnection();
-      try {
-        manager.destroy();
-      } catch {
-        // Ignore destroy errors.
-      }
+      // The manager is shared for the app's lifetime (see getBleManager): not destroyed.
     };
   }, [enabled]);
 
   return {
     bleStatus,
+    bleError,
+    bleDetail,
     connectedPodName,
     blePods,
     directVictims,
