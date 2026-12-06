@@ -704,7 +704,9 @@ void loop() {
             }
             serialLineBuf = "";
         } else if (serialLineBuf.length() == 0 &&
-                   (ch == 't' || ch == 'T' || ch == 's' || ch == 'S')) {
+                   // Not 'S': it starts SET_WIFI:, so it must reach the buffer.
+                   // A lone "S" + newline still fires the test SOS above.
+                   (ch == 't' || ch == 'T' || ch == 's')) {
             triggerTestPacket(ch);
         } else if (serialLineBuf.length() < 512) {
             serialLineBuf += ch;
