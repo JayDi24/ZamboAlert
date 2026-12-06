@@ -6,8 +6,21 @@ import {
   AssignmentRequestError,
   acceptAssignment,
   fetchAssignment,
+  isNetworkError,
   markArrived,
 } from '../services/assignment';
+import {
+  AssignmentAction,
+  QueuedAssignmentAction,
+  SavedAssignmentState,
+  assignmentKey,
+  parseSavedAssignmentState,
+  queueAction,
+  replayDecision,
+  withLocalStatus,
+} from '../services/assignmentQueue';
+import { storeKeyFor } from '../services/logOutbox';
+import { loadJson, removeJson, saveJson } from '../../services/localStore';
 
 export function useAnimatedValue(target: number, speed = 0.08) {
   const [val, setVal] = useState(target);
@@ -230,12 +243,9 @@ export function useRescuerSessionGuard(
 }
 
 const ASSIGNMENT_POLL_INTERVAL_MS = 10000;
+const ASSIGNMENT_CHANGED_MSG = 'The assignment changed while you were offline, so your saved update was not sent.';
 
-export type AssignmentAction = 'accept' | 'arrived';
-
-function assignmentKey(a: Assignment | null): string | null {
-  return a ? `${a.targetType}:${a.targetId}` : null;
-}
+export type { AssignmentAction };
 
 /**
  * Polls GET /api/rescuers/me/assignment every 10 s (and once on start) while a
@@ -243,7 +253,11 @@ function assignmentKey(a: Assignment | null): string | null {
  * from none) and `onClosed` when an assignment disappears. A 401 stops polling
  * for this token (logged once) and calls `onUnauthorized`.
  * `runAction` performs Accept / Arrived; errors are passed to `onActionError`
- * with the server's message.
+ * with the server's message. When the server cannot be reached the action is
+ * queued (`queuedAction`), shown on the card right away, and sent on the first
+ * poll that reaches the server, if the assignment is still the same one.
+ * With a `userId`, the last assignment and a queued action are kept on the
+ * phone, so they survive the app being closed while offline.
  */
 export function useRescuerAssignment(
   token: string | null | undefined,
@@ -252,31 +266,68 @@ export function useRescuerAssignment(
     onClosed?: () => void;
     onUnauthorized?: () => void;
     onActionError?: (message: string) => void;
+    onActionQueued?: (action: AssignmentAction) => void;
+    onActionSynced?: (action: AssignmentAction) => void;
   },
+  userId?: string | null,
 ) {
   const [assignment, setAssignment] = useState<Assignment | null>(null);
   const [pendingAction, setPendingAction] = useState<AssignmentAction | null>(null);
+  const [queuedAction, setQueuedAction] = useState<AssignmentAction | null>(null);
   const handlersRef = useRef(handlers);
   handlersRef.current = handlers;
   // undefined = nothing fetched yet for this token, so the first answer can still
   // announce an existing assignment without a spurious "closed".
   const lastKeyRef = useRef<string | null | undefined>(undefined);
+  const assignmentRef = useRef<Assignment | null>(null);
+  const queuedRef = useRef<QueuedAssignmentAction | null>(null);
+  // Phone storage: written only after the saved state for this login was read.
+  const storeKeyRef = useRef<string | null>(null);
+  const storageReadyRef = useRef(false);
+
+  const saveState = useCallback(() => {
+    const key = storeKeyRef.current;
+    if (!key || !storageReadyRef.current) return;
+    const current = assignmentRef.current;
+    if (!current) {
+      void removeJson(key);
+      return;
+    }
+    const state: SavedAssignmentState = { assignment: current, queued: queuedRef.current };
+    void saveJson(key, state);
+  }, []);
+
+  const setQueue = useCallback((next: QueuedAssignmentAction | null) => {
+    queuedRef.current = next;
+    setQueuedAction(next ? next.action : null);
+    saveState();
+  }, [saveState]);
+
+  /** Shows an assignment without announcing it (same target, local status only). */
+  const showAssignment = useCallback((next: Assignment | null) => {
+    assignmentRef.current = next;
+    setAssignment(next);
+    saveState();
+  }, [saveState]);
 
   const applyAssignment = useCallback((next: Assignment | null) => {
     const prevKey = lastKeyRef.current;
     const nextKey = assignmentKey(next);
     lastKeyRef.current = nextKey;
-    setAssignment(next);
+    showAssignment(next);
     if (next && nextKey !== prevKey) {
       handlersRef.current.onNew?.(next);
     } else if (!next && prevKey) {
       handlersRef.current.onClosed?.();
     }
-  }, []);
+  }, [showAssignment]);
 
   useEffect(() => {
+    storageReadyRef.current = false;
+    storeKeyRef.current = userId ? storeKeyFor('zamboalert_rescuer_assignment', userId) : null;
     lastKeyRef.current = undefined;
-    setAssignment(null);
+    showAssignment(null);
+    setQueue(null);
     // Offline sessions carry a locally generated token the backend can never accept.
     if (!token || token.startsWith('offline-')) return;
 
@@ -284,26 +335,83 @@ export function useRescuerAssignment(
     let inFlight = false;
     let tokenRejected = false;
 
+    /** Shows the assignment (and queued tap) saved before the app was closed. */
+    const restoreSaved = async () => {
+      const key = storeKeyRef.current;
+      if (key) {
+        const saved = parseSavedAssignmentState(await loadJson<unknown>(key));
+        if (!active) return;
+        if (saved && !assignmentRef.current) {
+          lastKeyRef.current = assignmentKey(saved.assignment);
+          queuedRef.current = saved.queued;
+          setQueuedAction(saved.queued ? saved.queued.action : null);
+          const shown = saved.queued
+            ? withLocalStatus(saved.assignment, saved.queued.action, new Date().toISOString())
+            : saved.assignment;
+          assignmentRef.current = shown;
+          setAssignment(shown);
+        }
+      }
+      if (!active) return;
+      storageReadyRef.current = true;
+      saveState();
+    };
+
+    const rejectToken = () => {
+      tokenRejected = true;
+      console.warn('Assignment check rejected (401); session token not accepted. Not retrying for this session.');
+      handlersRef.current.onUnauthorized?.();
+    };
+
+    /** Sends a queued Accept/Arrived if it still applies; on a network error it waits for the next tick. */
+    const replayQueued = async (queued: QueuedAssignmentAction, server: Assignment | null) => {
+      const decision = replayDecision(queued, server);
+      if (decision !== 'send') {
+        if (queuedRef.current === queued) setQueue(null);
+        if (decision === 'drop') handlersRef.current.onActionError?.(ASSIGNMENT_CHANGED_MSG);
+        applyAssignment(server);
+        return;
+      }
+      try {
+        const sent = queued.action === 'accept' ? await acceptAssignment(token) : await markArrived(token);
+        if (!active) return;
+        // A newer tap (e.g. Arrived after Accept) waits for the next tick; keep showing it.
+        if (queuedRef.current !== queued) return;
+        setQueue(null);
+        applyAssignment(sent);
+        handlersRef.current.onActionSynced?.(queued.action);
+      } catch (error) {
+        if (!active) return;
+        if (isNetworkError(error)) return; // still offline: keep the queue and the local status
+        if (error instanceof AssignmentRequestError && error.status === 401) {
+          rejectToken();
+          return;
+        }
+        if (queuedRef.current === queued) setQueue(null);
+        handlersRef.current.onActionError?.(error instanceof Error ? error.message : 'Request failed.');
+        applyAssignment(server);
+      }
+    };
+
     const tick = async () => {
-      if (!active || inFlight || tokenRejected) return;
+      if (!active || inFlight || tokenRejected || !storageReadyRef.current) return;
       inFlight = true;
       try {
         const next = await fetchAssignment(token);
-        if (active) applyAssignment(next);
+        if (!active) return;
+        const queued = queuedRef.current;
+        if (queued) await replayQueued(queued, next);
+        else applyAssignment(next);
       } catch (error) {
         if (!active) return;
-        if (error instanceof AssignmentRequestError && error.status === 401) {
-          tokenRejected = true;
-          console.warn('Assignment check rejected (401); session token not accepted. Not retrying for this session.');
-          handlersRef.current.onUnauthorized?.();
-        }
+        if (error instanceof AssignmentRequestError && error.status === 401) rejectToken();
         // Offline or server errors: keep the last known assignment; next tick retries.
       } finally {
         inFlight = false;
       }
     };
 
-    void tick();
+    void restoreSaved().then(() => tick());
     const timer = setInterval(() => {
       void tick();
     }, ASSIGNMENT_POLL_INTERVAL_MS);
@@ -312,24 +420,33 @@ export function useRescuerAssignment(
       active = false;
       clearInterval(timer);
     };
-  }, [token, applyAssignment]);
+  }, [token, userId, applyAssignment, showAssignment, setQueue, saveState]);
 
   const runAction = useCallback(
     async (action: AssignmentAction) => {
       if (!token || token.startsWith('offline-') || pendingAction) return;
+      const current = assignmentRef.current;
       setPendingAction(action);
       try {
         const next = action === 'accept' ? await acceptAssignment(token) : await markArrived(token);
+        setQueue(null);
         applyAssignment(next);
       } catch (error) {
+        if (isNetworkError(error) && current && assignmentKey(assignmentRef.current) === assignmentKey(current)) {
+          const queued = queueAction(queuedRef.current, current, action);
+          setQueue(queued);
+          showAssignment(withLocalStatus(assignmentRef.current ?? current, queued.action, new Date().toISOString()));
+          handlersRef.current.onActionQueued?.(queued.action);
+          return;
+        }
         const message = error instanceof Error ? error.message : 'Request failed.';
         handlersRef.current.onActionError?.(message);
       } finally {
         setPendingAction(null);
       }
     },
-    [token, pendingAction, applyAssignment],
+    [token, pendingAction, applyAssignment, showAssignment, setQueue],
   );
 
-  return { assignment, pendingAction, runAction };
+  return { assignment, pendingAction, queuedAction, runAction };
 }

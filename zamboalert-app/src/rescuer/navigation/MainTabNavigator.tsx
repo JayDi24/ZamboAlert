@@ -38,6 +38,10 @@ import {
   TelemetryAuthError,
 } from "../services/telemetry";
 import { useRescuerBleOffline } from "../services/bleOffline";
+import { useRescuerLogOutbox } from "../services/useRescuerLogOutbox";
+import { describeSosBeacon } from "../../services/sosBeacon";
+import { storeKeyFor } from "../services/logOutbox";
+import { loadJson, saveJson } from "../../services/localStore";
 import {
   useRescuerAssignment,
   useRescuerGps,
@@ -54,6 +58,9 @@ import { LogView } from "../screens/LogView";
 
 
 // ── Main Tab Navigator Component ──────────────────────────────────────────
+// Most activity-log lines kept on the phone.
+const ACTIVITY_LOG_MAX = 100;
+
 export function MainTabNavigator() {
   const { user: currentUser, session: currentSession, logout } = useAuth();
   const toast = useToast();
@@ -88,7 +95,7 @@ export function MainTabNavigator() {
   const handleSessionRevoked = (message?: string) => {
     if (signedOutRef.current) return;
     signedOutRef.current = true;
-    logout();
+    logout({ forgetOffline: true });
     Alert.alert(
       "Signed out",
       message || "This rescuer account was removed or is no longer approved. Please sign in again.",
@@ -98,6 +105,40 @@ export function MainTabNavigator() {
   const { bleStatus, connectedPodName, blePods, directVictims } = useRescuerBleOffline(isRescuerSession);
   useRescuerSessionGuard(sessionToken, handleSessionRevoked);
   useRescuerLocationSync(sessionToken, rescuerCoords, () => handleSessionRevoked());
+  const rescuerUserId = isRescuerSession ? currentUser?.id ?? null : null;
+  const { pendingCount: unsentLogCount, submit: submitRescuerLog } = useRescuerLogOutbox(
+    sessionToken,
+    rescuerUserId,
+    (count) =>
+      toast.success(count === 1 ? "Offline log sent" : `${count} offline logs sent`, {
+        description: "Saved field logs reached the dashboard.",
+      }),
+  );
+
+  // Keep the activity log on the phone, so closing the app does not wipe it.
+  const activityKey = rescuerUserId ? storeKeyFor("zamboalert_rescuer_activity", rescuerUserId) : null;
+  const activityLoadedRef = useRef<string | null>(null);
+  useEffect(() => {
+    activityLoadedRef.current = null;
+    if (!activityKey) return;
+    let active = true;
+    void loadJson<unknown>(activityKey).then((raw) => {
+      if (!active) return;
+      const saved = Array.isArray(raw)
+        ? raw.filter((l: any) => l && typeof l.id === "string" && typeof l.message === "string")
+        : [];
+      // Entries added while loading stay on top.
+      setLogs((prev) => [...prev, ...saved.filter((l: any) => !prev.some((p) => p.id === l.id))].slice(0, ACTIVITY_LOG_MAX));
+      activityLoadedRef.current = activityKey;
+    });
+    return () => {
+      active = false;
+    };
+  }, [activityKey]);
+  useEffect(() => {
+    if (!activityKey || activityLoadedRef.current !== activityKey) return;
+    void saveJson(activityKey, logs.slice(0, ACTIVITY_LOG_MAX));
+  }, [logs, activityKey]);
 
   const handleSessionRevokedRef = useRef(handleSessionRevoked);
   handleSessionRevokedRef.current = handleSessionRevoked;
@@ -105,6 +146,7 @@ export function MainTabNavigator() {
   const {
     assignment,
     pendingAction: assignmentPendingAction,
+    queuedAction: assignmentQueuedAction,
     runAction: runAssignmentAction,
   } = useRescuerAssignment(sessionToken, {
     onNew: (next) => {
@@ -114,7 +156,15 @@ export function MainTabNavigator() {
     onClosed: () => toast.info("Assignment closed"),
     onUnauthorized: () => handleSessionRevoked(),
     onActionError: (message) => toast.error("Assignment update failed", { description: message }),
-  });
+    onActionQueued: (action) =>
+      toast.info(action === "accept" ? "Accept saved offline" : "Arrival saved offline", {
+        description: "It will be sent when the phone reconnects.",
+      }),
+    onActionSynced: (action) =>
+      toast.success(action === "accept" ? "Accept sent" : "Arrival sent", {
+        description: "Your offline update reached the barangay.",
+      }),
+  }, isRescuerSession ? currentUser?.id ?? null : null);
 
   useEffect(() => {
     // Telemetry and SOS reads need the rescuer token; offline sessions can never read them.
@@ -268,9 +318,10 @@ export function MainTabNavigator() {
       };
       return {
         id: `LIVE-${report.nodeId}`,
-        label: report.nearestVictimId
-          ? `SOS Pod ${report.nodeId} (${report.nearestVictimId})`
-          : `SOS Pod ${report.nodeId}`,
+        label: (() => {
+          const who = describeSosBeacon(report.nearestVictimId, report.disasterType);
+          return who ? `SOS Pod ${report.nodeId} (${who})` : `SOS Pod ${report.nodeId}`;
+        })(),
         distance: null,
         bearing: null,
         floor: null,
@@ -279,7 +330,7 @@ export function MainTabNavigator() {
         signalStrength: report.bleVictims > 0 && report.nearestRssi > -127 ? report.nearestRssi : null,
         situation: situationByStatus[report.victimStatus] || "SOS",
         lastPing: "live",
-        disasterType: "",
+        disasterType: report.disasterType || "",
         lat: hasGpsFix ? report.lat : null,
         lng: hasGpsFix ? report.lng : null,
         hasLocation: hasGpsFix,
@@ -312,14 +363,17 @@ export function MainTabNavigator() {
   // 3. Direct Citizen SOS beacons heard over Bluetooth (works 100% offline)
   const bleDirectSosVictims = directVictims.map((v) => ({
     id: `BLE-${v.id}`,
-    label: v.name ? `Nearby SOS (${v.name})` : "Nearby Citizen SOS (BLE)",
+    label: (() => {
+      const who = describeSosBeacon(v.name, v.disasterType);
+      return who ? `Nearby SOS (${who})` : "Nearby Citizen SOS (BLE)";
+    })(),
     distance: null,
     bearing: null,
     floor: null,
     signalStrength: v.rssi,
     situation: "trapped",
     lastPing: "BLE direct",
-    disasterType: "",
+    disasterType: v.disasterType || "",
     lat: null,
     lng: null,
     hasLocation: false,
@@ -490,12 +544,14 @@ export function MainTabNavigator() {
               isSos: report.msgType === 1 || report.bleVictims > 0,
               bleVictims: report.bleVictims,
               nearestVictimId: report.nearestVictimId,
+              disasterType: report.disasterType ?? null,
               gatewayId: report.gatewayId,
             }))}
             citizenSosList={citizenSosList}
             onSelectSos={handleSelectVictim}
             assignment={assignment}
             assignmentPendingAction={assignmentPendingAction}
+            assignmentQueuedAction={assignmentQueuedAction}
             onAssignmentAction={runAssignmentAction}
           />
         )}
@@ -506,6 +562,8 @@ export function MainTabNavigator() {
             victims={liveVictims}
             onUpdateVictimSituation={updateVictimSituation}
             rescuerCoords={rescuerCoords}
+            onSubmitLog={submitRescuerLog}
+            unsentLogCount={unsentLogCount}
             onAddNewVictim={(label, situation, disaster, coords) => {
               const newId = `V-${(victimsList.length + 1).toString().padStart(3, "0")}`;
               const newVictim = {

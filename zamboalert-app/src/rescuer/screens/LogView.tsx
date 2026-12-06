@@ -1,8 +1,7 @@
 import React, { useState } from 'react';
 import { View, Text, TouchableOpacity, TextInput } from 'react-native';
-import { useAuth } from '../../context/AuthContext';
 import { useToast } from '../context/ToastContext';
-import { postRescuerLog, RescuerLogPayload } from '../services/rescuerLogs';
+import { RescuerLogPayload } from '../services/rescuerLogs';
 import { Mono } from '../components/SharedUI';
 import { styles } from '../theme/styles';
 import { situationColors, logTypeColors } from '../assets/displayConfig';
@@ -48,6 +47,10 @@ export interface LogViewProps {
   ) => string;
   /** Rescuer's live phone GPS; used as the victim's location when logging. */
   rescuerCoords?: { lat: number; lng: number; accuracy: number | null } | null;
+  /** Saves the log on the phone and sends it to the dashboard (now or once online). */
+  onSubmitLog?: (payload: RescuerLogPayload) => Promise<'sent' | 'queued'>;
+  /** Logs saved on the phone that have not reached the dashboard yet. */
+  unsentLogCount?: number;
 }
 
 export function LogView({
@@ -57,6 +60,8 @@ export function LogView({
   onUpdateVictimSituation,
   onAddNewVictim,
   rescuerCoords,
+  onSubmitLog,
+  unsentLogCount = 0,
 }: LogViewProps) {
   const [activeTab, setActiveTab] = useState<'casualty' | 'victim'>('casualty');
 
@@ -70,15 +75,16 @@ export function LogView({
   const [victimDisaster, setVictimDisaster] = useState<'Earthquake' | 'Flood' | 'Landslide' | ''>('');
   const [logNotes, setLogNotes] = useState('');
 
-  const { session } = useAuth();
   const toast = useToast();
 
-  // Send the log to the backend so it shows in the web dashboard's Reports & Analytics.
+  // Saved on the phone first, then sent so it shows in the web dashboard's
+  // Reports & Analytics. Offline, it waits and is sent once a signal returns.
   const syncToAdmin = async (payload: RescuerLogPayload) => {
-    const ok = await postRescuerLog(session?.token ?? '', payload);
-    if (!ok) {
-      toast.error('Not sent to admin', {
-        description: 'Saved on this device only. Check your connection and sign-in.',
+    if (!onSubmitLog) return;
+    const result = await onSubmitLog(payload);
+    if (result === 'queued') {
+      toast.info('Saved on this phone', {
+        description: 'Not sent to the dashboard yet. It will be sent when the phone reconnects.',
       });
     }
   };
@@ -177,6 +183,16 @@ export function LogView({
 
   return (
     <View style={styles.viewContainer}>
+      {unsentLogCount > 0 && (
+        <View style={{ backgroundColor: '#fffbeb', borderColor: '#fcd34d', borderWidth: 1, borderRadius: 10, padding: 10 }}>
+          <Text style={{ fontSize: 12, fontWeight: '700', color: '#b45309' }}>
+            {unsentLogCount} {unsentLogCount === 1 ? 'log' : 'logs'} waiting to send
+          </Text>
+          <Text style={{ fontSize: 11, color: '#92400e', marginTop: 2 }}>
+            Saved on this phone. Sent to the dashboard automatically when the phone reconnects.
+          </Text>
+        </View>
+      )}
       <View style={styles.logActionCard}>
         {/* Segmented Control */}
         <View style={{ flexDirection: 'row', marginBottom: 16, backgroundColor: '#f3f4f6', borderRadius: 10, padding: 3 }}>

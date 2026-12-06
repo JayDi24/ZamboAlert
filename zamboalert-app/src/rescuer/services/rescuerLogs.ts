@@ -1,4 +1,5 @@
 import { API_BASE_URL } from '../../config';
+import { fetchWithTimeout } from '../../services/fetchWithTimeout';
 
 export interface RescuerLogPayload {
   log_type: 'casualty_count' | 'victim_update';
@@ -10,16 +11,29 @@ export interface RescuerLogPayload {
   latitude?: number;
   longitude?: number;
   message?: string;
+  /** Phone-made id: the server stores a log once even if it is sent again. */
+  client_id?: string;
+  /** When the log was made (ISO), for logs that reach the server later. */
+  recorded_at?: string;
 }
 
 /**
- * POST a rescuer field log so it appears in the web dashboard's Reports & Analytics.
- * Never throws: returns true when the backend stored it.
+ * Outcome of one log upload.
+ * - ok:           stored (201, or 200 for a repeat of a stored log)
+ * - network:      no answer (offline, timeout) or a server error; try again later
+ * - unauthorized: 401, sign in again; keep the log
+ * - rejected:     any other 4xx; the server will never accept this log
  */
-export async function postRescuerLog(token: string, payload: RescuerLogPayload): Promise<boolean> {
-  if (!token || token.startsWith('offline-')) return false;
+export type RescuerLogResult = 'ok' | 'network' | 'unauthorized' | 'rejected';
+
+/**
+ * POST a rescuer field log so it appears in the web dashboard's Reports & Analytics.
+ * Never throws.
+ */
+export async function postRescuerLog(token: string, payload: RescuerLogPayload): Promise<RescuerLogResult> {
+  if (!token || token.startsWith('offline-')) return 'unauthorized';
   try {
-    const response = await fetch(`${API_BASE_URL}/api/logs/rescuer`, {
+    const response = await fetchWithTimeout(`${API_BASE_URL}/api/logs/rescuer`, {
       method: 'POST',
       headers: {
         Accept: 'application/json',
@@ -28,10 +42,15 @@ export async function postRescuerLog(token: string, payload: RescuerLogPayload):
       },
       body: JSON.stringify(payload),
     });
-    if (!response.ok) console.warn(`Rescuer log upload failed (${response.status}).`);
-    return response.ok;
+    if (response.ok) return 'ok';
+    console.warn(`Rescuer log upload failed (${response.status}).`);
+    if (response.status === 401) return 'unauthorized';
+    if (response.status >= 400 && response.status < 500 && response.status !== 408 && response.status !== 429) {
+      return 'rejected';
+    }
+    return 'network';
   } catch (error) {
     console.warn('Rescuer log upload failed', error);
-    return false;
+    return 'network';
   }
 }

@@ -1,4 +1,5 @@
 import { API_BASE_URL } from '../../config';
+import { fetchWithTimeout } from '../../services/fetchWithTimeout';
 
 export type AssignmentStatus = 'assigned' | 'accepted' | 'arrived';
 export type AssignmentTargetType = 'alert' | 'victim';
@@ -50,7 +51,7 @@ async function assignmentRequest(
 ): Promise<Assignment | null> {
   let response: Response;
   try {
-    response = await fetch(`${API_BASE_URL}${path}`, {
+    response = await fetchWithTimeout(`${API_BASE_URL}${path}`, {
       method,
       headers: { Accept: 'application/json', Authorization: `Bearer ${token}` },
     });
@@ -72,6 +73,11 @@ async function assignmentRequest(
   const assignment = body.assignment;
   if (!assignment || typeof assignment !== 'object') return null;
   return assignment as Assignment;
+}
+
+/** True when the request never reached the server (offline, timeout). */
+export function isNetworkError(error: unknown): boolean {
+  return error instanceof AssignmentRequestError && error.status === 0;
 }
 
 /** GET /api/rescuers/me/assignment. Resolves null when nothing is assigned. */
