@@ -512,6 +512,9 @@ app.get('/health', (req, res) => {
 // SECTION 1: LoRa Gateway Telemetry (Hardware Pods)
 // ══════════════════════════════════════════════════════════════════════════════
 
+// MeshPacket.disasterType codes (ZA_DISASTER_* in firmware mesh_packet.h).
+const POD_DISASTER_TYPES = { 1: 'earthquake', 2: 'flood', 3: 'landslide' };
+
 function ingestTelemetryPacket(rawBody) {
   const body = rawBody || {};
   const nodeId = typeof body.nodeId === 'string' ? body.nodeId.toUpperCase() : '';
@@ -533,7 +536,10 @@ function ingestTelemetryPacket(rawBody) {
     Number.isInteger(body.hopCount) && body.hopCount >= 0 && body.hopCount <= 255 &&
     Number.isInteger(body.uptime) && body.uptime >= 0 && body.uptime <= 4294967295 &&
     Number.isInteger(body.loraRssi) && body.loraRssi >= -164 && body.loraRssi <= 10 &&
-    validNumber(body.loraSnr, -50, 50);
+    validNumber(body.loraSnr, -50, 50) &&
+    // Optional: older gateways do not send it.
+    (body.disasterType === undefined ||
+      (Number.isInteger(body.disasterType) && body.disasterType >= 0 && body.disasterType <= 255));
 
   if (!valid) return null;
 
@@ -546,6 +552,8 @@ function ingestTelemetryPacket(rawBody) {
     nearestRssi: body.nearestRssi, nearestVictimId: body.nearestVictimId,
     victimStatus: body.victimStatus, hopCount: body.hopCount,
     uptime: body.uptime, loraRssi: body.loraRssi, loraSnr: body.loraSnr,
+    // SOS button the nearest phone pressed (from its BLE beacon); null if unknown.
+    disasterType: POD_DISASTER_TYPES[body.disasterType] || null,
     receivedAt,
   };
   const idx = podTelemetry.findIndex(p => p.nodeId === nodeId);
@@ -782,7 +790,7 @@ function sosListItem(row, now) {
 async function citizenVirtualPods() {
   const cutoff = new Date(Date.now() - CITIZEN_SOS_TTL_MS).toISOString();
   const rows = await dbAll(
-    `SELECT client_id, lat, lng, last_seen_at FROM citizen_sos
+    `SELECT client_id, lat, lng, disaster_type, last_seen_at FROM citizen_sos
      WHERE status IN ${OPEN_SOS_SQL} AND lat IS NOT NULL AND lng IS NOT NULL AND last_seen_at >= ?`,
     [cutoff]
   );
@@ -792,6 +800,7 @@ async function citizenVirtualPods() {
     gatewayLat: r.lat, gatewayLng: r.lng, sats: 12, bleVictims: 1,
     nearestRssi: -45, nearestVictimId: sosShortId(r.client_id || ''),
     victimStatus: 3, hopCount: 0, uptime: 60, loraRssi: -50, loraSnr: 9.0,
+    disasterType: typeof r.disaster_type === 'string' && r.disaster_type ? r.disaster_type.toLowerCase() : null,
     receivedAt: r.last_seen_at,
   }));
 }
@@ -2486,29 +2495,63 @@ app.post('/api/logs/rescuer', requireRescuer, (req, res) => {
     return res.status(400).json({ message: 'victim_label is required.' });
   }
   const email = req.mobileUser.email || '';
-  db.get(
+  // Logs made offline are re-sent until the server answers; client_id stores each once.
+  const clientId = typeof b.client_id === 'string' && /^[A-Za-z0-9_-]{8,64}$/.test(b.client_id) ? b.client_id : null;
+  const createdAt = rescuerLogTime(b.recorded_at);
+
+  const insert = () => db.get(
     'SELECT first_name, last_name FROM rescuers WHERE LOWER(TRIM(email))=LOWER(TRIM(?))',
     [email],
     (lookupErr, r) => {
       const name = r ? `${r.first_name || ''} ${r.last_name || ''}`.trim() : String(b.rescuer_name || '').slice(0, 100);
       db.run(
-        `INSERT INTO rescuer_reports (rescuer_email, rescuer_name, log_type, disaster_type, casualty_count, victim_label, victim_status, notes, message, latitude, longitude)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        `INSERT INTO rescuer_reports (rescuer_email, rescuer_name, log_type, disaster_type, casualty_count, victim_label, victim_status, notes, message, latitude, longitude, client_id, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, COALESCE(?, CURRENT_TIMESTAMP))`,
         [email, name || null, b.log_type, b.disaster_type ? String(b.disaster_type).slice(0, 50) : null, count,
          b.victim_label ? String(b.victim_label).slice(0, 100) : null,
          b.victim_status ? String(b.victim_status).slice(0, 50) : null,
          b.notes ? String(b.notes).slice(0, 500) : null,
          b.message ? String(b.message).slice(0, 500) : null,
          validNumber(b.latitude, -90, 90) && validNumber(b.longitude, -180, 180) ? b.latitude : null,
-         validNumber(b.latitude, -90, 90) && validNumber(b.longitude, -180, 180) ? b.longitude : null],
+         validNumber(b.latitude, -90, 90) && validNumber(b.longitude, -180, 180) ? b.longitude : null,
+         clientId, createdAt],
         function (err) {
+          if (err && clientId && /UNIQUE/i.test(err.message)) return sendExisting();
           if (err) return res.status(500).json({ message: 'Failed to save rescuer log', error: err.message });
           res.status(201).json({ message: 'Rescuer log recorded.', id: this.lastID });
         }
       );
     }
   );
+
+  // Same log sent again (its first answer was lost): report the stored row, add nothing.
+  const sendExisting = () => db.get(
+    'SELECT id FROM rescuer_reports WHERE rescuer_email=? AND client_id=?',
+    [email, clientId],
+    (err, row) => {
+      if (err) return res.status(500).json({ message: 'Failed to save rescuer log', error: err.message });
+      if (!row) return insert();
+      res.status(200).json({ message: 'Rescuer log already recorded.', id: row.id, duplicate: true });
+    }
+  );
+
+  if (clientId) sendExisting();
+  else insert();
 });
+
+/**
+ * When the rescuer made the log (it may reach the server hours later), as an
+ * SQLite UTC timestamp. Null (use the server time) unless it is a valid time
+ * within the last 7 days and not in the future (5 min clock slack).
+ */
+function rescuerLogTime(value) {
+  if (typeof value !== 'string') return null;
+  const ms = Date.parse(value);
+  if (!Number.isFinite(ms)) return null;
+  const now = Date.now();
+  if (ms > now + 5 * 60_000 || ms < now - 7 * 24 * 60 * 60_000) return null;
+  return new Date(ms).toISOString().replace('T', ' ').slice(0, 19);
+}
 
 app.get('/api/logs/rescuer', requireOfficial, (req, res) => {
   db.all('SELECT * FROM rescuer_reports ORDER BY created_at DESC LIMIT 500', [], (err, rows) => {

@@ -119,6 +119,7 @@ unsigned long telemetryInterval = TELEMETRY_INTERVAL_MS;
 int victimCount = 0;
 int nearestVictimRssi = -127;
 char nearestVictimId[9] = {0}; // 8 bytes + null terminator for local use
+uint8_t nearestVictimDisaster = ZA_DISASTER_UNKNOWN; // SOS button pressed on the nearest phone
 bool proximityActive = false;
 
 // ---------- Non-blocking BLE scan state ----------
@@ -192,6 +193,48 @@ void onScanComplete(BLEScanResults) {
     bleScanDone = true;
 }
 
+// ZamboAlert SOS payload in a citizen beacon's manufacturer data:
+//   [0xFF 0xFF]  company ID (0xFFFF, "no company"), little-endian
+//   [meta]       high nibble = payload version (1), low nibble = ZA_DISASTER_*
+//   [name...]    account name, up to 8 ASCII letters/digits
+// Beacons without it (older app, or a payload the phone could not fit) still
+// count as victims; they just have no name or disaster type.
+#define SOS_PAYLOAD_VERSION 1
+
+struct SosBeaconInfo {
+    uint8_t disaster;
+    char name[9];
+};
+
+bool readSosPayload(BLEAdvertisedDevice& device, SosBeaconInfo& out) {
+    out.disaster = ZA_DISASTER_UNKNOWN;
+    memset(out.name, 0, sizeof(out.name));
+    if (!device.haveManufacturerData()) return false;
+    std::string md = device.getManufacturerData();
+    if (md.length() < 3) return false;
+    if ((uint8_t)md[0] != 0xFF || (uint8_t)md[1] != 0xFF) return false;
+    uint8_t meta = (uint8_t)md[2];
+    if ((meta >> 4) != SOS_PAYLOAD_VERSION) return false;
+    uint8_t disaster = meta & 0x0F;
+    out.disaster = disaster <= ZA_DISASTER_LANDSLIDE ? disaster : ZA_DISASTER_UNKNOWN;
+    size_t n = 0;
+    for (size_t i = 3; i < md.length() && n < 8; i++) {
+        char c = md[i];
+        bool ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9');
+        if (ok) out.name[n++] = c;
+    }
+    return true;
+}
+
+const char* disasterName(uint8_t d) {
+    switch (d) {
+        case ZA_DISASTER_EARTHQUAKE: return "earthquake";
+        case ZA_DISASTER_FLOOD:      return "flood";
+        case ZA_DISASTER_LANDSLIDE:  return "landslide";
+        default:                     return "unknown";
+    }
+}
+
 // Starts a BLE scan in the background and returns immediately (the old
 // blocking start() froze loop() for BLE_SCAN_DURATION_SEC, so LoRa RX and
 // GPS were not serviced during the scan).
@@ -214,6 +257,7 @@ void processVictimScan() {
     victimCount = 0;
     nearestVictimRssi = -127;
     memset(nearestVictimId, 0, sizeof(nearestVictimId));
+    nearestVictimDisaster = ZA_DISASTER_UNKNOWN;
 
     for (int i = 0; i < count; i++) {
         BLEAdvertisedDevice device = results.getDevice(i);
@@ -227,8 +271,11 @@ void processVictimScan() {
 
         int rssi = device.getRSSI();
         victimCount++;
+        SosBeaconInfo info;
+        bool hasPayload = readSosPayload(device, info);
         if (rssi > nearestVictimRssi) {
             nearestVictimRssi = rssi;
+            nearestVictimDisaster = info.disaster;
             // BLE privacy addresses can rotate; this short ID is for the current scan only.
             std::string address = device.getAddress().toString();
             std::string suffix;
@@ -242,12 +289,19 @@ void processVictimScan() {
                 suffix = name.substr(strlen(VICTIM_BLE_NAME_PREFIX));
                 if (!suffix.empty() && suffix[0] == '-') suffix = suffix.substr(1);
             }
+            // The account name from the payload beats the (rotating) address.
+            if (hasPayload && info.name[0] != 0) suffix = info.name;
             memset(nearestVictimId, 0, sizeof(nearestVictimId));
             strncpy(nearestVictimId, suffix.c_str(), 8);
         }
 
         Serial.print("  [VICTIM] ");
-        Serial.print(name.empty() ? "ZamboAlert SOS service" : name.c_str());
+        if (hasPayload && info.name[0] != 0) Serial.print(info.name);
+        else Serial.print(name.empty() ? "ZamboAlert SOS service" : name.c_str());
+        if (hasPayload) {
+            Serial.print("  type=");
+            Serial.print(disasterName(info.disaster));
+        }
         Serial.print("  RSSI=");
         Serial.print(rssi);
         Serial.print(" [");
@@ -290,7 +344,7 @@ struct BleTelemetryFrame {
     uint8_t isLocal;
 };
 #pragma pack(pop)
-static_assert(sizeof(BleTelemetryFrame) == 40, "BleTelemetryFrame layout changed size unexpectedly");
+static_assert(sizeof(BleTelemetryFrame) == 41, "BleTelemetryFrame layout changed size unexpectedly");
 
 class PodServerCallbacks : public BLEServerCallbacks {
     void onConnect(BLEServer*) override {
@@ -484,7 +538,7 @@ void radioSelfTest() {
     LoRa.receive();
 }
 
-// Longest we wait for the radio to report "transmit done". A 36-byte packet
+// Longest we wait for the radio to report "transmit done". A 37-byte packet
 // at SF9/125 kHz is ~330 ms on air, so this is a generous margin.
 #ifndef LORA_TX_TIMEOUT_MS
 #define LORA_TX_TIMEOUT_MS 1500
@@ -508,7 +562,7 @@ bool transmitPacket(const MeshPacket& pkt) {
     // Trace for the failure report: mode before TX, payload length the radio
     // holds, and how long it actually stays in TX mode (0x83).
     const uint8_t opBefore = sxRead(SX_REG_OP_MODE);  // expect 0x81 (standby)
-    const uint8_t payloadLen = sxRead(0x22);          // expect 36
+    const uint8_t payloadLen = sxRead(0x22);          // expect 37
     LoRa.endPacket(true); // async: start the transmit, then poll with a timeout
     const uint8_t opAtStart = sxRead(SX_REG_OP_MODE); // expect 0x83 (TX)
 
@@ -587,6 +641,7 @@ void sendPacket(uint8_t msgType) {
     pkt.victimStatus = ZA_STATUS_UNCLASSIFIED; // set by rescuer app, not firmware
     pkt.hopCount = MESH_TTL;
     pkt.uptimeSec = millis() / 1000;
+    pkt.disasterType = victimCount > 0 ? nearestVictimDisaster : ZA_DISASTER_UNKNOWN;
 
     bool sent = transmitPacket(pkt);
     seenFilter.seenBefore(pkt.nodeId, pkt.seq); // mark our own packet as seen so we never re-relay it
@@ -598,6 +653,7 @@ void sendPacket(uint8_t msgType) {
     Serial.print("seq="); Serial.print(pkt.seq);
     Serial.print(" fix="); Serial.print(pkt.gpsFix);
     Serial.print(" victims="); Serial.print(pkt.bleVictims);
+    if (pkt.bleVictims > 0) { Serial.print(" type="); Serial.print(disasterName(pkt.disasterType)); }
     if (pkt.victimId[0] != 0) {
         char idBuf[9] = {0};
         memcpy(idBuf, pkt.victimId, 8);

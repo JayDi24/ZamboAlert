@@ -9,7 +9,7 @@
 // payloads. Implementing real protobuf on an ESP32 means adding the
 // nanopb library and a .proto schema compiled to C, which is a project
 // task in its own right. This header is a pragmatic stand-in: a packed
-// C struct that is compact (36 bytes, same ballpark as the spec's
+// C struct that is compact (37 bytes, same ballpark as the spec's
 // target), deterministic, and easy to decode on the gateway/server
 // side. Swapping it for real protobuf later only touches encodePacket()
 // / decodePacket() below - nothing else in pod.cpp or gateway.cpp needs
@@ -27,6 +27,12 @@
 #define ZA_STATUS_TRAPPED      3
 #define ZA_STATUS_LOST         4
 
+// SOS button the nearest phone pressed, read from its BLE beacon payload.
+#define ZA_DISASTER_UNKNOWN    0
+#define ZA_DISASTER_EARTHQUAKE 1
+#define ZA_DISASTER_FLOOD      2
+#define ZA_DISASTER_LANDSLIDE  3
+
 #pragma pack(push, 1)
 struct MeshPacket {
     uint8_t  magic;         // ZA_MAGIC - cheap frame/corruption check
@@ -39,17 +45,19 @@ struct MeshPacket {
     uint8_t  gpsFix;        // 0/1
     uint8_t  bleVictims;    // victim beacons currently in range
     int8_t   nearestRssi;   // RSSI of nearest victim beacon (-127 = none)
-    char     victimId[8];   // short ID of the NEAREST victim beacon, taken from
-                             // its advertised name after VICTIM_BLE_NAME_PREFIX
+    char     victimId[8];   // short ID of the NEAREST victim beacon: the account name
+                             // from its ZamboAlert payload, else its address or the
+                             // part of its advertised name after VICTIM_BLE_NAME_PREFIX
                              // (zero-filled, not guaranteed null-terminated -
                              // always copy into a 9-byte buffer before printing)
     uint8_t  victimStatus;  // ZA_STATUS_* (set by rescuer app via BLE/companion link; firmware defaults to UNCLASSIFIED)
     uint8_t  hopCount;      // relay TTL - decremented each hop, dropped at 0
     uint32_t uptimeSec;
+    uint8_t  disasterType;  // ZA_DISASTER_* of the NEAREST victim beacon (0 = unknown / none)
 };
 #pragma pack(pop)
 
-static_assert(sizeof(MeshPacket) == 36, "MeshPacket layout changed size unexpectedly");
+static_assert(sizeof(MeshPacket) == 37, "MeshPacket layout changed size unexpectedly");
 
 // LoRa's LoRa.write() sends raw bytes, so encode/decode is just a memcpy.
 // Centralized here so both firmwares agree on the wire format.

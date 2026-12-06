@@ -427,14 +427,14 @@ void buildJson(const MeshPacket& pkt, int rssi, float snr, char* out, size_t out
         "\"nodeId\":\"%08X\",\"seq\":%u,\"msgType\":%u,"
         "\"fix\":%s,\"lat\":%.6f,\"lng\":%.6f,\"sats\":%u,"
         "\"bleVictims\":%u,\"nearestRssi\":%d,\"nearestVictimId\":\"%s\",\"victimStatus\":%u,"
-        "\"hopCount\":%u,\"uptime\":%u,\"loraRssi\":%d,\"loraSnr\":%.1f}",
+        "\"hopCount\":%u,\"uptime\":%u,\"loraRssi\":%d,\"loraSnr\":%.1f,\"disasterType\":%u}",
         gatewayId.c_str(), GATEWAY_LAT, GATEWAY_LNG,
         pkt.nodeId, pkt.seq, pkt.msgType,
         pkt.gpsFix ? "true" : "false",
         pkt.gpsFix ? pkt.lat_e6 / 1e6 : 0.0,
         pkt.gpsFix ? pkt.lng_e6 / 1e6 : 0.0,
         pkt.sats, pkt.bleVictims, pkt.nearestRssi, victimId, pkt.victimStatus,
-        pkt.hopCount, pkt.uptimeSec, rssi, snr);
+        pkt.hopCount, pkt.uptimeSec, rssi, snr, pkt.disasterType);
 }
 
 void processPacket(const uint8_t* data, int len, int rssi, float snr) {
@@ -479,7 +479,7 @@ void processPacket(const uint8_t* data, int len, int rssi, float snr) {
     Serial.print("  LoRa RSSI: "); Serial.print(rssi);
     Serial.print(" ["); Serial.print(rssiQuality(rssi)); Serial.println("]");
 
-    char json[384];
+    char json[448];
     buildJson(pkt, rssi, snr, json, sizeof(json));
 
     // Machine-readable UART forward
@@ -644,6 +644,7 @@ void triggerTestPacket(char ch) {
         testPkt.victimStatus = 0;
         testPkt.hopCount = 4;
         testPkt.uptimeSec = millis() / 1000;
+        testPkt.disasterType = ZA_DISASTER_UNKNOWN;
         processPacket((const uint8_t*)&testPkt, sizeof(MeshPacket), -65, 8.5);
     } else if (ch == 's' || ch == 'S') {
         Serial.println("[TEST] Generating simulated SOS to test HTTP / Dashboard...");
@@ -662,6 +663,7 @@ void triggerTestPacket(char ch) {
         testPkt.victimStatus = 0;
         testPkt.hopCount = 4;
         testPkt.uptimeSec = millis() / 1000;
+        testPkt.disasterType = ZA_DISASTER_FLOOD;
         processPacket((const uint8_t*)&testPkt, sizeof(MeshPacket), -55, 9.0);
     }
 }

@@ -1372,7 +1372,18 @@ export function TacticalMap({
       const range = document.createElement("div");
       range.textContent = `LoRa range ${podRangeLabel} (${POD_RANGE_IS_MEASURED ? "measured" : "est."}, ${radioSummary()})`;
       range.style.color = "#64748b";
-      popupContent.append(title, details, signal, range);
+      popupContent.append(title, details);
+      // Who is calling and which SOS button they pressed (from the phone's beacon).
+      const who = [pod.nearestVictimId, pod.disasterType ? String(pod.disasterType).toUpperCase() : ""]
+        .filter(Boolean)
+        .join(" · ");
+      if (activeSos && who) {
+        const nearest = document.createElement("div");
+        nearest.textContent = `Nearest SOS: ${who}`;
+        nearest.style.cssText = "color:#b91c1c;font-weight:600";
+        popupContent.append(nearest);
+      }
+      popupContent.append(signal, range);
       if (Number.isFinite(pod.gpsJitterM)) {
         const drift = document.createElement("div");
         drift.textContent =
