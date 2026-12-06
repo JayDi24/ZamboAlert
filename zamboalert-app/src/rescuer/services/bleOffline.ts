@@ -9,6 +9,7 @@ import {
   decodeBleTelemetryFrame,
 } from './bleFrameDecoder';
 import { parseSosBeaconPayload } from '../../services/sosBeacon';
+import { addRssiSample, rssiTrend, smoothRssi, type RssiSample, type SignalTrend } from './signalTrend';
 
 export type BleOfflineStatus =
   | 'unavailable'
@@ -19,7 +20,10 @@ export type BleOfflineStatus =
 
 export interface DirectBleVictim {
   id: string;
+  /** Averaged signal strength (dBm) of the last ~2 s; steadier than one reading. */
   rssi: number;
+  /** Closer / farther / steady over the last few seconds; null while unsure. */
+  trend: SignalTrend | null;
   lastSeenAt: number;
   name: string | null;
   /** SOS button the citizen pressed, from the beacon payload; null if unknown. */
@@ -28,6 +32,19 @@ export interface DirectBleVictim {
 
 const VICTIM_STALE_MS = 15_000;
 const POD_STALE_MS = 5 * 60_000;
+/** A fast scan hears a beacon ~10 times a second; redraw at most this often. */
+const VICTIM_PUBLISH_MS = 500;
+/** Android ScanSettings.SCAN_MODE_LOW_LATENCY. The library default (low power)
+ *  listens ~0.5 s every 5 s: too few readings to follow the signal on foot. */
+const SCAN_MODE_LOW_LATENCY = 2;
+
+interface HeardVictim {
+  id: string;
+  lastSeenAt: number;
+  name: string | null;
+  disasterType: string | null;
+  samples: RssiSample[];
+}
 
 let BleManagerClass: any = null;
 try {
@@ -79,7 +96,7 @@ export function useRescuerBleOffline(enabled: boolean) {
   const [directVictims, setDirectVictims] = useState<DirectBleVictim[]>([]);
 
   const podMapRef = useRef<Map<string, PodTelemetry>>(new Map());
-  const victimMapRef = useRef<Map<string, DirectBleVictim>>(new Map());
+  const victimMapRef = useRef<Map<string, HeardVictim>>(new Map());
 
   useEffect(() => {
     if (!enabled || !BleManagerClass || Platform.OS === 'web') {
@@ -95,6 +112,37 @@ export function useRescuerBleOffline(enabled: boolean) {
     let connectedDevice: any = null;
     let connecting = false;
     let scanning = false;
+    let lastVictimPublishAt = 0;
+    let victimPublishTimer: ReturnType<typeof setTimeout> | null = null;
+
+    const publishVictims = () => {
+      if (!active) return;
+      lastVictimPublishAt = Date.now();
+      const now = lastVictimPublishAt;
+      const list: DirectBleVictim[] = [];
+      for (const v of victimMapRef.current.values()) {
+        const rssi = smoothRssi(v.samples, now);
+        if (rssi === null) continue;
+        list.push({
+          id: v.id,
+          rssi,
+          trend: rssiTrend(v.samples, now),
+          lastSeenAt: v.lastSeenAt,
+          name: v.name,
+          disasterType: v.disasterType,
+        });
+      }
+      setDirectVictims(list);
+    };
+
+    const schedulePublishVictims = () => {
+      if (victimPublishTimer) return;
+      const wait = Math.max(0, lastVictimPublishAt + VICTIM_PUBLISH_MS - Date.now());
+      victimPublishTimer = setTimeout(() => {
+        victimPublishTimer = null;
+        publishVictims();
+      }, wait);
+    };
 
     const flushPods = () => {
       if (!active) return;
@@ -118,7 +166,7 @@ export function useRescuerBleOffline(enabled: boolean) {
         }
       }
       if (changed || victimMapRef.current.size > 0) {
-        setDirectVictims(Array.from(victimMapRef.current.values()));
+        publishVictims();
       }
     };
 
@@ -204,7 +252,7 @@ export function useRescuerBleOffline(enabled: boolean) {
       try {
         manager.startDeviceScan(
           [SOS_SERVICE_UUID, POD_GATT_SERVICE_UUID],
-          { allowDuplicates: true },
+          { allowDuplicates: true, scanMode: SCAN_MODE_LOW_LATENCY },
           (error: unknown, device: any) => {
             if (!active) return;
             if (error) {
@@ -214,20 +262,22 @@ export function useRescuerBleOffline(enabled: boolean) {
             if (!device) return;
 
             if (hasServiceUuid(device, SOS_SERVICE_UUID)) {
-              const rssi = typeof device.rssi === 'number' ? device.rssi : -100;
+              const now = Date.now();
+              const rssi = typeof device.rssi === 'number' ? device.rssi : Number.NaN;
               // Account name + SOS button from the citizen app's beacon payload.
               const info =
                 typeof device.manufacturerData === 'string'
                   ? parseSosBeaconPayload(decodeBase64Bytes(device.manufacturerData))
                   : null;
+              const prev = victimMapRef.current.get(device.id);
               victimMapRef.current.set(device.id, {
                 id: device.id,
-                rssi,
-                lastSeenAt: Date.now(),
-                name: info?.name || device.localName || device.name || null,
-                disasterType: info?.disasterType ?? null,
+                lastSeenAt: now,
+                name: info?.name || device.localName || device.name || prev?.name || null,
+                disasterType: info?.disasterType ?? prev?.disasterType ?? null,
+                samples: addRssiSample(prev?.samples ?? [], rssi, now),
               });
-              setDirectVictims(Array.from(victimMapRef.current.values()));
+              schedulePublishVictims();
             }
 
             if (
@@ -282,6 +332,7 @@ export function useRescuerBleOffline(enabled: boolean) {
     return () => {
       active = false;
       clearInterval(pruneTimer);
+      if (victimPublishTimer) clearTimeout(victimPublishTimer);
       stopScan();
       stateSub?.remove?.();
       if (connectedDevice) {

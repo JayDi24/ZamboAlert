@@ -1,11 +1,52 @@
 import React, { useState, useEffect, useRef } from 'react';
-import { View, Text, TouchableOpacity, Animated, StyleSheet } from 'react-native';
+import { View, Text, TouchableOpacity, Animated, StyleSheet, Vibration } from 'react-native';
 import Svg, { Circle, Line } from 'react-native-svg';
-import { ArrowUp } from 'lucide-react-native';
+import { ArrowDown, ArrowUp, Minus } from 'lucide-react-native';
 import { Mono, PulsingDot } from './SharedUI';
 import { situationColors } from '../assets/displayConfig';
 import { styles } from '../theme/styles';
 import { useAnimatedValue } from '../utils/hooks';
+import { pulseIntervalMs, signalBand, type SignalTrend } from '../services/signalTrend';
+
+const BAND_TEXT = {
+  very_close: 'VERY CLOSE',
+  nearby: 'NEARBY',
+  far: 'WEAK / FAR',
+} as const;
+
+const TREND_STYLE: Record<SignalTrend, { text: string; hint: string; color: string }> = {
+  closer: { text: 'GETTING CLOSER', hint: 'Right direction. Keep going.', color: '#16a34a' },
+  farther: { text: 'GETTING FARTHER', hint: 'Wrong way. Turn back.', color: '#d97706' },
+  steady: { text: 'STEADY', hint: 'Distance not changing. Try another direction.', color: '#6b7280' },
+};
+
+function TrendIcon({ trend, color }: { trend: SignalTrend; color: string }) {
+  if (trend === 'closer') return <ArrowUp size={18} color={color} strokeWidth={2.5} />;
+  if (trend === 'farther') return <ArrowDown size={18} color={color} strokeWidth={2.5} />;
+  return <Minus size={18} color={color} strokeWidth={2.5} />;
+}
+
+/** Short vibration pulses while a nearby SOS is selected: faster when closer. */
+function useSignalPulse(rssi: number | null, enabled: boolean) {
+  const period = enabled ? pulseIntervalMs(rssi) : null;
+  useEffect(() => {
+    if (period === null) return;
+    Vibration.vibrate(60);
+    const timer = setInterval(() => Vibration.vibrate(60), period);
+    return () => clearInterval(timer);
+  }, [period]);
+}
+
+function signalSubtitle(v: any): string {
+  if (!Number.isFinite(v.signalStrength)) {
+    return v.signalSource === 'pod' ? 'Pod to victim signal unavailable' : 'Signal unavailable';
+  }
+  if (v.signalSource === 'direct') {
+    const trend = v.signalTrend ? ` ${TREND_STYLE[v.signalTrend as SignalTrend].text}` : '';
+    return `Your phone hears it ${v.signalStrength} dBm${trend}`;
+  }
+  return `Pod to victim signal ${v.signalStrength} dBm`;
+}
 
 const getDisasterEmoji = (disaster?: string) => {
   if (!disaster) return '';
@@ -35,6 +76,10 @@ export function RadarView({
     target && Number.isFinite(target.bearing) && Number.isFinite(target.distance),
   );
   const compassLabels = ["N", "NE", "E", "SE", "S", "SW", "W", "NW"];
+  const [vibrateOn, setVibrateOn] = useState(true);
+  const isDirectSignal =
+    !!target && target.signalSource === 'direct' && typeof target.signalStrength === 'number';
+  useSignalPulse(isDirectSignal ? target.signalStrength : null, vibrateOn && isDirectSignal);
   if (!target) {
     return (
       <View style={styles.viewContainer}>
@@ -80,17 +125,66 @@ export function RadarView({
 
         {!hasDirection ? (
           <View style={styles.radarWrapper}>
-            {typeof target.signalStrength === 'number' ? (
-              <View style={{ alignItems: 'center', gap: 6 }}>
+            {isDirectSignal ? (
+              <View style={{ alignItems: 'center', gap: 6, paddingHorizontal: 12 }}>
                 <Mono style={{ fontSize: 24, fontWeight: '700', color: '#dc2626' }}>
                   {target.signalStrength} dBm
                 </Mono>
                 <Mono style={styles.cardSubtitle}>
-                  {target.signalStrength >= -60
-                    ? 'BLE SIGNAL: VERY CLOSE'
-                    : target.signalStrength >= -78
-                    ? 'BLE SIGNAL: NEARBY'
-                    : 'BLE SIGNAL: WEAK / FAR'}
+                  BLE SIGNAL: {BAND_TEXT[signalBand(target.signalStrength)]}
+                </Mono>
+                {target.signalTrend ? (
+                  <>
+                    <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6 }}>
+                      <TrendIcon
+                        trend={target.signalTrend}
+                        color={TREND_STYLE[target.signalTrend as SignalTrend].color}
+                      />
+                      <Mono
+                        style={{
+                          fontSize: 18,
+                          fontWeight: '700',
+                          color: TREND_STYLE[target.signalTrend as SignalTrend].color,
+                        }}
+                      >
+                        {TREND_STYLE[target.signalTrend as SignalTrend].text}
+                      </Mono>
+                    </View>
+                    <Mono style={[styles.cardSubtitle, { textAlign: 'center' }]}>
+                      {signalBand(target.signalStrength) === 'very_close'
+                        ? 'Very close. Search here: call out, check rooms and rubble.'
+                        : TREND_STYLE[target.signalTrend as SignalTrend].hint}
+                    </Mono>
+                  </>
+                ) : (
+                  <Mono style={[styles.cardSubtitle, { textAlign: 'center' }]}>
+                    Reading signal… walk a few steps, then watch for CLOSER or FARTHER.
+                  </Mono>
+                )}
+                <Mono style={[styles.cardSubtitle, { textAlign: 'center', fontSize: 10 }]}>
+                  Walls, water and rubble weaken the signal: weak does not always mean far.
+                </Mono>
+                <TouchableOpacity
+                  onPress={() => setVibrateOn((on) => !on)}
+                  accessibilityRole="switch"
+                  accessibilityState={{ checked: vibrateOn }}
+                  style={{ paddingVertical: 6, paddingHorizontal: 12 }}
+                >
+                  <Mono style={[styles.cardSubtitle, { textDecorationLine: 'underline' }]}>
+                    VIBRATE WHEN CLOSE: {vibrateOn ? 'ON' : 'OFF'}
+                  </Mono>
+                </TouchableOpacity>
+              </View>
+            ) : typeof target.signalStrength === 'number' ? (
+              <View style={{ alignItems: 'center', gap: 6, paddingHorizontal: 12 }}>
+                <Mono style={{ fontSize: 24, fontWeight: '700', color: '#dc2626' }}>
+                  {target.signalStrength} dBm
+                </Mono>
+                <Mono style={[styles.cardSubtitle, { textAlign: 'center' }]}>
+                  POD TO CITIZEN SIGNAL: {BAND_TEXT[signalBand(target.signalStrength)]}
+                </Mono>
+                <Mono style={[styles.cardSubtitle, { textAlign: 'center' }]}>
+                  This is the pod's reading, not yours. Go to the pod, then look for a Nearby SOS.
                 </Mono>
               </View>
             ) : (
@@ -249,7 +343,7 @@ export function RadarView({
                     <Mono style={styles.victimCardTitle}>{v.label}</Mono>
                     <View style={styles.victimCardSubRow}>
                       <Mono style={styles.victimCardSubText}>
-                        {Number.isFinite(v.signalStrength) ? `Pod to victim signal ${v.signalStrength} dBm` : "Pod to victim signal unavailable"}
+                        {signalSubtitle(v)}
                       </Mono>
                       <Text style={styles.bullet}>·</Text>
                       <Mono style={styles.victimCardSubText}>{v.lastPing || "Live alert"}</Mono>

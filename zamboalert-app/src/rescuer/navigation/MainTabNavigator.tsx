@@ -328,6 +328,8 @@ export function MainTabNavigator() {
         // Bluetooth signal between the pod and its nearest SOS phone. The pod
         // sends -127 when its latest scan found none.
         signalStrength: report.bleVictims > 0 && report.nearestRssi > -127 ? report.nearestRssi : null,
+        // Pod-to-citizen signal: it does not change as the rescuer walks.
+        signalSource: "pod" as const,
         situation: situationByStatus[report.victimStatus] || "SOS",
         lastPing: "live",
         disasterType: report.disasterType || "",
@@ -371,6 +373,9 @@ export function MainTabNavigator() {
     bearing: null,
     floor: null,
     signalStrength: v.rssi,
+    // Heard by this phone: strength and trend guide the rescuer on foot.
+    signalSource: "direct" as const,
+    signalTrend: v.trend,
     situation: "trapped",
     lastPing: "BLE direct",
     disasterType: v.disasterType || "",
@@ -399,7 +404,9 @@ export function MainTabNavigator() {
       } else {
         setSelectedFloor("G");
       }
-      setTab("map");
+      // A beacon heard only over Bluetooth has no GPS, so it cannot appear on
+      // the map; the radar tab shows its signal guide instead.
+      setTab(victim.isLive && !victim.hasLocation ? "radar" : "map");
     }
   };
 
