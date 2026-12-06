@@ -1,11 +1,15 @@
 import type { PodTelemetry } from './telemetry';
+import { disasterFromCode } from '../../services/sosBeacon';
 
 export const SOS_SERVICE_UUID = 'fef10001-7b82-4b93-b2c2-0f81ea3300a1';
 export const POD_GATT_SERVICE_UUID = 'fef10002-7b82-4b93-b2c2-0f81ea3300a1';
 export const POD_GATT_CHAR_UUID = 'fef10003-7b82-4b93-b2c2-0f81ea3300a1';
 
 const ZA_MAGIC = 0xaa;
-const BLE_FRAME_SIZE = 40;
+// 37-byte MeshPacket (with disasterType) + loraRssi + loraSnr + isLocal.
+const BLE_FRAME_SIZE = 41;
+// Pods flashed before disasterType was added send 40 bytes (36-byte packet).
+const OLD_BLE_FRAME_SIZE = 40;
 const B64_CHARS = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/';
 
 /** Decodes a base64 string into bytes without relying on Node's Buffer or browser atob. */
@@ -33,15 +37,18 @@ export function decodeBase64Bytes(base64: string): Uint8Array {
 }
 
 /**
- * Decodes the 40-byte BleTelemetryFrame emitted by the pod firmware's GATT
- * characteristic into a PodTelemetry record usable by the rescuer UI.
+ * Decodes the 41-byte BleTelemetryFrame emitted by the pod firmware's GATT
+ * characteristic (or the older 40-byte one) into a PodTelemetry record usable
+ * by the rescuer UI.
  */
 export function decodeBleTelemetryFrame(
   base64Value: string,
   nowIso: string = new Date().toISOString(),
 ): PodTelemetry | null {
   const bytes = decodeBase64Bytes(base64Value);
-  if (bytes.length < BLE_FRAME_SIZE) return null;
+  if (bytes.length < OLD_BLE_FRAME_SIZE) return null;
+  const hasDisaster = bytes.length >= BLE_FRAME_SIZE;
+  const tail = hasDisaster ? 37 : 36; // where loraRssi starts
 
   const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
   if (view.getUint8(0) !== ZA_MAGIC) return null;
@@ -65,9 +72,10 @@ export function decodeBleTelemetryFrame(
 
   const victimStatus = view.getUint8(30);
   const hopCount = view.getUint8(31);
-  const loraRssi = view.getInt16(36, true);
-  const loraSnr = view.getInt8(38);
-  const isLocal = view.getUint8(39) !== 0;
+  const disasterType = hasDisaster ? disasterFromCode(view.getUint8(36)) : null;
+  const loraRssi = view.getInt16(tail, true);
+  const loraSnr = view.getInt8(tail + 2);
+  const isLocal = view.getUint8(tail + 3) !== 0;
 
   return {
     nodeId: nodeIdNum.toString(16).toUpperCase().padStart(8, '0'),
@@ -87,6 +95,7 @@ export function decodeBleTelemetryFrame(
     hopCount,
     loraRssi,
     loraSnr,
+    disasterType,
     receivedAt: nowIso,
   };
 }

@@ -5,8 +5,10 @@ import {
   POD_GATT_CHAR_UUID,
   POD_GATT_SERVICE_UUID,
   SOS_SERVICE_UUID,
+  decodeBase64Bytes,
   decodeBleTelemetryFrame,
 } from './bleFrameDecoder';
+import { parseSosBeaconPayload } from '../../services/sosBeacon';
 
 export type BleOfflineStatus =
   | 'unavailable'
@@ -20,6 +22,8 @@ export interface DirectBleVictim {
   rssi: number;
   lastSeenAt: number;
   name: string | null;
+  /** SOS button the citizen pressed, from the beacon payload; null if unknown. */
+  disasterType: string | null;
 }
 
 const VICTIM_STALE_MS = 15_000;
@@ -211,11 +215,17 @@ export function useRescuerBleOffline(enabled: boolean) {
 
             if (hasServiceUuid(device, SOS_SERVICE_UUID)) {
               const rssi = typeof device.rssi === 'number' ? device.rssi : -100;
+              // Account name + SOS button from the citizen app's beacon payload.
+              const info =
+                typeof device.manufacturerData === 'string'
+                  ? parseSosBeaconPayload(decodeBase64Bytes(device.manufacturerData))
+                  : null;
               victimMapRef.current.set(device.id, {
                 id: device.id,
                 rssi,
                 lastSeenAt: Date.now(),
-                name: device.localName || device.name || null,
+                name: info?.name || device.localName || device.name || null,
+                disasterType: info?.disasterType ?? null,
               });
               setDirectVictims(Array.from(victimMapRef.current.values()));
             }

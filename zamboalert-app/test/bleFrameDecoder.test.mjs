@@ -21,8 +21,11 @@ function buildFrame({
   loraRssi = -82,
   loraSnr = 8,
   isLocal = 0,
+  disasterType, // undefined = old 40-byte frame (pods flashed before disasterType)
 } = {}) {
-  const buf = Buffer.alloc(40);
+  const hasDisaster = disasterType !== undefined;
+  const buf = Buffer.alloc(hasDisaster ? 41 : 40);
+  const tail = hasDisaster ? 37 : 36;
   buf.writeUInt8(magic, 0);
   buf.writeUInt8(msgType, 1);
   buf.writeUInt32LE(nodeId, 2);
@@ -37,9 +40,10 @@ function buildFrame({
   buf.writeUInt8(victimStatus, 30);
   buf.writeUInt8(hopCount, 31);
   buf.writeUInt32LE(uptimeSec, 32);
-  buf.writeInt16LE(loraRssi, 36);
-  buf.writeInt8(loraSnr, 38);
-  buf.writeUInt8(isLocal, 39);
+  if (hasDisaster) buf.writeUInt8(disasterType, 36);
+  buf.writeInt16LE(loraRssi, tail);
+  buf.writeInt8(loraSnr, tail + 2);
+  buf.writeUInt8(isLocal, tail + 3);
   return buf.toString('base64');
 }
 
@@ -78,4 +82,32 @@ test('marks local pod frames with BLE-POD-LOCAL and null coords when no GPS fix'
 test('rejects short or invalid-magic frames', () => {
   assert.equal(decodeBleTelemetryFrame(Buffer.alloc(20).toString('base64')), null);
   assert.equal(decodeBleTelemetryFrame(buildFrame({ magic: 0x55 })), null);
+});
+
+test('decodes the 41-byte frame with the SOS name and disaster type', () => {
+  const parsed = decodeBleTelemetryFrame(
+    buildFrame({ victimId: 'Jp', disasterType: 2, loraRssi: -77, loraSnr: -3, isLocal: 1 }),
+    '2026-12-04T08:00:00.000Z',
+  );
+  assert.ok(parsed);
+  assert.equal(parsed.nearestVictimId, 'Jp');
+  assert.equal(parsed.disasterType, 'flood');
+  assert.equal(parsed.loraRssi, -77);
+  assert.equal(parsed.loraSnr, -3);
+  assert.equal(parsed.gatewayId, 'BLE-POD-LOCAL');
+  assert.equal(parsed.uptime, undefined);
+});
+
+test('old 40-byte frames still decode, with no disaster type', () => {
+  const parsed = decodeBleTelemetryFrame(buildFrame({ loraRssi: -90 }));
+  assert.ok(parsed);
+  assert.equal(parsed.disasterType, null);
+  assert.equal(parsed.loraRssi, -90);
+});
+
+test('unknown disaster codes decode as null', () => {
+  assert.equal(decodeBleTelemetryFrame(buildFrame({ disasterType: 0 })).disasterType, null);
+  assert.equal(decodeBleTelemetryFrame(buildFrame({ disasterType: 9 })).disasterType, null);
+  assert.equal(decodeBleTelemetryFrame(buildFrame({ disasterType: 1 })).disasterType, 'earthquake');
+  assert.equal(decodeBleTelemetryFrame(buildFrame({ disasterType: 3 })).disasterType, 'landslide');
 });

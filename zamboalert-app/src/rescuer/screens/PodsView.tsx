@@ -6,6 +6,7 @@ import { styles } from '../theme/styles';
 import { CitizenSosReport } from '../services/telemetry';
 import { Assignment, AssignmentStatus } from '../services/assignment';
 import { AssignmentAction } from '../utils/hooks';
+import { describeSosBeacon } from '../../services/sosBeacon';
 
 export interface PodNode {
   id: string;
@@ -17,6 +18,8 @@ export interface PodNode {
   isSos?: boolean;
   bleVictims?: number;
   nearestVictimId?: string;
+  /** SOS button pressed on the nearest phone; null/undefined if unknown. */
+  disasterType?: string | null;
   gatewayId?: string;
 }
 
@@ -26,6 +29,8 @@ interface PodsViewProps {
   onSelectSos?: (id: string) => void;
   assignment?: Assignment | null;
   assignmentPendingAction?: AssignmentAction | null;
+  /** Accept/Arrived saved while offline, not yet on the server. */
+  assignmentQueuedAction?: AssignmentAction | null;
   onAssignmentAction?: (action: AssignmentAction) => void;
 }
 
@@ -54,10 +59,12 @@ function relativeTime(iso: string | null | undefined): string | null {
 function AssignmentCard({
   assignment,
   pendingAction,
+  queuedAction,
   onAction,
 }: {
   assignment: Assignment;
   pendingAction: AssignmentAction | null;
+  queuedAction: AssignmentAction | null;
   onAction?: (action: AssignmentAction) => void;
 }) {
   const chip = STATUS_CHIP[assignment.status] ?? STATUS_CHIP.assigned;
@@ -133,6 +140,11 @@ function AssignmentCard({
           On scene. The barangay will close this SOS when done.
         </Text>
       )}
+      {queuedAction && (
+        <Mono style={[styles.assignmentDetail, { color: '#b45309' }]}>
+          {queuedAction === 'accept' ? 'Accept' : 'Arrival'} saved offline. Sends when connected.
+        </Mono>
+      )}
     </View>
   );
 }
@@ -143,6 +155,7 @@ export function PodsView({
   onSelectSos,
   assignment = null,
   assignmentPendingAction = null,
+  assignmentQueuedAction = null,
   onAssignmentAction,
 }: PodsViewProps) {
   const podSosCount = nodes.filter((n) => n.isSos || (n.bleVictims && n.bleVictims > 0)).length;
@@ -154,6 +167,7 @@ export function PodsView({
         <AssignmentCard
           assignment={assignment}
           pendingAction={assignmentPendingAction}
+          queuedAction={assignmentQueuedAction}
           onAction={onAssignmentAction}
         />
       )}
@@ -281,7 +295,10 @@ export function PodsView({
                     <AlertTriangle size={13} color="#dc2626" />
                     <Text style={styles.podAlertText}>
                       SOS Beacon Active · {node.bleVictims || 1} victim(s) in range
-                      {node.nearestVictimId ? ` (${node.nearestVictimId})` : ''}
+                      {(() => {
+                        const who = describeSosBeacon(node.nearestVictimId, node.disasterType);
+                        return who ? ` (${who})` : '';
+                      })()}
                     </Text>
                   </View>
                 )}

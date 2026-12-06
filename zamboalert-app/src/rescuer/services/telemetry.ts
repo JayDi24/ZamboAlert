@@ -18,6 +18,8 @@ export interface PodTelemetry {
   hopCount: number;
   loraRssi: number;
   loraSnr: number;
+  /** SOS button pressed on the nearest phone (from its BLE beacon); null if unknown. */
+  disasterType?: string | null;
   receivedAt: string;
 }
 
