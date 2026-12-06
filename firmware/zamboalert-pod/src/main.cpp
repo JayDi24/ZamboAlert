@@ -349,9 +349,11 @@ static_assert(sizeof(BleTelemetryFrame) == 41, "BleTelemetryFrame layout changed
 class PodServerCallbacks : public BLEServerCallbacks {
     void onConnect(BLEServer*) override {
         bleClientConnected = true;
+        Serial.println("[BLE GATT] Rescuer app connected");
     }
     void onDisconnect(BLEServer*) override {
         bleClientConnected = false;
+        Serial.println("[BLE GATT] Rescuer app disconnected");
         bleRestartAdvertising = true;
     }
 };
@@ -652,8 +654,11 @@ void sendPacket(uint8_t msgType) {
     if (!sent) Serial.print("NOT SENT ");
     Serial.print("seq="); Serial.print(pkt.seq);
     Serial.print(" fix="); Serial.print(pkt.gpsFix);
+    Serial.print(" sats="); Serial.print(pkt.sats);
     Serial.print(" victims="); Serial.print(pkt.bleVictims);
     if (pkt.bleVictims > 0) { Serial.print(" type="); Serial.print(disasterName(pkt.disasterType)); }
+    // Whether this packet also went to a rescuer phone over Bluetooth.
+    Serial.print(bleClientConnected ? " app=sent" : " app=none");
     if (pkt.victimId[0] != 0) {
         char idBuf[9] = {0};
         memcpy(idBuf, pkt.victimId, 8);
