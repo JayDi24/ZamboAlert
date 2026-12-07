@@ -178,6 +178,11 @@ const LEAFLET_HTML = `
       }
     });
 
+    // The map fills the WebView; redraw tiles when its size changes.
+    window.addEventListener('resize', function() {
+      map.invalidateSize();
+    });
+
     L.control.zoom({
       position: 'bottomright'
     }).addTo(map);
@@ -628,9 +633,22 @@ export function MapView({
     return () => clearInterval(interval);
   }, [isNavigating]);
 
+  const legendOverlay = selectedV ? null : (
+    <View pointerEvents="none" style={[styles.legendContainer, localStyles.legendOverlay]}>
+      <View style={styles.legendItem}>
+        <View style={[styles.legendDot, { backgroundColor: '#334155', borderRadius: 3 }]} />
+        <Mono style={styles.legendText}>Pod (LoRa node)</Mono>
+      </View>
+      <View style={styles.legendItem}>
+        <View style={[styles.legendDot, { backgroundColor: '#2563eb' }]} />
+        <Mono style={styles.legendText}>You</Mono>
+      </View>
+    </View>
+  );
+
   return (
-    <View style={styles.viewContainer}>
-      <View style={styles.mapCard}>
+    <View style={[styles.viewContainer, localStyles.fill]}>
+      <View style={[styles.mapCard, localStyles.mapCardFull]}>
         <View style={styles.mapHeader}>
           <View style={styles.row}>
             {mapType === 'leaflet' ? (
@@ -684,7 +702,7 @@ export function MapView({
             activeOpacity={isNavigating ? 1 : 0.9}
             onPress={handleMapPress}
             onLayout={handleMapLayout}
-            style={styles.mapBody}
+            style={[styles.mapBody, localStyles.mapBodyFill]}
           >
             {mapLayout.width > 0 && mapLayout.height > 0 && (
               <Svg width={mapLayout.width} height={mapLayout.height} style={StyleSheet.absoluteFill}>
@@ -858,9 +876,11 @@ export function MapView({
               <View style={styles.mapScaleBar} />
               <Mono style={styles.mapScaleText}>20 m</Mono>
             </View>
+
+            {legendOverlay}
           </TouchableOpacity>
         ) : (
-          <View style={[styles.mapBody, { overflow: 'hidden' }]}>
+          <View style={[styles.mapBody, localStyles.mapBodyFill, { overflow: 'hidden' }]}>
             {Platform.OS === 'web' ? (
               <iframe
                 ref={iframeRef as any}
@@ -913,24 +933,13 @@ export function MapView({
                 </Text>
               </View>
             )}
+
+            {legendOverlay}
           </View>
         )}
 
-        <View style={styles.legendContainer}>
-          <View style={styles.legendItem}>
-            <View style={[styles.legendDot, { backgroundColor: '#334155', borderRadius: 3 }]} />
-            <Mono style={styles.legendText}>Pod (LoRa node)</Mono>
-          </View>
-          <View style={styles.legendItem}>
-            <View style={[styles.legendDot, { backgroundColor: '#2563eb' }]} />
-            <Mono style={styles.legendText}>You</Mono>
-          </View>
-        </View>
-
-      </View>
-
-      {selectedV && (
-        <View style={styles.navPanel}>
+        {selectedV && (
+        <View style={[styles.navPanel, localStyles.navPanelOverlay]}>
           <View style={styles.navPanelHeader}>
             <View>
               <View style={styles.row}>
@@ -1013,7 +1022,8 @@ export function MapView({
             </TouchableOpacity>
           </View>
         </View>
-      )}
+        )}
+      </View>
 
       {showSosModal && (
         <View style={styles.modalOverlay}>
@@ -1124,6 +1134,44 @@ export function MapView({
 }
 
 const localStyles = StyleSheet.create({
+  fill: {
+    flex: 1,
+  },
+  // Full-bleed map: fills the tab area instead of sitting in a card.
+  mapCardFull: {
+    flex: 1,
+    borderRadius: 0,
+    borderWidth: 0,
+    shadowOpacity: 0,
+    elevation: 0,
+  },
+  mapBodyFill: {
+    flex: 1,
+    height: undefined,
+  },
+  legendOverlay: {
+    position: 'absolute',
+    left: 12,
+    bottom: 12,
+    paddingHorizontal: 10,
+    paddingVertical: 6,
+    gap: 12,
+    borderTopWidth: 0,
+    borderRadius: 8,
+    backgroundColor: 'rgba(255,255,255,0.92)',
+  },
+  navPanelOverlay: {
+    position: 'absolute',
+    left: 12,
+    right: 12,
+    bottom: 12,
+    zIndex: 50,
+    shadowColor: '#000',
+    shadowOffset: { width: 0, height: 4 },
+    shadowOpacity: 0.15,
+    shadowRadius: 8,
+    elevation: 6,
+  },
   toggleContainer: {
     flexDirection: 'row',
     backgroundColor: 'rgba(0,0,0,0.06)',

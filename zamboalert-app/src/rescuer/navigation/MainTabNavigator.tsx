@@ -556,19 +556,8 @@ export function MainTabNavigator() {
         </TouchableOpacity>
       )}
 
-      <ScrollView
-        style={styles.scrollContent}
-        contentContainerStyle={styles.scrollContentContainer}
-        showsVerticalScrollIndicator={false}
-      >
-        {tab === "radar" && (
-          <RadarView
-            victims={[...liveVictims, ...liveSosVictims]}
-            selected={selectedVictim}
-            onSelect={handleSelectVictim}
-          />
-        )}
-        {tab === "map" && (
+      {tab === "map" ? (
+        <View style={{ flex: 1 }}>
           <MapView
             victims={[...liveVictims, ...liveSosVictims]}
             selectedVictim={selectedVictim}
@@ -585,6 +574,19 @@ export function MainTabNavigator() {
             onUpdateSituation={setUpdateModalVictimId}
             rescuerEmergency={rescuerEmergency}
             onUpdateRescuerEmergency={handleUpdateRescuerEmergency}
+          />
+        </View>
+      ) : (
+      <ScrollView
+        style={styles.scrollContent}
+        contentContainerStyle={styles.scrollContentContainer}
+        showsVerticalScrollIndicator={false}
+      >
+        {tab === "radar" && (
+          <RadarView
+            victims={[...liveVictims, ...liveSosVictims]}
+            selected={selectedVictim}
+            onSelect={handleSelectVictim}
           />
         )}
         {tab === "pods" && (
@@ -642,6 +644,7 @@ export function MainTabNavigator() {
           />
         )}
       </ScrollView>
+      )}
 
       <View style={[styles.bottomNav, { paddingBottom: insets.bottom > 0 ? insets.bottom + 8 : 12 }]}>
         {tabs.map(({ id, icon: Icon, label }) => {
