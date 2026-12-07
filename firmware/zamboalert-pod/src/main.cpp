@@ -336,9 +336,11 @@ void processVictimScan() {
 // =====================================================================
 // BLE GATT bridge (streams local + LoRa-relayed packets to rescuer app)
 // =====================================================================
+// Carries only the 37-byte v1 part of the packet (no relayerId), so the
+// rescuer app's decoder keeps working unchanged.
 #pragma pack(push, 1)
 struct BleTelemetryFrame {
-    MeshPacket pkt;
+    uint8_t pkt[ZA_PACKET_V1_SIZE];
     int16_t loraRssi;
     int8_t  loraSnr;
     uint8_t isLocal;
@@ -361,7 +363,7 @@ class PodServerCallbacks : public BLEServerCallbacks {
 void notifyBleClient(const MeshPacket& pkt, int16_t loraRssi, int8_t loraSnr, uint8_t isLocal) {
     if (!bleTelemetryChar) return;
     BleTelemetryFrame frame;
-    frame.pkt = pkt;
+    memcpy(frame.pkt, &pkt, ZA_PACKET_V1_SIZE);
     frame.loraRssi = loraRssi;
     frame.loraSnr = loraSnr;
     frame.isLocal = isLocal;
@@ -540,8 +542,8 @@ void radioSelfTest() {
     LoRa.receive();
 }
 
-// Longest we wait for the radio to report "transmit done". A 37-byte packet
-// at SF9/125 kHz is ~330 ms on air, so this is a generous margin.
+// Longest we wait for the radio to report "transmit done". A 41-byte packet
+// at SF9/125 kHz is ~350 ms on air, so this is a generous margin.
 #ifndef LORA_TX_TIMEOUT_MS
 #define LORA_TX_TIMEOUT_MS 1500
 #endif
@@ -564,7 +566,7 @@ bool transmitPacket(const MeshPacket& pkt) {
     // Trace for the failure report: mode before TX, payload length the radio
     // holds, and how long it actually stays in TX mode (0x83).
     const uint8_t opBefore = sxRead(SX_REG_OP_MODE);  // expect 0x81 (standby)
-    const uint8_t payloadLen = sxRead(0x22);          // expect 37
+    const uint8_t payloadLen = sxRead(0x22);          // expect 41
     LoRa.endPacket(true); // async: start the transmit, then poll with a timeout
     const uint8_t opAtStart = sxRead(SX_REG_OP_MODE); // expect 0x83 (TX)
 
@@ -644,6 +646,7 @@ void sendPacket(uint8_t msgType) {
     pkt.hopCount = MESH_TTL;
     pkt.uptimeSec = millis() / 1000;
     pkt.disasterType = victimCount > 0 ? nearestVictimDisaster : ZA_DISASTER_UNKNOWN;
+    pkt.relayerId = ZA_RELAYER_NONE; // our own transmission: nobody has relayed it yet
 
     bool sent = transmitPacket(pkt);
     seenFilter.seenBefore(pkt.nodeId, pkt.seq); // mark our own packet as seen so we never re-relay it
@@ -676,6 +679,7 @@ void sendPacket(uint8_t msgType) {
 void relayPacket(MeshPacket pkt) {
     if (pkt.hopCount == 0) return; // TTL expired, drop silently
     pkt.hopCount--;
+    pkt.relayerId = nodeId; // so the gateway knows which pod passed it on
 
     for (int i = 0; i < RELAY_QUEUE_SIZE; i++) {
         if (!relayQueue[i].used) {
@@ -736,6 +740,9 @@ void handleLoraRx() {
                 Serial.print("[LoRa RX] from node=");
                 Serial.print(pkt.nodeId, HEX);
                 Serial.print(" seq="); Serial.print(pkt.seq);
+                if (pkt.relayerId != ZA_RELAYER_NONE && pkt.relayerId != ZA_RELAYER_UNKNOWN) {
+                    Serial.print(" via="); Serial.print(pkt.relayerId, HEX);
+                }
                 Serial.print(" type="); Serial.println(pkt.msgType == ZA_MSG_SOS ? "SOS" : "telemetry");
                 notifyBleClient(pkt, rxRssi, rxSnr, 0);
                 relayPacket(pkt);

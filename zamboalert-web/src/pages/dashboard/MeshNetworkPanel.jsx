@@ -1,6 +1,6 @@
 import { useEffect, useState } from "react";
 import { fmtTime, formatPing, useNow } from "./dashboardData";
-import { inferRelayer, podLabel, relayHops } from "./meshRelay";
+import { findRelayer, podLabel, relayHops } from "./meshRelay";
 
 const VIEW_W = 800;
 const VIEW_H = 360;
@@ -51,9 +51,11 @@ function describeRoute(hops, relayer, meshState) {
   if (hops === null) return { kind: "unknown", text: "Unknown" };
   if (hops === 0) return { kind: "direct", text: "Direct" };
   if (relayer) {
+    // With more than one hop the packet names only the LAST relaying pod.
+    const via = hops > 1 ? ", last via" : " via";
     return {
       kind: "relayed",
-      text: `Relayed · ${hopsText(hops)} via ${podLabel(meshState, relayer.nodeId)}${relayer.inferred ? " (inferred)" : ""}`,
+      text: `Relayed · ${hopsText(hops)}${via} ${podLabel(meshState, relayer.nodeId)}${relayer.inferred ? " (inferred)" : ""}`,
     };
   }
   return { kind: "relayed", text: `Relayed · ${hopsText(hops)}` };
@@ -104,7 +106,7 @@ function MeshDiagram({ pods, meshState, now, reducedMotion }) {
   const nowMs = now.getTime();
   const routes = sortedPods.map((pod) => {
     const hops = relayHops(pod);
-    const relayer = inferRelayer(pod, pods);
+    const relayer = findRelayer(pod, pods);
     const from = podPos[pod.nodeId];
     const gw = gwPos[pod.gatewayId || "unknown"];
     const relayerPos = relayer ? podPos[relayer.nodeId] : null;
@@ -135,14 +137,14 @@ function MeshDiagram({ pods, meshState, now, reducedMotion }) {
       labelX = (from.x + gw.x) / 2;
       labelY = (from.y + gw.y) / 2;
     } else if (relayerPos) {
-      // Arc above the pod row from the origin pod to its (inferred) relayer.
+      // Arc above the pod row from the origin pod to its (last) relayer.
       const cx = (from.x + relayerPos.x) / 2;
       const cy = POD_Y - 80;
       lineD = `M ${from.x} ${from.y - POD_R} Q ${cx} ${cy} ${relayerPos.x} ${relayerPos.y - POD_R}`;
       motionD = `${lineD} L ${gw.x} ${gw.y + 18}`;
       color = COLOR_RELAY;
       dash = "6 5";
-      label = "relay · inferred";
+      label = relayer.inferred ? "relay · inferred" : hops > 1 ? `${hopsText(hops)} · last relay` : "relay";
       labelX = cx;
       labelY = (POD_Y - POD_R + cy) / 2 - 2;
     } else {
@@ -306,15 +308,16 @@ export default function MeshNetworkPanel({ pods = [], meshState }) {
               </li>
               <li className="flex items-start gap-3">
                 <span className="shrink-0 w-10 text-center font-semibold text-amber-700">inferred</span>
-                <span>Relaying pod guessed from the live pods, not reported in the packet</span>
+                <span>Relaying pod guessed from the live pods: the relay ran older pod firmware that does not report itself</span>
               </li>
             </ul>
           </div>
 
           <p className="text-xs text-slate-500">
-            Packets carry only the origin pod and hops left (starts at 4). The relaying pod is inferred when exactly two
-            pods are live. The gateway forwards only the first copy of each packet, so a pod within gateway range always
-            shows Direct; to demo relaying, place Pod B out of gateway range but within Pod A&apos;s range.
+            Packets carry the origin pod, hops left (starts at 4) and the pod that last relayed them. If a relay runs older
+            firmware that does not report itself, the relaying pod is inferred when exactly two pods are live. The gateway
+            forwards only the first copy of each packet, so a pod within gateway range always shows Direct; to demo
+            relaying, place Pod B out of gateway range but within Pod A&apos;s range.
           </p>
         </div>
       </div>

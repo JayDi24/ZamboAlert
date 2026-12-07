@@ -346,7 +346,7 @@ Build: PlatformIO, board `esp32dev`, Arduino framework. Shared wire format in id
 - Pod mesh TTL: typically 4
 - Gateway: `FORWARD_VIA_HTTP` typically 1; `FORWARD_VIA_MQTT` typically 0
 
-### 7.4 MeshPacket (37 bytes, packed)
+### 7.4 MeshPacket (41 bytes, packed)
 | Field | Meaning |
 |-------|---------|
 | `magic` | `0xAA` |
@@ -356,12 +356,14 @@ Build: PlatformIO, board `esp32dev`, Arduino framework. Shared wire format in id
 | `bleVictims`, `nearestRssi`, `victimId[8]`, `victimStatus` | BLE SOS summary |
 | `hopCount`, `uptimeSec` | Mesh TTL + uptime |
 | `disasterType` | SOS button on the nearest phone: 0 unknown, 1 earthquake, 2 flood, 3 landslide |
+| `relayerId` | Pod that last re-broadcast the packet: 0 = origin's own transmission; each relaying pod writes its `nodeId` |
 
 `victimId` holds the nearest citizen's account name (up to 8 letters/digits) when the
 phone's beacon carries the ZamboAlert payload (manufacturer data, company `0xFFFF`:
 `[meta = version 1 << 4 | disaster][name...]`), else its BLE address suffix.
-All pods and the gateway must run the same packet size: a 36-byte packet from an
-old pod is dropped by a new gateway.
+A 37-byte packet from a pod without `relayerId` still decodes (relayer unknown, so the
+dashboard falls back to inferring it); a 36-byte packet from an older pod is dropped.
+The pod's BLE frame to the rescuer app carries only the first 37 bytes (frame stays 41 bytes).
 
 Encode/decode via raw `memcpy`. Dedup: small hash ring (`SeenFilter`), not a true Bloom filter.
 
@@ -376,7 +378,7 @@ Encode/decode via raw `memcpy`. Dedup: small hash ring (`SeenFilter`), not a tru
 Proximity cue: LED/buzzer when victims nearby and RSSI above threshold; forces SOS LoRa TX.
 
 ### 7.6 Gateway → backend JSON
-Posted to `SERVER_URL` (must be LAN IP of backend host — **never `localhost` on ESP32**) with header `X-Gateway-Key`. Body includes `gatewayId`, gateway coords, `nodeId`, `seq`, `msgType`, GPS, BLE fields, hopCount, uptime, `loraRssi`, `loraSnr`, `disasterType` (code; the backend turns it into `"earthquake"`/`"flood"`/`"landslide"` or `null`).
+Posted to `SERVER_URL` (must be LAN IP of backend host — **never `localhost` on ESP32**) with header `X-Gateway-Key`. Body includes `gatewayId`, gateway coords, `nodeId`, `seq`, `msgType`, GPS, BLE fields, hopCount, uptime, `loraRssi`, `loraSnr`, `relayerId` (hex, only when a pod relayed it), `disasterType` (code; the backend turns it into `"earthquake"`/`"flood"`/`"landslide"` or `null`).
 
 Also always prints `JSON:{...}` on Serial (115200) for USB debugging. Serial cmds `s`/`t` can inject simulated SOS/telemetry on gateway; pods have similar test cmds.
 

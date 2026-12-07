@@ -16,11 +16,19 @@ export function relayHops(pod) {
 }
 
 /**
- * The packet carries no relayer field. For a single-hop relay with exactly one
- * other live pod on the same gateway, that pod must have been the relayer.
+ * The pod that last re-broadcast the packet. Pods on current firmware stamp
+ * their ID into the packet when relaying (pod.relayerId from the gateway), so
+ * that is reported fact. Packets relayed by older firmware carry no relayer;
+ * then, for a single-hop relay with exactly one other live pod on the same
+ * gateway, that pod must have been the relayer (inferred: true).
  */
-export function inferRelayer(pod, livePods) {
-  if (relayHops(pod) !== 1) return null;
+export function findRelayer(pod, livePods) {
+  const hops = relayHops(pod);
+  if (!hops) return null;
+  if (typeof pod.relayerId === "string" && pod.relayerId) {
+    return { nodeId: pod.relayerId, inferred: false };
+  }
+  if (hops !== 1) return null;
   const others = (livePods || []).filter(
     (other) => other && other.nodeId !== pod.nodeId && other.gatewayId === pod.gatewayId,
   );
@@ -80,7 +88,7 @@ export function updateMeshLog(prevState, pods, nowMs) {
     msgType: pod.msgType,
     hops: relayHops(pod),
     hopCount: pod.hopCount,
-    relayer: inferRelayer(pod, list),
+    relayer: findRelayer(pod, list),
     loraRssi: pod.loraRssi,
     loraSnr: pod.loraSnr,
     receivedAt: pod.receivedAt,
@@ -94,8 +102,9 @@ export function updateMeshLog(prevState, pods, nowMs) {
   };
 }
 
-/** "Pod A" for a nodeId, "Pod ?" when it has no letter yet. */
+/** "Pod A" for a nodeId; the raw nodeId (or "Pod ?") when it has no letter yet. */
 export function podLabel(state, nodeId) {
   const letter = state?.letters?.[nodeId];
-  return letter ? `Pod ${letter}` : "Pod ?";
+  if (letter) return `Pod ${letter}`;
+  return nodeId ? `Pod ${nodeId}` : "Pod ?";
 }

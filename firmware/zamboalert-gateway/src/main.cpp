@@ -417,6 +417,10 @@ void sanitizeVictimId(const char* raw, char* out, size_t outLen) {
     out[n] = 0;
 }
 
+bool hasRelayer(const MeshPacket& pkt) {
+    return pkt.relayerId != ZA_RELAYER_NONE && pkt.relayerId != ZA_RELAYER_UNKNOWN;
+}
+
 // Builds the JSON body shared by both HTTP and MQTT forwarding.
 void buildJson(const MeshPacket& pkt, int rssi, float snr, char* out, size_t outLen) {
     char victimId[9];
@@ -435,6 +439,15 @@ void buildJson(const MeshPacket& pkt, int rssi, float snr, char* out, size_t out
         pkt.gpsFix ? pkt.lng_e6 / 1e6 : 0.0,
         pkt.sats, pkt.bleVictims, pkt.nearestRssi, victimId, pkt.victimStatus,
         pkt.hopCount, pkt.uptimeSec, rssi, snr, pkt.disasterType);
+
+    // relayerId only when a pod actually reported relaying it: left out for the
+    // origin's own transmission and for 37-byte packets from old firmware.
+    if (hasRelayer(pkt)) {
+        size_t len = strlen(out);
+        if (len > 0 && len + 24 < outLen) {
+            snprintf(out + len - 1, outLen - (len - 1), ",\"relayerId\":\"%08X\"}", pkt.relayerId);
+        }
+    }
 }
 
 void processPacket(const uint8_t* data, int len, int rssi, float snr) {
@@ -476,6 +489,11 @@ void processPacket(const uint8_t* data, int len, int rssi, float snr) {
     Serial.print("Victims nearby: "); Serial.print(pkt.bleVictims);
     Serial.print("  Nearest RSSI: "); Serial.println(pkt.nearestRssi);
     Serial.print("Hops left: "); Serial.print(pkt.hopCount);
+    if (hasRelayer(pkt)) {
+        Serial.printf("  Relayed by: %08X", pkt.relayerId);
+    } else if (pkt.relayerId == ZA_RELAYER_UNKNOWN && pkt.hopCount < 4) { // 4 = pod MESH_TTL
+        Serial.print("  Relayed by: ? (old pod firmware)");
+    }
     Serial.print("  LoRa RSSI: "); Serial.print(rssi);
     Serial.print(" ["); Serial.print(rssiQuality(rssi)); Serial.println("]");
 
@@ -645,6 +663,7 @@ void triggerTestPacket(char ch) {
         testPkt.hopCount = 4;
         testPkt.uptimeSec = millis() / 1000;
         testPkt.disasterType = ZA_DISASTER_UNKNOWN;
+        testPkt.relayerId = ZA_RELAYER_NONE;
         processPacket((const uint8_t*)&testPkt, sizeof(MeshPacket), -65, 8.5);
     } else if (ch == 's' || ch == 'S') {
         Serial.println("[TEST] Generating simulated SOS to test HTTP / Dashboard...");
@@ -664,6 +683,7 @@ void triggerTestPacket(char ch) {
         testPkt.hopCount = 4;
         testPkt.uptimeSec = millis() / 1000;
         testPkt.disasterType = ZA_DISASTER_FLOOD;
+        testPkt.relayerId = ZA_RELAYER_NONE;
         processPacket((const uint8_t*)&testPkt, sizeof(MeshPacket), -55, 9.0);
     }
 }

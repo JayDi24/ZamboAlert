@@ -9,7 +9,7 @@
 // payloads. Implementing real protobuf on an ESP32 means adding the
 // nanopb library and a .proto schema compiled to C, which is a project
 // task in its own right. This header is a pragmatic stand-in: a packed
-// C struct that is compact (37 bytes, same ballpark as the spec's
+// C struct that is compact (41 bytes, same ballpark as the spec's
 // target), deterministic, and easy to decode on the gateway/server
 // side. Swapping it for real protobuf later only touches encodePacket()
 // / decodePacket() below - nothing else in pod.cpp or gateway.cpp needs
@@ -54,10 +54,22 @@ struct MeshPacket {
     uint8_t  hopCount;      // relay TTL - decremented each hop, dropped at 0
     uint32_t uptimeSec;
     uint8_t  disasterType;  // ZA_DISASTER_* of the NEAREST victim beacon (0 = unknown / none)
+    // ---- appended in v2 (41 bytes); everything above is the 37-byte v1 core ----
+    uint32_t relayerId;     // nodeId of the pod that last re-broadcast this packet:
+                            //   ZA_RELAYER_NONE    = origin pod's own transmission (no relay yet)
+                            //   ZA_RELAYER_UNKNOWN = received as a 37-byte v1 packet (old firmware)
 };
 #pragma pack(pop)
 
-static_assert(sizeof(MeshPacket) == 37, "MeshPacket layout changed size unexpectedly");
+#define ZA_RELAYER_NONE    0x00000000UL
+#define ZA_RELAYER_UNKNOWN 0xFFFFFFFFUL
+
+// Size of the v1 packet (no relayerId). Old pods send exactly this much, and
+// read only this much of a longer packet, so v1 and v2 pods still relay each
+// other's packets. Also the packet part of the 41-byte BLE frame.
+#define ZA_PACKET_V1_SIZE 37
+
+static_assert(sizeof(MeshPacket) == 41, "MeshPacket layout changed size unexpectedly");
 
 // LoRa's LoRa.write() sends raw bytes, so encode/decode is just a memcpy.
 // Centralized here so both firmwares agree on the wire format.
@@ -67,9 +79,15 @@ inline void encodePacket(const MeshPacket& pkt, uint8_t* outBuf) {
 
 // Returns false if the buffer is too short or the magic byte doesn't match
 // (garbage / a foreign LoRa transmission on the same frequency).
+// A 37-byte v1 packet decodes with relayerId = ZA_RELAYER_UNKNOWN.
 inline bool decodePacket(const uint8_t* buf, int len, MeshPacket& out) {
-    if (len < (int)sizeof(MeshPacket)) return false;
-    memcpy(&out, buf, sizeof(MeshPacket));
+    if (len < ZA_PACKET_V1_SIZE) return false;
+    if (len >= (int)sizeof(MeshPacket)) {
+        memcpy(&out, buf, sizeof(MeshPacket));
+    } else {
+        memcpy(&out, buf, ZA_PACKET_V1_SIZE);
+        out.relayerId = ZA_RELAYER_UNKNOWN;
+    }
     return out.magic == ZA_MAGIC;
 }
 

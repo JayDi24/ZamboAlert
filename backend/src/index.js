@@ -539,7 +539,11 @@ function ingestTelemetryPacket(rawBody) {
     validNumber(body.loraSnr, -50, 50) &&
     // Optional: older gateways do not send it.
     (body.disasterType === undefined ||
-      (Number.isInteger(body.disasterType) && body.disasterType >= 0 && body.disasterType <= 255));
+      (Number.isInteger(body.disasterType) && body.disasterType >= 0 && body.disasterType <= 255)) &&
+    // Optional: the pod that last re-broadcast the packet. Absent when the packet
+    // came straight from its origin pod, or from a gateway/pod on older firmware.
+    (body.relayerId === undefined ||
+      (typeof body.relayerId === 'string' && /^[0-9A-Fa-f]{1,8}$/.test(body.relayerId)));
 
   if (!valid) return null;
 
@@ -554,6 +558,7 @@ function ingestTelemetryPacket(rawBody) {
     uptime: body.uptime, loraRssi: body.loraRssi, loraSnr: body.loraSnr,
     // SOS button the nearest phone pressed (from its BLE beacon); null if unknown.
     disasterType: POD_DISASTER_TYPES[body.disasterType] || null,
+    relayerId: body.relayerId === undefined ? null : body.relayerId.toUpperCase(),
     receivedAt,
   };
   const idx = podTelemetry.findIndex(p => p.nodeId === nodeId);
