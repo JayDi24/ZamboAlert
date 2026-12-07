@@ -14,6 +14,7 @@ import Card from '../../components/Card';
 import SosStatusBanner from '../../components/SosStatusBanner';
 import { useAppState, SosPhotoStatus } from '../../context/AppStateContext';
 import { prepareSosPhoto } from '../../services/sosPhotoResize';
+import { gpsStatusLabel } from '../../services/phoneLocation';
 
 // ─── Types ──────────────────────────────────────────────────────────────────
 type Disaster = {
@@ -77,7 +78,7 @@ const PHOTO_STATUS_TEXT: Record<SosPhotoStatus, string> = {
 export default function SOSScreen({ navigation }: any) {
   const {
     sosActive, disasterType,
-    bluetoothOn, gpsLocked,
+    bluetoothOn, gpsLocked, gpsStatus,
     startBeacon, stopBeacon, attachSosPhoto,
     sosServerStatus, sosRescuerName, dismissSosStatus,
     sosPhotoStatus, sosPhotoUri,
@@ -254,7 +255,7 @@ export default function SOSScreen({ navigation }: any) {
         <Card style={styles.statusCard}>
           <Text style={[typography.eyebrow, { marginBottom: 10 }]}>Device status</Text>
           <StatusRow icon="bluetooth"     label="Bluetooth"     value={bluetoothOn ? 'On' : 'Off'} ok={bluetoothOn} />
-          <StatusRow icon="navigate"      label="GPS lock"      value={gpsLocked ? 'Locked' : 'Searching…'} ok={gpsLocked} />
+          <StatusRow icon="navigate"      label="GPS lock"      value={gpsStatusLabel(gpsStatus)} ok={gpsLocked} />
           <StatusRow icon="radio-outline" label="SOS beacon" value={sosActive ? 'Broadcasting' : 'Standby'} ok={sosActive} isLast />
         </Card>
       </ScrollView>

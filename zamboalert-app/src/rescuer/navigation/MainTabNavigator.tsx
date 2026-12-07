@@ -376,7 +376,10 @@ export function MainTabNavigator() {
     };
   });
 
-  // 3. Direct Citizen SOS beacons heard over Bluetooth (works 100% offline)
+  // 3. Direct Citizen SOS beacons heard over Bluetooth (works 100% offline).
+  // The beacon carries no GPS, but this phone can only hear it within Bluetooth
+  // range: pin it at the rescuer's own position, marked approximate, so an
+  // offline SOS still shows on the map (same rule as a nearby pod with no fix).
   const bleDirectSosVictims = directVictims.map((v) => ({
     id: `BLE-${v.id}`,
     label: `${v.name || "Citizen"} (${v.disasterType ? v.disasterType.toUpperCase() : "EMERGENCY"})`,
@@ -392,10 +395,11 @@ export function MainTabNavigator() {
     situation: "trapped",
     lastPing: "heard by your phone",
     disasterType: v.disasterType || "",
-    lat: null,
-    lng: null,
-    hasLocation: false,
+    lat: rescuerCoords ? rescuerCoords.lat : null,
+    lng: rescuerCoords ? rescuerCoords.lng : null,
+    hasLocation: rescuerCoords !== null,
     hasGpsFix: false,
+    approxNote: "heard over Bluetooth near you",
     isLive: true,
   }));
 
@@ -422,6 +426,11 @@ export function MainTabNavigator() {
       liveSosVictims.push({ ...direct });
       continue;
     }
+    if (!same.hasLocation && direct.hasLocation) {
+      Object.assign(same, {
+        lat: direct.lat, lng: direct.lng, hasLocation: true, hasGpsFix: false, approxNote: direct.approxNote,
+      });
+    }
     Object.assign(same, {
       signalStrength: direct.signalStrength,
       signalSource: direct.signalSource,
@@ -446,9 +455,11 @@ export function MainTabNavigator() {
       } else {
         setSelectedFloor("G");
       }
-      // A beacon heard only over Bluetooth has no GPS, so it cannot appear on
-      // the map; the radar tab shows its signal guide instead.
-      setTab(victim.isLive && !victim.hasLocation ? "radar" : "map");
+      // A beacon heard only over Bluetooth has no GPS: its pin (if any) is just
+      // the rescuer's own position, so the radar tab's signal guide is more
+      // useful for finding it.
+      const onlyNearby = victim.signalSource === "direct" && !victim.hasGpsFix;
+      setTab(victim.isLive && (!victim.hasLocation || onlyNearby) ? "radar" : "map");
     }
   };
 

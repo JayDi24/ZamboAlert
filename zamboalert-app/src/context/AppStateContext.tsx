@@ -1,6 +1,6 @@
 // src/context/AppStateContext.tsx
 import React, { createContext, useContext, useEffect, useRef, useState, ReactNode } from 'react';
-import { Alert, PermissionsAndroid, Platform } from 'react-native';
+import { Alert, AppState, PermissionsAndroid, Platform } from 'react-native';
 import * as Location from 'expo-location';
 const BLEAdvertiser = require('react-native-ble-advertiser') as typeof import('react-native-ble-advertiser');
 
@@ -11,6 +11,7 @@ import { putSosPhoto, PhotoUploadOutcome, SosPhoto } from '../services/sosPhotoU
 import { fetchWithTimeout } from '../services/fetchWithTimeout';
 import { loadJson, removeJson, saveJson } from '../services/localStore';
 import { parseSavedSos, SAVED_SOS_KEY, SavedSos } from '../services/savedSos';
+import { GpsStatus, LAST_KNOWN_MAX_AGE_MS, quickFix } from '../services/phoneLocation';
 import {
   SOS_COMPANY_ID,
   beaconNameForUser,
@@ -34,6 +35,12 @@ const SOS_STATUS_POLL_MS = 15_000;
 
 // A beacon start that neither succeeds nor fails within this time counts as failed.
 const BLE_START_TIMEOUT_MS = 5_000;
+
+// The SOS waits at most this long for a fresh GPS fix before it is sent with the
+// last known position (or none); a later heartbeat adds the location.
+const SOS_FIX_TIMEOUT_MS = 8_000;
+// With no fix after this long, the GPS row says "No fix" instead of "Searching…".
+const GPS_SEARCH_GIVE_UP_MS = 60_000;
 
 function withTimeout<T>(promise: Promise<T>, ms: number): Promise<T> {
   return new Promise<T>((resolve, reject) => {
@@ -101,6 +108,8 @@ type AppStateContextType = {
   disasterType: DisasterType;
   bluetoothOn: boolean;
   gpsLocked: boolean;
+  /** Why the phone has or has no GPS position (for the status rows). */
+  gpsStatus: GpsStatus;
   coords: Coords | null;
   log: LogEntry[];
   /** Server-side state of the current/last SOS; null when none is known. */
@@ -152,7 +161,8 @@ export function AppStateProvider({ children }: { children: ReactNode }) {
   const [sosActive, setSosActive]       = useState(false);
   const [disasterType, setDisasterType] = useState<DisasterType>(null);
   const [bluetoothOn, setBluetoothOn]   = useState(false);
-  const [gpsLocked, setGpsLocked]       = useState(false);
+  const [gpsStatus, setGpsStatus]       = useState<GpsStatus>('searching');
+  const gpsLocked = gpsStatus === 'locked';
   const [coords, setCoords]             = useState<Coords | null>(null);
   const [sosServerStatus, setSosServerStatus] = useState<SosServerStatus | null>(null);
   const [sosRescuerName, setSosRescuerName]   = useState<string | null>(null);
@@ -170,6 +180,8 @@ export function AppStateProvider({ children }: { children: ReactNode }) {
   const heartbeatInFlightRef = useRef(false);
   const heartbeatFailedRef   = useRef(false);
   const lastSendOkAtRef      = useRef(0);
+  // Whether the last SOS send that reached the server carried a location.
+  const lastSentHadLocationRef = useRef(false);
   // Kept on the phone while the SOS is on, so an app restart resumes it.
   const sosTypeRef           = useRef<string | null>(null);
   const sosStartedAtRef      = useRef(0);
@@ -215,39 +227,77 @@ export function AppStateProvider({ children }: { children: ReactNode }) {
     };
   }, [session?.token]);
 
+  /** Store a position; only a fresh fix (not the OS cache) counts as a GPS lock. */
+  function applyFix(next: Coords, fresh: boolean) {
+    coordsRef.current = next;
+    setCoords(next);
+    if (fresh) setGpsStatus('locked');
+  }
+
   // Keep the position fresh while the app is open (a fix every ~10 s or 10 m),
-  // so the Status screen never shows a position from app start.
+  // so the Status screen never shows a position from app start. Starts again
+  // when the app returns to the foreground, so turning Location on or granting
+  // the permission in Settings takes effect without a restart.
   useEffect(() => {
-    let sub: Location.LocationSubscription | null = null;
+    let watcher: Location.LocationSubscription | null = null;
+    let giveUpTimer: ReturnType<typeof setTimeout> | null = null;
+    let starting = false;
     let cancelled = false;
-    (async () => {
+
+    const start = async () => {
+      if (watcher || starting || cancelled) return;
+      starting = true;
       try {
         const { status } = await Location.requestForegroundPermissionsAsync();
-        if (status !== 'granted' || cancelled) return;
-        const first = await Location.getCurrentPositionAsync({});
         if (cancelled) return;
-        setCoords(toCoords(first));
-        setGpsLocked(true);
-        const watcher = await Location.watchPositionAsync(
+        if (status !== 'granted') {
+          setGpsStatus('denied');
+          return;
+        }
+        if (!(await Location.hasServicesEnabledAsync())) {
+          if (!cancelled) setGpsStatus('off');
+          return;
+        }
+        if (cancelled) return;
+        setGpsStatus((s) => (s === 'locked' ? s : 'searching'));
+        // The OS cache gives a position at once while the first fix comes in.
+        const cached = await Location.getLastKnownPositionAsync({ maxAge: LAST_KNOWN_MAX_AGE_MS })
+          .catch(() => null);
+        if (!cancelled && cached && !coordsRef.current) applyFix(toCoords(cached), false);
+        let gotFix = false;
+        if (giveUpTimer) clearTimeout(giveUpTimer);
+        giveUpTimer = setTimeout(() => {
+          if (!gotFix && !cancelled) setGpsStatus('unavailable');
+        }, GPS_SEARCH_GIVE_UP_MS);
+        const sub = await Location.watchPositionAsync(
           {
             accuracy: Location.Accuracy.Balanced,
             timeInterval: 10000,
             distanceInterval: 10,
           },
           (pos) => {
-            setCoords(toCoords(pos));
-            setGpsLocked(true);
+            gotFix = true;
+            applyFix(toCoords(pos), true);
           },
         );
-        if (cancelled) watcher.remove();
-        else sub = watcher;
+        if (cancelled) sub.remove();
+        else watcher = sub;
       } catch (e) {
-        if (!cancelled && !coordsRef.current) setGpsLocked(false);
+        if (!cancelled) setGpsStatus((s) => (s === 'locked' ? s : 'unavailable'));
+      } finally {
+        starting = false;
       }
-    })();
+    };
+
+    void start();
+    const appStateSub = AppState.addEventListener('change', (state) => {
+      if (state === 'active') void start();
+    });
     return () => {
       cancelled = true;
-      sub?.remove();
+      appStateSub.remove();
+      if (giveUpTimer) clearTimeout(giveUpTimer);
+      watcher?.remove();
     };
   }, []);
 
@@ -255,21 +305,33 @@ export function AppStateProvider({ children }: { children: ReactNode }) {
     setLog((prev) => [{ id: String(Date.now()), type, message, time: nowLabel() }, ...prev]);
   }
 
+  /**
+   * Position for an SOS send. Never waits more than SOS_FIX_TIMEOUT_MS for a
+   * fresh fix: then it uses the OS's last known position or the app's previous
+   * fix, so a phone indoors still sends its SOS right away.
+   */
   async function refreshCoords(): Promise<Coords | null> {
     try {
       const { status } = await Location.requestForegroundPermissionsAsync();
-      if (status !== 'granted') return coordsRef.current;
-      const pos = await Location.getCurrentPositionAsync({
-        accuracy: Location.Accuracy.High,
-      });
-      const next = toCoords(pos);
-      coordsRef.current = next;
-      setCoords(next);
-      setGpsLocked(true);
-      return next;
+      if (status !== 'granted') {
+        setGpsStatus('denied');
+        return coordsRef.current;
+      }
     } catch {
       return coordsRef.current;
     }
+    const { fix, source } = await quickFix<Coords>({
+      current: async () => toCoords(await Location.getCurrentPositionAsync({
+        accuracy: Location.Accuracy.High,
+      })),
+      lastKnown: async () => {
+        const pos = await Location.getLastKnownPositionAsync();
+        return pos ? toCoords(pos) : null;
+      },
+      previous: coordsRef.current,
+    }, SOS_FIX_TIMEOUT_MS);
+    if (fix && fix !== coordsRef.current) applyFix(fix, source === 'current');
+    return fix;
   }
 
   // ─── Server credentials + status polling ──────────────────────────────────
@@ -545,6 +607,7 @@ export function AppStateProvider({ children }: { children: ReactNode }) {
     }
     heartbeatFailedRef.current = false;
     lastSendOkAtRef.current = Date.now();
+    lastSentHadLocationRef.current = position !== null;
   }
 
   /** POST /api/sos — creates the server SOS (best effort; BLE does not depend on it). */
@@ -705,7 +768,10 @@ export function AppStateProvider({ children }: { children: ReactNode }) {
       // Skip if the previous heartbeat is still in flight.
       if (heartbeatInFlightRef.current) return;
       const onServer = !!sosIdRef.current && !!sosOwnerKeyRef.current && !heartbeatFailedRef.current;
-      if (onServer && Date.now() - lastSendOkAtRef.current < SOS_HEARTBEAT_MS - 1000) return;
+      // An SOS that reached the server without a location is updated as soon
+      // as the phone has one, so its pin appears on the maps within ~15 s.
+      const locationToSend = onServer && !lastSentHadLocationRef.current && coordsRef.current !== null;
+      if (onServer && !locationToSend && Date.now() - lastSendOkAtRef.current < SOS_HEARTBEAT_MS - 1000) return;
       heartbeatInFlightRef.current = true;
       try {
         const position = await refreshCoords();
@@ -762,22 +828,26 @@ export function AppStateProvider({ children }: { children: ReactNode }) {
     }
     persistSos();
 
-    // 2. HTTP upload — works on Expo Go and native builds (no BLE required)
+    // 2. HTTP upload — works on Expo Go and native builds (no BLE required).
+    // Runs alongside the BLE start below: waiting for a GPS fix must never hold
+    // up the Bluetooth beacon, which is the only path when there is no internet.
     const generation = sosGenerationRef.current;
-    const position = await refreshCoords();
-    // Stopped while waiting for GPS — don't post or start the heartbeat.
-    if (sosGenerationRef.current !== generation) return;
-    const resumedId = sosIdRef.current;
-    const resumedKey = sosOwnerKeyRef.current;
-    if (resumedId && resumedKey) {
-      // Same server SOS as before the restart: refresh it instead of creating one.
-      startStatusPolling(generation);
-      void putSosHeartbeat(type, position, generation, resumedId, resumedKey);
-    } else {
-      void postCitizenSos(type, position, generation);
-    }
-    // Keep the server-side SOS alive while the beacon is on.
-    startHeartbeat(type);
+    void (async () => {
+      const position = await refreshCoords();
+      // Stopped while waiting for GPS — don't post or start the heartbeat.
+      if (sosGenerationRef.current !== generation) return;
+      const resumedId = sosIdRef.current;
+      const resumedKey = sosOwnerKeyRef.current;
+      if (resumedId && resumedKey) {
+        // Same server SOS as before the restart: refresh it instead of creating one.
+        startStatusPolling(generation);
+        void putSosHeartbeat(type, position, generation, resumedId, resumedKey);
+      } else {
+        void postCitizenSos(type, position, generation);
+      }
+      // Keep the server-side SOS alive while the beacon is on.
+      startHeartbeat(type);
+    })();
 
     // 3. BLE broadcast — best-effort secondary channel for offline mesh
     try {
@@ -902,7 +972,7 @@ export function AppStateProvider({ children }: { children: ReactNode }) {
   return (
     <AppStateContext.Provider
       value={{
-        sosActive, disasterType, bluetoothOn, gpsLocked, coords, log,
+        sosActive, disasterType, bluetoothOn, gpsLocked, gpsStatus, coords, log,
         sosServerStatus, sosRescuerName, sosPhotoStatus, sosPhotoUri,
         startBeacon, stopBeacon, attachSosPhoto, dismissSosStatus,
       }}

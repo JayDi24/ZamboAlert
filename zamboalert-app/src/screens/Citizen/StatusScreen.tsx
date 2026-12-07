@@ -9,6 +9,7 @@ import Card from '../../components/Card';
 import StatusDot from '../../components/StatusDot';
 import SosStatusBanner from '../../components/SosStatusBanner';
 import { useAppState } from '../../context/AppStateContext';
+import { gpsStatusLabel } from '../../services/phoneLocation';
 
 const STALE_AFTER_MS = 2 * 60 * 1000;
 
@@ -23,7 +24,7 @@ function ageLabel(ms: number): string {
 
 export default function StatusScreen({ navigation }: any) {
   const {
-    sosActive, coords, gpsLocked,
+    sosActive, coords, gpsLocked, gpsStatus,
     sosServerStatus, sosRescuerName, dismissSosStatus,
   } = useAppState();
 
@@ -68,7 +69,9 @@ export default function StatusScreen({ navigation }: any) {
           <View style={styles.coordsBox}>
             <Ionicons name="location-outline" size={18} color={colors.textSecondary} />
             <Text style={typography.body}>
-              {coords ? `${coords.lat.toFixed(5)}, ${coords.lng.toFixed(5)}` : 'No GPS fix yet'}
+              {coords
+                ? `${coords.lat.toFixed(5)}, ${coords.lng.toFixed(5)}`
+                : gpsStatus === 'searching' ? 'No GPS fix yet' : gpsStatusLabel(gpsStatus)}
             </Text>
           </View>
 

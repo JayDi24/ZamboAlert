@@ -343,7 +343,7 @@ const LEAFLET_HTML = `
           var color = getSituationColor(v.situation);
           var borderStyle = v.isSelected ? 'border: 3.5px solid #000000; scale: 1.25;' : 'border: 2px solid #ffffff;';
           var locationNote = v.isLive
-            ? (v.hasGpsFix ? '<br>Location: GPS fix' : '<br>Location: approximate — pod has no GPS fix')
+            ? (v.hasGpsFix ? '<br>Location: GPS fix' : '<br>Location: approximate — ' + (v.approxNote || 'pod has no GPS fix'))
             : '';
           
           var disasterEmoji = getDisasterEmoji(v.disasterType);
@@ -499,6 +499,7 @@ export function MapView({
         disasterType: v.disasterType,
         isLive: Boolean(v.isLive),
         hasGpsFix: Boolean(v.hasGpsFix),
+        approxNote: typeof v.approxNote === "string" ? v.approxNote : null,
       };
     });
 
