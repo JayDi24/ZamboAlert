@@ -27,6 +27,7 @@ import {
 } from "./loraRange";
 import { DRIFT_THRESHOLD_M, useSteadyPodPositions } from "./podDriftFilter";
 import { MapPlaceSearch } from "./MapPlaceSearch";
+import { offlineMapStyle, styleHasGlyphs } from "./offlineMapStyle";
 
 // Rescuer GPS older than this is drawn greyed out as possibly stale.
 const RESCUER_LOCATION_STALE_SEC = 120;
@@ -661,6 +662,9 @@ export function TacticalMap({
   // steadied positions so indoor GPS wobble doesn't make pods wander.
   const pods = useSteadyPodPositions(rawPods);
   const [is3D, setIs3D] = useState(true);
+  // True when the street style could not be downloaded and the built-in
+  // offline grid is shown instead (laptop backend with no internet).
+  const [offlineMap, setOfflineMap] = useState(false);
   const [pitchAngle, setPitchAngle] = useState(58);
   const [showDetectionWeb, setShowDetectionWeb] = useState(false);
   // Closed by default on smaller screens so it does not cover the map.
@@ -821,7 +825,8 @@ export function TacticalMap({
       });
     }
 
-    if (!map.getLayer("radar-labels")) {
+    // The offline style has no glyphs, so it cannot draw these labels.
+    if (!map.getLayer("radar-labels") && styleHasGlyphs(map)) {
       map.addLayer({
         id: "radar-labels",
         type: "symbol",
@@ -940,9 +945,15 @@ export function TacticalMap({
     const initialPitch = is3D ? 58 : 0;
     const initialBearing = is3D ? -22 : 0;
 
+    // No internet: the street style cannot be downloaded, so start on the
+    // built-in grid style. If the browser thinks it is online but the style
+    // still fails or hangs, switch to the grid as well.
+    const startOffline = typeof navigator !== "undefined" && navigator.onLine === false;
+    if (startOffline) setOfflineMap(true);
+
     const map = new mapboxgl.Map({
       container: mapContainerRef.current,
-      style: "mapbox://styles/mapbox/streets-v12",
+      style: startOffline ? offlineMapStyle() : "mapbox://styles/mapbox/streets-v12",
       center: [122.0790, 6.9214],
       zoom: 15.3,
       pitch: initialPitch,
@@ -962,11 +973,25 @@ export function TacticalMap({
       setup3DLayers(map);
     });
 
+    let switchedOffline = startOffline;
+    const switchToOffline = () => {
+      if (switchedOffline || map.isStyleLoaded()) return;
+      switchedOffline = true;
+      setOfflineMap(true);
+      map.setStyle(offlineMapStyle());
+    };
+    // Errors before the first style load are the style download failing;
+    // later ones (a missing tile) are left to Mapbox.
+    map.on("error", switchToOffline);
+    const styleTimer = setTimeout(switchToOffline, 10000);
+    map.once("style.load", () => clearTimeout(styleTimer));
+
     // Keep the canvas aligned when the container resizes (e.g. sidebar collapse/expand)
     const resizeObserver = new ResizeObserver(() => map.resize());
     resizeObserver.observe(mapContainerRef.current);
 
     return () => {
+      clearTimeout(styleTimer);
       resizeObserver.disconnect();
       if (mapRef.current) {
         mapRef.current.remove();
@@ -1603,6 +1628,14 @@ export function TacticalMap({
 
         <div className="order-2 flex flex-wrap items-center gap-2 @min-[900px]:flex-1 @min-[900px]:justify-center">
           {statusSlot}
+          {offlineMap && (
+            <span
+              className="px-3 py-1.5 text-xs font-bold font-mono rounded-xl shadow-md border bg-amber-50/95 text-amber-800 border-amber-300"
+              title="The street map needs internet. Pods, gateways and range rings are drawn on a coordinate grid (lines every 0.005 degrees, about 550 m)."
+            >
+              OFFLINE MAP: GRID ONLY
+            </span>
+          )}
         </div>
 
         <div className="pointer-events-auto order-1 w-full @min-[900px]:order-3 @min-[900px]:w-72 @min-[900px]:shrink-0">
