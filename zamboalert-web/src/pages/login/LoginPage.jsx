@@ -257,7 +257,13 @@ export default function LoginPage() {
           setOtp("");
           setResendTimer(60);
           setView("mfa");
-          showNotificationMsg("A 6-digit code was sent to your email.", "success");
+          // emailSent === false: local backend with no internet; the code is
+          // printed in the backend window instead.
+          if (data.emailSent === false) {
+            showNotificationMsg("No internet: enter the 6-digit code shown in the backend window.", "warning");
+          } else {
+            showNotificationMsg("A 6-digit code was sent to your email.", "success");
+          }
           return;
         }
 

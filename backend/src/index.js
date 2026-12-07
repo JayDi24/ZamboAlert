@@ -231,8 +231,10 @@ function getTransporter() {
 async function sendMail(to, subject, text, html, code = null) {
   // 0. Test mode: capture instead of sending (never contacts a provider)
   if (IS_TEST) {
-    sentMail.push({ to, subject, text, code });
-    return true;
+    // `sentMail.failing` stands in for a provider outage; the code is still
+    // recorded, as the console fallback below would print it.
+    sentMail.push({ to, subject, text, code, failed: Boolean(sentMail.failing) });
+    return !sentMail.failing;
   }
 
   // 1. Resend API (HTTPS — immune to SMTP port blocking)
@@ -1512,14 +1514,20 @@ app.post('/api/auth/login', async (req, res) => {
           twoFaEmailHtml(username, code),
           code
         );
-        if (!emailSent) {
+        // In production nobody can see the code without the email. Outside
+        // production (a laptop backend with no internet) sendMail printed it
+        // in the console, so still ask for it.
+        if (!emailSent && IS_PROD) {
           return res.status(503).json({ error: 'Could not send the 2FA email. Please try again shortly.', message: 'Could not send the 2FA email. Please try again shortly.' });
         }
         return res.json({
-          message: 'Credentials accepted. 2FA verification code sent to your email.',
+          message: emailSent
+            ? 'Credentials accepted. 2FA verification code sent to your email.'
+            : 'Email could not be sent. Use the code printed in the backend window.',
           username: `${user.first_name} ${user.last_name}`.trim(),
           email: user.email,
           requires2fa: true,
+          emailSent,
         });
       }
 
