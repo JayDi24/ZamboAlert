@@ -121,3 +121,44 @@ test('POST /api/settings rejects direct writes to gateway config keys', async ()
     assert.equal(r.status, 400);
   }
 });
+
+test('gateway config check is a heartbeat: dashboard sees the gateway online with its Wi-Fi and version', async () => {
+  const poll = await h.api(
+    'GET',
+    '/api/gateway/config?version=123&gatewayId=GW-abc123&ssid=' + encodeURIComponent('Hall WiFi'),
+    undefined,
+    { 'X-Gateway-Key': GATEWAY_KEY }
+  );
+  assert.equal(poll.status, 200);
+
+  const cfg = await h.api('GET', '/api/settings/gateway-config', undefined, officialAuth);
+  assert.equal(cfg.status, 200);
+  assert.equal(cfg.body.gateway.online, true);
+  assert.equal(cfg.body.gateway.gatewayId, 'GW-abc123');
+  assert.equal(cfg.body.gateway.wifiSsid, 'Hall WiFi');
+  assert.equal(cfg.body.gateway.configVersion, 123);
+  assert.equal(cfg.body.gateway.via, 'wifi');
+  assert.ok(Date.now() - Date.parse(cfg.body.gateway.lastSeenAt) < 5000);
+});
+
+test('gateway heartbeat ignores a malformed gatewayId and a too-long ssid', async () => {
+  const poll = await h.api(
+    'GET',
+    '/api/gateway/config?version=124&gatewayId=' + encodeURIComponent('<script>') + '&ssid=' + 'S'.repeat(40),
+    undefined,
+    { 'X-Gateway-Key': GATEWAY_KEY }
+  );
+  assert.equal(poll.status, 200);
+
+  const cfg = await h.api('GET', '/api/settings/gateway-config', undefined, officialAuth);
+  assert.equal(cfg.body.gateway.gatewayId, 'GW-abc123'); // kept from the last good check
+  assert.equal(cfg.body.gateway.wifiSsid, 'Hall WiFi');
+  assert.equal(cfg.body.gateway.configVersion, 124);
+});
+
+test('a rejected gateway key does not count as the gateway being seen', async () => {
+  const before = await h.api('GET', '/api/settings/gateway-config', undefined, officialAuth);
+  await h.api('GET', '/api/gateway/config?gatewayId=GW-intruder', undefined, { 'X-Gateway-Key': 'wrong-key' });
+  const after = await h.api('GET', '/api/settings/gateway-config', undefined, officialAuth);
+  assert.equal(after.body.gateway.gatewayId, before.body.gateway.gatewayId);
+});

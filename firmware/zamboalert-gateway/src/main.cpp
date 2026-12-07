@@ -109,9 +109,38 @@
 #ifndef HTTP_BACKOFF_MS
 #define HTTP_BACKOFF_MS 10000
 #endif
+// How often an online gateway asks the backend for Wi-Fi settings saved on
+// the dashboard. Each check is one short HTTP request.
 #ifndef CONFIG_SYNC_INTERVAL_MS
-#define CONFIG_SYNC_INTERVAL_MS 60000
+#define CONFIG_SYNC_INTERVAL_MS 15000
 #endif
+// After Save on the setup page: how long to wait for the new Wi-Fi before
+// saying it failed. The hotspot stays open either way until Wi-Fi works.
+#ifndef PORTAL_SAVE_WAIT_MS
+#define PORTAL_SAVE_WAIT_MS 30000
+#endif
+// A hotspot opened with BOOT closes by itself after this long with nobody
+// on it, if the gateway is online.
+#ifndef PORTAL_IDLE_TIMEOUT_MS
+#define PORTAL_IDLE_TIMEOUT_MS 300000
+#endif
+// Wi-Fi down this long (router off, wrong password) reopens the hotspot.
+#ifndef PORTAL_REOPEN_AFTER_MS
+#define PORTAL_REOPEN_AFTER_MS 60000
+#endif
+// While the hotspot is open and offline, how often to look for the saved
+// Wi-Fi. Each look scans every channel and takes the hotspot off the air for
+// a moment, so it is rare here and skipped while a phone is on the hotspot.
+#ifndef PORTAL_STA_RETRY_MS
+#define PORTAL_STA_RETRY_MS 60000
+#endif
+// Password of the ZamboAlert-Gateway-Setup hotspot. Set it in secrets.h.
+#ifndef PORTAL_AP_PASSWORD
+#define PORTAL_AP_PASSWORD "zamboalert-setup"
+#define PORTAL_AP_PASSWORD_IS_DEFAULT 1
+#endif
+static_assert(sizeof(PORTAL_AP_PASSWORD) - 1 >= 8 && sizeof(PORTAL_AP_PASSWORD) - 1 <= 63,
+              "PORTAL_AP_PASSWORD must be 8 to 63 characters (WPA2)");
 
 String gatewayId;
 unsigned long rxCount = 0;
@@ -129,7 +158,15 @@ String cfgWifiPassword;
 DNSServer dnsServer;
 WebServer portalServer(80);
 bool portalActive = false;
-unsigned long portalStopAt = 0;
+bool portalManual = false;        // opened with BOOT: stays open while online
+bool portalHandlersSet = false;   // WebServer::on() adds a handler per call
+unsigned long portalStartedAt = 0;
+unsigned long portalSavedAt = 0;  // 0 = Save not pressed since the portal opened
+bool wifiWasConnected = false;
+unsigned long wifiLostAt = 0;     // 0 = never connected since boot
+// Wi-Fi was set on the gateway itself (setup page or SET_WIFI without a
+// version): the next dashboard config it sees is older than that choice.
+bool localWifiOverride = false;
 String cfgServerUrl;
 uint64_t cfgVersion = 0;
 String serialLineBuf;
@@ -141,6 +178,15 @@ SeenFilter seenFilter;
 // HTTP backoff state (set after a failure with code <= 0).
 bool httpBackoffActive = false;
 unsigned long httpBackoffStart = 0;
+
+// Ends the backoff once its time is up. Checked on every HTTP use, so a quiet
+// mesh (no packets) no longer leaves the config check paused for good.
+bool httpBackoffOver() {
+    if (httpBackoffActive && millis() - httpBackoffStart >= HTTP_BACKOFF_MS) {
+        httpBackoffActive = false;
+    }
+    return !httpBackoffActive;
+}
 
 WiFiClient wifiClient;
 PubSubClient mqttClient(wifiClient);
@@ -194,6 +240,7 @@ void loadGatewayConfig() {
     cfgWifiPassword = prefs.getString("pass", WIFI_PASSWORD);
     cfgServerUrl = prefs.getString("url", SERVER_URL);
     cfgVersion = prefs.getULong64("ver", 0);
+    localWifiOverride = prefs.getBool("local", false);
     prefs.end();
 
     if (cfgWifiSsid.length() == 0) cfgWifiSsid = WIFI_SSID;
@@ -224,7 +271,23 @@ void applyGatewayConfig(const String& ssid, const String& pass, const String& ur
         WiFi.disconnect();
         delay(100);
         WiFi.begin(cfgWifiSsid.c_str(), cfgWifiPassword.c_str());
+        lastWifiAttempt = millis();
     }
+}
+
+void setLocalWifiOverride(bool on) {
+    localWifiOverride = on;
+    prefs.begin("zambo_gw", false);
+    prefs.putBool("local", on);
+    prefs.end();
+}
+
+// Records the dashboard's config version without switching Wi-Fi to it.
+void adoptConfigVersion(uint64_t ver) {
+    cfgVersion = ver;
+    prefs.begin("zambo_gw", false);
+    prefs.putULong64("ver", ver);
+    prefs.end();
 }
 
 bool beginHttpClient(HTTPClient& http, WiFiClientSecure& secureClient, const String& url) {
@@ -237,18 +300,38 @@ bool beginHttpClient(HTTPClient& http, WiFiClientSecure& secureClient, const Str
     return http.begin(url);
 }
 
+String urlEncode(const String& s) {
+    static const char* hex = "0123456789ABCDEF";
+    String out;
+    out.reserve(s.length() * 3);
+    for (size_t i = 0; i < s.length(); i++) {
+        uint8_t c = (uint8_t)s[i];
+        if (isalnum(c) || c == '-' || c == '_' || c == '.' || c == '~') {
+            out += (char)c;
+        } else {
+            out += '%';
+            out += hex[c >> 4];
+            out += hex[c & 0x0F];
+        }
+    }
+    return out;
+}
+
 String buildConfigUrl(const String& serverUrl, uint64_t ver) {
     int schemeIdx = serverUrl.indexOf("://");
     int pathIdx = schemeIdx >= 0 ? serverUrl.indexOf('/', schemeIdx + 3) : serverUrl.indexOf('/');
     String origin = pathIdx >= 0 ? serverUrl.substring(0, pathIdx) : serverUrl;
     char verBuf[24];
     snprintf(verBuf, sizeof(verBuf), "%llu", (unsigned long long)ver);
-    return origin + "/api/gateway/config?version=" + String(verBuf);
+    // gatewayId and ssid let the dashboard show which gateway is online and on
+    // which Wi-Fi; this check runs every 15 s, so it is also the heartbeat.
+    return origin + "/api/gateway/config?version=" + String(verBuf) +
+           "&gatewayId=" + urlEncode(gatewayId) + "&ssid=" + urlEncode(WiFi.SSID());
 }
 
 void pollGatewayConfig() {
 #if FORWARD_VIA_HTTP
-    if (WiFi.status() != WL_CONNECTED || httpBackoffActive) return;
+    if (WiFi.status() != WL_CONNECTED || !httpBackoffOver()) return;
     unsigned long now = millis();
     if (now - lastConfigSync < CONFIG_SYNC_INTERVAL_MS) return;
     lastConfigSync = now;
@@ -269,10 +352,20 @@ void pollGatewayConfig() {
             const char* url = doc["serverUrl"] | "";
             uint64_t ver = doc["version"] | 0ULL;
             if (strlen(ssid) > 0 && ver > cfgVersion) {
-                String nextUrl = strlen(url) > 0 ? String(url) : cfgServerUrl;
-                applyGatewayConfig(String(ssid), String(pass), nextUrl, ver);
+                if (localWifiOverride) {
+                    // Saved on the dashboard before Wi-Fi was set here: older
+                    // than what the person at the gateway just chose.
+                    Serial.printf("[Config] Kept Wi-Fi '%s' set on the gateway; dashboard config v%llu ('%s') is older.\n",
+                                  cfgWifiSsid.c_str(), (unsigned long long)ver, ssid);
+                    adoptConfigVersion(ver);
+                } else {
+                    String nextUrl = strlen(url) > 0 ? String(url) : cfgServerUrl;
+                    applyGatewayConfig(String(ssid), String(pass), nextUrl, ver);
+                }
             }
         }
+        // From here on, a dashboard save is newer than the local choice.
+        if (!err && localWifiOverride) setLocalWifiOverride(false);
     }
     http.end();
 #endif
@@ -301,84 +394,203 @@ void connectWifi() {
     }
 }
 
+// Escapes text (a Wi-Fi name) for the setup page.
+String htmlEscape(const String& s) {
+    String out;
+    out.reserve(s.length() + 8);
+    for (size_t i = 0; i < s.length(); i++) {
+        char c = s[i];
+        if (c == '&') out += F("&amp;");
+        else if (c == '<') out += F("&lt;");
+        else if (c == '>') out += F("&gt;");
+        else if (c == '"') out += F("&quot;");
+        else if (c == '\'') out += F("&#39;");
+        else out += c;
+    }
+    return out;
+}
+
+bool portalSaveFailed = false;    // the last Save did not reach Wi-Fi in time
+
 void stopWifiPortal() {
     if (!portalActive) return;
     portalServer.stop();
     dnsServer.stop();
     WiFi.softAPdisconnect(true);
     WiFi.mode(WIFI_STA);
+    WiFi.setAutoReconnect(true);
     portalActive = false;
-    portalStopAt = 0;
+    portalManual = false;
+    portalSavedAt = 0;
+    portalSaveFailed = false;
     Serial.println("[Portal] Wi-Fi Setup Portal stopped.");
 }
 
-void startWifiPortal() {
-    if (portalActive) return;
+void sendPortalPage() {
+    String html = F(
+        "<!DOCTYPE html><html><head><meta name='viewport' content='width=device-width,initial-scale=1'>"
+        "<title>ZamboAlert Gateway Wi-Fi Setup</title>"
+        "<style>body{font-family:sans-serif;max-width:420px;margin:24px auto;padding:0 16px;background:#0f172a;color:#f8fafc}"
+        "h2{color:#38bdf8}label{display:block;margin-top:12px;font-size:14px;color:#cbd5e1}"
+        "input{width:100%;padding:10px;margin-top:4px;border-radius:6px;border:1px solid #334155;background:#1e293b;color:#fff;box-sizing:border-box}"
+        "button{width:100%;margin-top:18px;padding:12px;border:0;border-radius:6px;background:#0284c7;color:#fff;font-size:16px;font-weight:bold;cursor:pointer}"
+        ".info{font-size:12px;color:#94a3b8;margin-top:8px}.warn{color:#fca5a5}.ok{color:#4ade80}</style></head><body>"
+        "<h2>ZamboAlert Gateway Wi-Fi</h2>"
+        "<p class='info'>Gateway: ");
+    html += gatewayId;
+    html += F(" | Current SSID: ");
+    html += htmlEscape(cfgWifiSsid);
+    html += F("</p>");
+    if (WiFi.status() == WL_CONNECTED) {
+        html += F("<p class='info ok'>Gateway is online on this Wi-Fi.</p>");
+    } else if (portalSaveFailed) {
+        html += F("<p class='info warn'>Could not join '");
+        html += htmlEscape(cfgWifiSsid);
+        html += F("'. Check the name and password (2.4 GHz only) and try again.</p>");
+    } else if (portalSavedAt != 0) {
+        html += F("<p class='info'>Connecting to '");
+        html += htmlEscape(cfgWifiSsid);
+        html += F("'... reopen this page in a few seconds.</p>");
+    }
+    html += F("<form method='POST' action='/save'>"
+        "<label>Wi-Fi Name (SSID, 2.4 GHz)</label><input name='ssid' required placeholder='Enter Wi-Fi name'>"
+        "<label>Wi-Fi Password</label><input name='pass' type='password' placeholder='Enter Wi-Fi password'>"
+        "<button type='submit'>Save & Connect</button></form></body></html>");
+    portalServer.send(200, "text/html", html);
+}
+
+void handlePortalSave() {
+    String ssid = portalServer.arg("ssid");
+    String pass = portalServer.arg("pass");
+    ssid.trim();
+    if (ssid.length() == 0) {
+        portalServer.send(400, "text/plain", "SSID cannot be empty.");
+        return;
+    }
+    if (ssid.length() > 32 || pass.length() > 63) {
+        portalServer.send(400, "text/plain", "Wi-Fi name is at most 32 characters, password at most 63.");
+        return;
+    }
+    portalServer.send(200, "text/html",
+        "<html><head><meta name='viewport' content='width=device-width,initial-scale=1'></head>"
+        "<body style='font-family:sans-serif;background:#0f172a;color:#f8fafc;padding:24px'>"
+        "<h2 style='color:#4ade80'>Saved!</h2>"
+        "<p>Connecting to <b>" + htmlEscape(ssid) + "</b>...</p>"
+        "<p style='color:#94a3b8;font-size:13px'>When it connects, this hotspot turns off. "
+        "If it can't connect, the hotspot stays on: rejoin it and open this page to try again.</p>"
+        "</body></html>");
+    portalServer.client().flush();
+    delay(100); // let the reply leave before the radio changes channel
+    bool sameWifi = ssid == cfgWifiSsid && pass == cfgWifiPassword;
+    applyGatewayConfig(ssid, pass, cfgServerUrl, cfgVersion);
+    if (sameWifi && WiFi.status() != WL_CONNECTED) {
+        WiFi.begin(cfgWifiSsid.c_str(), cfgWifiPassword.c_str());
+        lastWifiAttempt = millis();
+    }
+    setLocalWifiOverride(true);
+    portalSavedAt = millis();
+    portalSaveFailed = false;
+    Serial.printf("[Portal] Saved Wi-Fi '%s', connecting...\n", ssid.c_str());
+}
+
+// manual = opened with the BOOT button. Such a hotspot stays open while the
+// gateway is online; an automatic one closes as soon as Wi-Fi works.
+void startWifiPortal(bool manual) {
+    if (portalActive) {
+        if (manual && !portalManual) {
+            portalManual = true;
+            portalStartedAt = millis();
+            Serial.println("[Portal] Already open; it now stays open until Save or 5 min idle.");
+        }
+        return;
+    }
+    portalManual = manual;
+    portalStartedAt = millis();
+    portalSavedAt = 0;
+    portalSaveFailed = false;
+
     WiFi.mode(WIFI_AP_STA);
-    WiFi.softAP(WIFI_PORTAL_AP_SSID);
+    if (WiFi.status() != WL_CONNECTED) {
+        // Offline: the automatic reconnect scans channels nonstop, which keeps
+        // the hotspot off the air. maintainWifi() retries on its own, rarely.
+        WiFi.setAutoReconnect(false);
+        WiFi.disconnect();
+        lastWifiAttempt = millis();
+    }
+    WiFi.softAP(WIFI_PORTAL_AP_SSID, PORTAL_AP_PASSWORD);
     IPAddress apIp = WiFi.softAPIP();
     dnsServer.start(53, "*", apIp);
 
-    portalServer.on("/", HTTP_GET, []() {
-        String html = F(
-            "<!DOCTYPE html><html><head><meta name='viewport' content='width=device-width,initial-scale=1'>"
-            "<title>ZamboAlert Gateway Wi-Fi Setup</title>"
-            "<style>body{font-family:sans-serif;max-width:420px;margin:24px auto;padding:0 16px;background:#0f172a;color:#f8fafc}"
-            "h2{color:#38bdf8}label{display:block;margin-top:12px;font-size:14px;color:#cbd5e1}"
-            "input{width:100%;padding:10px;margin-top:4px;border-radius:6px;border:1px solid #334155;background:#1e293b;color:#fff;box-sizing:border-box}"
-            "button{width:100%;margin-top:18px;padding:12px;border:0;border-radius:6px;background:#0284c7;color:#fff;font-size:16px;font-weight:bold;cursor:pointer}"
-            ".info{font-size:12px;color:#94a3b8;margin-top:8px}</style></head><body>"
-            "<h2>ZamboAlert Gateway Wi-Fi</h2>"
-            "<p class='info'>Gateway: ");
-        html += gatewayId;
-        html += F(" | Current SSID: ");
-        html += cfgWifiSsid;
-        html += F("</p><form method='POST' action='/save'>"
-            "<label>Wi-Fi Name (SSID, 2.4 GHz)</label><input name='ssid' required placeholder='Enter Wi-Fi name'>"
-            "<label>Wi-Fi Password</label><input name='pass' type='password' placeholder='Enter Wi-Fi password'>"
-            "<button type='submit'>Save & Connect</button></form></body></html>");
-        portalServer.send(200, "text/html", html);
-    });
-
-    portalServer.on("/save", HTTP_POST, []() {
-        String ssid = portalServer.arg("ssid");
-        String pass = portalServer.arg("pass");
-        ssid.trim();
-        if (ssid.length() == 0) {
-            portalServer.send(400, "text/plain", "SSID cannot be empty.");
-            return;
-        }
-        portalServer.send(200, "text/html",
-            "<html><body style='font-family:sans-serif;background:#0f172a;color:#f8fafc;padding:24px'>"
-            "<h2 style='color:#4ade80'>Saved!</h2>"
-            "<p>Connecting to <b>" + ssid + "</b>... You can close this page.</p></body></html>");
-        applyGatewayConfig(ssid, pass, cfgServerUrl, cfgVersion);
-        portalStopAt = millis() + 2000;
-    });
-
-    portalServer.onNotFound([]() {
-        portalServer.sendHeader("Location", String("http://") + WiFi.softAPIP().toString() + "/", true);
-        portalServer.send(302, "text/plain", "");
-    });
+    if (!portalHandlersSet) {
+        portalServer.on("/", HTTP_GET, sendPortalPage);
+        portalServer.on("/save", HTTP_POST, handlePortalSave);
+        portalServer.onNotFound([]() {
+            portalServer.sendHeader("Location", String("http://") + WiFi.softAPIP().toString() + "/", true);
+            portalServer.send(302, "text/plain", "");
+        });
+        portalHandlersSet = true;
+    }
 
     portalServer.begin();
     portalActive = true;
-    Serial.printf("[Portal] Started AP '%s' at http://%s\n", WIFI_PORTAL_AP_SSID, apIp.toString().c_str());
+    Serial.printf("[Portal] Started AP '%s' at http://%s (%s)\n", WIFI_PORTAL_AP_SSID,
+                  apIp.toString().c_str(), manual ? "BOOT button" : "Wi-Fi offline");
+#ifdef PORTAL_AP_PASSWORD_IS_DEFAULT
+    Serial.println("[Portal] Using the default hotspot password - set PORTAL_AP_PASSWORD in secrets.h.");
+#endif
 }
 
 void maintainWifi() {
+    unsigned long now = millis();
+    bool connected = WiFi.status() == WL_CONNECTED;
+
+    if (connected && !wifiWasConnected) {
+        Serial.print("WiFi connected. IP: ");
+        Serial.println(WiFi.localIP());
+        // Ask the dashboard for new settings right away, not a full interval later.
+        lastConfigSync = now - CONFIG_SYNC_INTERVAL_MS;
+    } else if (!connected && wifiWasConnected) {
+        wifiLostAt = now;
+    }
+    wifiWasConnected = connected;
+
     if (portalActive) {
         dnsServer.processNextRequest();
         portalServer.handleClient();
-        if (portalStopAt != 0 && millis() >= portalStopAt) {
+
+        bool saveSettled = portalSavedAt != 0 && now - portalSavedAt >= 3000;
+        if (connected && (!portalManual || saveSettled)) {
+            // Offline hotspot: Wi-Fi is back. BOOT hotspot: the saved Wi-Fi worked.
             stopWifiPortal();
-        } else if (WiFi.status() == WL_CONNECTED && portalStopAt == 0) {
+        } else if (connected && portalManual && portalSavedAt == 0 &&
+                   WiFi.softAPgetStationNum() == 0 &&
+                   now - portalStartedAt >= PORTAL_IDLE_TIMEOUT_MS) {
+            Serial.println("[Portal] Nobody joined the hotspot; closing it.");
             stopWifiPortal();
+        } else if (!connected && portalSavedAt != 0 && !portalSaveFailed &&
+                   now - portalSavedAt >= PORTAL_SAVE_WAIT_MS) {
+            portalSaveFailed = true;
+            Serial.printf("[Portal] Could not join '%s'. Hotspot stays open - check the name/password.\n",
+                          cfgWifiSsid.c_str());
         }
     }
-    if (WiFi.status() == WL_CONNECTED) return;
-    unsigned long now = millis();
-    if (now - lastWifiAttempt < WIFI_RECONNECT_INTERVAL_MS) return;
+    if (connected) return;
+
+    // Offline for a while (router off, wrong password): reopen the hotspot
+    // so the Wi-Fi can be changed without a restart.
+    if (!portalActive && wifiLostAt != 0 && now - wifiLostAt >= PORTAL_REOPEN_AFTER_MS) {
+        startWifiPortal(false);
+    }
+
+    // A reconnect attempt scans every channel and takes the hotspot off the
+    // air, so while it is open (and no Save is being tried) look rarely, and
+    // not at all while a phone is on it.
+    unsigned long retryEvery = WIFI_RECONNECT_INTERVAL_MS;
+    if (portalActive && (portalSavedAt == 0 || portalSaveFailed)) {
+        if (WiFi.softAPgetStationNum() > 0) return;
+        retryEvery = PORTAL_STA_RETRY_MS;
+    }
+    if (now - lastWifiAttempt < retryEvery) return;
     lastWifiAttempt = now;
     Serial.println("WiFi not connected, retrying...");
     WiFi.disconnect();
@@ -505,12 +717,9 @@ void processPacket(const uint8_t* data, int len, int rssi, float snr) {
     Serial.println(json);
 
 #if FORWARD_VIA_HTTP
-    if (httpBackoffActive && millis() - httpBackoffStart >= HTTP_BACKOFF_MS) {
-        httpBackoffActive = false;
-    }
     if (WiFi.status() != WL_CONNECTED) {
         Serial.println("HTTP forward: skipped (WiFi not connected)");
-    } else if (httpBackoffActive) {
+    } else if (!httpBackoffOver()) {
         Serial.println("HTTP forward: skipped (backoff)");
     } else {
         WiFiClientSecure secureClient;
@@ -596,8 +805,11 @@ void setup() {
 
 #if FORWARD_VIA_HTTP || FORWARD_VIA_MQTT
     connectWifi();
-    if (WiFi.status() != WL_CONNECTED) {
-        startWifiPortal();
+    if (WiFi.status() == WL_CONNECTED) {
+        wifiWasConnected = true;
+        lastConfigSync = millis() - CONFIG_SYNC_INTERVAL_MS; // check the dashboard now
+    } else {
+        startWifiPortal(false);
     }
 #endif
 #if FORWARD_VIA_MQTT
@@ -630,6 +842,9 @@ void processSerialCommand(const String& cmd) {
         const char* ssid = doc["ssid"] | "";
         const char* pass = doc["password"] | "";
         const char* url = doc["serverUrl"] | "";
+        // The backend's USB push carries the dashboard's version; a line
+        // typed by hand has none and counts as a choice made at the gateway.
+        bool fromDashboard = doc["version"].is<uint64_t>();
         uint64_t ver = doc["version"] | (cfgVersion + 1);
         if (strlen(ssid) == 0) {
             Serial.println("WIFI_UPDATED:ERR missing_ssid");
@@ -637,6 +852,7 @@ void processSerialCommand(const String& cmd) {
         }
         String nextUrl = strlen(url) > 0 ? String(url) : cfgServerUrl;
         applyGatewayConfig(String(ssid), String(pass), nextUrl, ver);
+        if (localWifiOverride != !fromDashboard) setLocalWifiOverride(!fromDashboard);
         Serial.println("WIFI_UPDATED:OK");
     }
 }
@@ -690,15 +906,20 @@ void triggerTestPacket(char ch) {
 
 void loop() {
 #if FORWARD_VIA_HTTP || FORWARD_VIA_MQTT
-    // Hold BOOT button (GPIO 0) for 2 seconds to open Wi-Fi Setup Portal
+    // Hold BOOT button (GPIO 0) for 2 seconds to open the Wi-Fi Setup Portal.
+    // Fires once per press, so holding it longer doesn't reopen it.
     static unsigned long bootHoldStart = 0;
+    static bool bootHandled = false;
     if (digitalRead(WIFI_BOOT_BTN_PIN) == LOW) {
-        if (bootHoldStart == 0) bootHoldStart = millis();
-        else if (millis() - bootHoldStart >= 2000 && !portalActive) {
-            startWifiPortal();
+        if (bootHoldStart == 0) {
+            bootHoldStart = millis();
+        } else if (!bootHandled && millis() - bootHoldStart >= 2000) {
+            bootHandled = true;
+            startWifiPortal(true);
         }
     } else {
         bootHoldStart = 0;
+        bootHandled = false;
     }
 
     maintainWifi();

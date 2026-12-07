@@ -120,6 +120,8 @@ export default function SettingsPage() {
   const [gwConfigVersion, setGwConfigVersion] = useState(0);
   const [gwSerialConnected, setGwSerialConnected] = useState(false);
   const [gwSerialPort, setGwSerialPort] = useState(null);
+  // Last check-in from the gateway itself (online, Wi-Fi, applied version), or null.
+  const [gwStatus, setGwStatus] = useState(null);
   const [gwConfigSaving, setGwConfigSaving] = useState(false);
   const [gwConfigLoading, setGwConfigLoading] = useState(false);
   const gatewayMarkerRef = useRef(null);
@@ -341,25 +343,32 @@ export default function SettingsPage() {
     fetchOfficials();
   }, []);
 
-  const fetchGatewayConfig = async () => {
-    setGwConfigLoading(true);
+  // statusOnly: refresh the gateway's online status without touching the
+  // form, so a background refresh never wipes what the official is typing.
+  const loadGatewayConfig = async (statusOnly) => {
+    if (!statusOnly) setGwConfigLoading(true);
     try {
       const response = await apiFetch("/api/settings/gateway-config");
       if (response.ok) {
         const data = await response.json();
-        setGwWifiSsid(data.wifiSsid || "");
-        setGwHasPassword(Boolean(data.hasPassword));
-        setGwServerUrl(data.serverUrl || "");
+        if (!statusOnly) {
+          setGwWifiSsid(data.wifiSsid || "");
+          setGwHasPassword(Boolean(data.hasPassword));
+          setGwServerUrl(data.serverUrl || "");
+        }
         setGwConfigVersion(Number(data.configVersion || 0));
         setGwSerialConnected(Boolean(data.serialConnected));
         setGwSerialPort(data.serialPort || null);
+        setGwStatus(data.gateway || null);
       }
     } catch (err) {
       console.error("Failed to fetch gateway config", err);
     } finally {
-      setGwConfigLoading(false);
+      if (!statusOnly) setGwConfigLoading(false);
     }
   };
+  const fetchGatewayConfig = () => loadGatewayConfig(false);
+  const fetchGatewayStatus = () => loadGatewayConfig(true);
 
   const handleSaveGatewayConfig = async (e) => {
     e.preventDefault();
@@ -387,10 +396,11 @@ export default function SettingsPage() {
       setGwServerUrl(data.serverUrl || "");
       setGwConfigVersion(Number(data.configVersion || 0));
       setGwWifiPassword("");
+      fetchGatewayStatus();
       showToast(
         data.serialPushed
           ? "Gateway Wi-Fi saved and pushed immediately via USB Serial."
-          : "Gateway Wi-Fi saved. Online gateway will sync within 60 seconds."
+          : "Gateway Wi-Fi saved. Online gateway will switch within about 15 seconds."
       );
     } catch (err) {
       console.error("Failed to save gateway config", err);
@@ -410,6 +420,13 @@ export default function SettingsPage() {
     if (activeTab === "gateway") {
       fetchGatewayConfig();
     }
+  }, [activeTab]);
+
+  // While the Gateway tab is open, keep its online/offline status current.
+  useEffect(() => {
+    if (activeTab !== "gateway") return undefined;
+    const id = setInterval(fetchGatewayStatus, 10000);
+    return () => clearInterval(id);
   }, [activeTab]);
 
   const handleLocationSave = (e) => {
@@ -767,6 +784,7 @@ export default function SettingsPage() {
                   configVersion={gwConfigVersion}
                   serialConnected={gwSerialConnected}
                   serialPort={gwSerialPort}
+                  gatewayStatus={gwStatus}
                   gatewayConfigSaving={gwConfigSaving}
                   gatewayConfigLoading={gwConfigLoading}
                   onRefreshGatewayConfig={fetchGatewayConfig}

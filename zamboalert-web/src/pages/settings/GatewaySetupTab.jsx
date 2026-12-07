@@ -1,5 +1,50 @@
-import { useState } from "react";
-import { Eye, EyeOff, Info, RefreshCw, Save, Usb, Wifi } from "lucide-react";
+import { useEffect, useState } from "react";
+import { ChevronDown, Eye, EyeOff, Info, RefreshCw, Save, Usb, Wifi, WifiOff } from "lucide-react";
+
+function formatAgo(ms) {
+  const s = Math.max(0, Math.round(ms / 1000));
+  if (s < 60) return `${s}s ago`;
+  const m = Math.round(s / 60);
+  if (m < 60) return `${m} min ago`;
+  const h = Math.round(m / 60);
+  if (h < 24) return `${h} h ago`;
+  return `${Math.round(h / 24)} d ago`;
+}
+
+// What the status card says, from the gateway's last check-in (or null).
+function describeGateway(status, savedVersion, now) {
+  if (!status) {
+    return {
+      tone: "idle",
+      title: "Not seen yet",
+      detail: "No check-in since the server started. An online gateway checks in every 15 seconds.",
+    };
+  }
+  const ago = formatAgo(now - Date.parse(status.lastSeenAt));
+  const link = status.via === "usb"
+    ? "USB cable"
+    : status.wifiSsid ? `Wi-Fi "${status.wifiSsid}"` : "Wi-Fi";
+  if (!status.online) {
+    return {
+      tone: "offline",
+      title: "Offline",
+      detail: `Last seen ${ago} on ${link}. To reconnect it, hold its BOOT button and use the setup hotspot.`,
+    };
+  }
+  let sync = null;
+  if (savedVersion > 0 && Number.isFinite(status.configVersion)) {
+    sync = status.configVersion >= savedVersion
+      ? { tone: "ok", text: "Has your latest saved settings." }
+      : { tone: "pending", text: "Picking up your new settings (about 15 seconds)..." };
+  }
+  return { tone: "online", title: "Online", detail: `On ${link} · checked in ${ago}`, sync };
+}
+
+const TONE = {
+  online: "bg-emerald-50 border-emerald-200 text-emerald-600",
+  offline: "bg-red-50 border-red-200 text-red-600",
+  idle: "bg-slate-100 border-slate-200 text-slate-500",
+};
 
 export default function GatewaySetupTab({
   wifiSsid,
@@ -12,12 +57,25 @@ export default function GatewaySetupTab({
   configVersion,
   serialConnected,
   serialPort,
+  gatewayStatus,
   gatewayConfigSaving,
   gatewayConfigLoading,
   onRefreshGatewayConfig,
   onSaveGatewayConfig,
 }) {
   const [showPassword, setShowPassword] = useState(false);
+  const [showAdvanced, setShowAdvanced] = useState(false);
+  const [now, setNow] = useState(() => Date.now());
+
+  // Keeps "checked in 5s ago" moving between status refreshes.
+  useEffect(() => {
+    const id = setInterval(() => setNow(Date.now()), 5000);
+    return () => clearInterval(id);
+  }, []);
+  useEffect(() => setNow(Date.now()), [gatewayStatus]);
+
+  const gw = describeGateway(gatewayStatus, configVersion, now);
+  const StatusIcon = gw.tone === "offline" ? WifiOff : Wifi;
 
   return (
     <div className="space-y-5 animate-in fade-in-30 duration-200 flex-grow flex flex-col">
@@ -27,7 +85,7 @@ export default function GatewaySetupTab({
             ZamboAlert Gateway Setup
           </h2>
           <p className="text-[11px] text-slate-500 mt-1">
-            Update the ESP32 LoRa gateway&apos;s Wi-Fi credentials and backend endpoint without editing VS Code or re-flashing firmware.
+            Check that the barangay LoRa gateway is online, and change the Wi-Fi it uses.
           </p>
         </div>
 
@@ -43,6 +101,28 @@ export default function GatewaySetupTab({
       </div>
 
       <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+        <div className="bg-slate-50/70 border border-slate-200/60 rounded-xl p-3.5 flex items-start gap-3">
+          <div className={`w-9 h-9 rounded-lg flex items-center justify-center border flex-shrink-0 ${TONE[gw.tone]}`}>
+            <StatusIcon size={16} />
+          </div>
+          <div className="min-w-0">
+            <div className="text-[10px] font-mono font-bold uppercase tracking-wider text-slate-500">
+              Gateway Status{gatewayStatus?.gatewayId ? ` \u00b7 ${gatewayStatus.gatewayId}` : ""}
+            </div>
+            <div className="text-xs font-semibold text-slate-900">{gw.title}</div>
+            <div className="text-[11px] text-slate-600 mt-0.5">{gw.detail}</div>
+            {gw.sync && (
+              <div
+                className={`text-[11px] mt-1 font-medium ${
+                  gw.sync.tone === "ok" ? "text-emerald-700" : "text-amber-700"
+                }`}
+              >
+                {gw.sync.text}
+              </div>
+            )}
+          </div>
+        </div>
+
         <div className="bg-slate-50/70 border border-slate-200/60 rounded-xl p-3.5 flex items-center gap-3">
           <div
             className={`w-9 h-9 rounded-lg flex items-center justify-center border ${
@@ -61,20 +141,6 @@ export default function GatewaySetupTab({
               {serialConnected
                 ? `Connected (${serialPort || "USB UART"}) — pushes immediately`
                 : "Not attached — syncs over Wi-Fi/HTTP"}
-            </div>
-          </div>
-        </div>
-
-        <div className="bg-slate-50/70 border border-slate-200/60 rounded-xl p-3.5 flex items-center gap-3">
-          <div className="w-9 h-9 rounded-lg bg-red-50 border border-red-100 text-red-600 flex items-center justify-center">
-            <Wifi size={16} />
-          </div>
-          <div className="min-w-0">
-            <div className="text-[10px] font-mono font-bold uppercase tracking-wider text-slate-500">
-              Sync Version
-            </div>
-            <div className="text-xs font-semibold text-slate-900 truncate font-mono">
-              {configVersion > 0 ? `v${configVersion}` : "Using firmware defaults"}
             </div>
           </div>
         </div>
@@ -140,30 +206,51 @@ export default function GatewaySetupTab({
           </div>
         </div>
 
-        <div className="space-y-1">
-          <label className="text-[10px] font-bold text-slate-500 uppercase">
-            Backend Server URL (Optional)
-          </label>
-          <input
-            type="url"
-            value={serverUrl}
-            onChange={(e) => setServerUrl(e.target.value)}
-            className="w-full bg-white border border-slate-200/80 rounded px-3 py-2 text-xs text-slate-900 focus:outline-none focus:ring-1 focus:ring-red-500/30 focus:border-red-500 font-mono"
-            placeholder="https://your-backend.onrender.com/api/telemetry"
-          />
-          <p className="text-[10px] text-slate-400">
-            Leave blank to keep the gateway&apos;s current server URL. Supports both local LAN HTTP and Render HTTPS URLs.
-          </p>
+        <div className="border-t border-slate-200/55 pt-3">
+          <button
+            type="button"
+            onClick={() => setShowAdvanced((v) => !v)}
+            aria-expanded={showAdvanced}
+            className="flex items-center gap-1.5 text-[10px] font-bold text-slate-500 uppercase tracking-wider hover:text-slate-700 cursor-pointer"
+          >
+            <ChevronDown size={12} className={`transition-transform ${showAdvanced ? "" : "-rotate-90"}`} />
+            Advanced: backend server URL
+          </button>
+
+          {showAdvanced && (
+            <div className="space-y-1 mt-3">
+              <label className="text-[10px] font-bold text-slate-500 uppercase" htmlFor="gw-server-url">
+                Backend Server URL
+              </label>
+              <input
+                id="gw-server-url"
+                type="url"
+                value={serverUrl}
+                onChange={(e) => setServerUrl(e.target.value)}
+                className="w-full bg-white border border-slate-200/80 rounded px-3 py-2 text-xs text-slate-900 focus:outline-none focus:ring-1 focus:ring-red-500/30 focus:border-red-500 font-mono"
+                placeholder="https://your-backend.onrender.com/api/telemetry"
+              />
+              <p className="text-[10px] text-amber-700">
+                Only for the technical team. A wrong address disconnects the gateway from ZamboAlert until it is fixed over USB.
+              </p>
+              <p className="text-[10px] text-slate-400">
+                Leave blank to keep the gateway&apos;s current server URL.
+              </p>
+            </div>
+          )}
         </div>
 
         <div className="bg-white border border-slate-200/70 rounded-lg p-3 text-[11px] text-slate-600 flex items-start gap-2">
           <Info size={14} className="text-slate-500 flex-shrink-0 mt-0.5" />
           <div className="space-y-1 leading-relaxed">
             <p>
-              <strong>Online gateway:</strong> automatically pulls the updated Wi-Fi &amp; Server URL within 60 seconds and saves it to flash (NVS).
+              <strong>Online gateway:</strong> automatically pulls the updated Wi-Fi &amp; Server URL within about 15 seconds and saves it to flash (NVS). It must still be online on its current Wi-Fi to receive it.
             </p>
             <p>
               <strong>Moved to a new Wi-Fi network?</strong> Plug the gateway into the local server PC via USB and click Save to push the new credentials immediately over Serial.
+            </p>
+            <p>
+              <strong>No PC nearby?</strong> Hold the gateway&apos;s BOOT button for 2 seconds, join the <span className="font-mono">ZamboAlert-Gateway-Setup</span> hotspot on your phone with the hotspot password set in the gateway firmware, and enter the Wi-Fi there.
             </p>
           </div>
         </div>

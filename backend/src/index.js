@@ -50,6 +50,8 @@ const CITIZEN_SOS_TTL_MS       = 10 * 60 * 1000;   // 10 min
 const CITIZEN_SOS_LIST_MS      = 24 * 60 * 60 * 1000; // 24 h: open SOS stay in GET /api/sos
 const CITIZEN_SOS_RESOLVED_MS  = 60 * 60 * 1000;   // 60 min: resolved SOS stay in GET /api/sos
 const POD_TTL_MS              = 90 * 1000;         // 90 s
+// A gateway asks GET /api/gateway/config every 15 s; three missed checks = offline.
+const GATEWAY_ONLINE_WINDOW_MS = 45 * 1000;
 const DISASTER_TYPES = new Set(['earthquake', 'flood', 'landslide']);
 
 // ── Middleware ────────────────────────────────────────────────────────────────
@@ -515,6 +517,33 @@ app.get('/health', (req, res) => {
 // MeshPacket.disasterType codes (ZA_DISASTER_* in firmware mesh_packet.h).
 const POD_DISASTER_TYPES = { 1: 'earthquake', 2: 'flood', 3: 'landslide' };
 
+// Last contact from a hardware gateway, for the dashboard's online/offline
+// status. In memory like podTelemetry, so it resets on restart.
+// { lastSeenAt, gatewayId, wifiSsid, configVersion, via: 'wifi' | 'usb' }
+let gatewayLastSeen = null;
+
+function noteGatewaySeen(update) {
+  const merged = { ...(gatewayLastSeen || {}) };
+  for (const [k, v] of Object.entries(update)) {
+    if (v !== undefined && v !== null && v !== '') merged[k] = v;
+  }
+  merged.lastSeenAt = new Date().toISOString();
+  gatewayLastSeen = merged;
+}
+
+function gatewayStatusForDashboard() {
+  if (!gatewayLastSeen) return null;
+  const ageMs = Date.now() - Date.parse(gatewayLastSeen.lastSeenAt);
+  return {
+    online: ageMs <= GATEWAY_ONLINE_WINDOW_MS,
+    lastSeenAt: gatewayLastSeen.lastSeenAt,
+    gatewayId: gatewayLastSeen.gatewayId || null,
+    wifiSsid: gatewayLastSeen.wifiSsid || null,
+    configVersion: Number.isFinite(gatewayLastSeen.configVersion) ? gatewayLastSeen.configVersion : null,
+    via: gatewayLastSeen.via || null,
+  };
+}
+
 function ingestTelemetryPacket(rawBody) {
   const body = rawBody || {};
   const nodeId = typeof body.nodeId === 'string' ? body.nodeId.toUpperCase() : '';
@@ -580,6 +609,7 @@ function requireGatewayKey(req, res, next) {
 app.post('/api/telemetry', requireGatewayKey, (req, res) => {
   const report = ingestTelemetryPacket(req.body);
   if (!report) return res.status(400).json({ message: 'Invalid telemetry packet.' });
+  noteGatewaySeen({ gatewayId: report.gatewayId, via: 'wifi' });
   return res.status(202).json({ message: 'Telemetry received.', nodeId: report.nodeId });
 });
 
@@ -620,6 +650,18 @@ app.get('/api/gateway/config', requireGatewayKey, async (req, res) => {
   try {
     const cfg = await readGatewayConfig();
     const clientVer = Number(req.query.version || 0);
+    // The gateway's 15 s check doubles as its heartbeat. gatewayId/ssid are
+    // sent by newer firmware only.
+    const gwId = typeof req.query.gatewayId === 'string' && /^[A-Za-z0-9-]{1,40}$/.test(req.query.gatewayId)
+      ? req.query.gatewayId : undefined;
+    const gwSsid = typeof req.query.ssid === 'string' && Buffer.byteLength(req.query.ssid, 'utf8') <= 32
+      ? req.query.ssid : undefined;
+    noteGatewaySeen({
+      gatewayId: gwId,
+      wifiSsid: gwSsid,
+      configVersion: Number.isFinite(clientVer) && clientVer >= 0 ? clientVer : undefined,
+      via: 'wifi',
+    });
     if (!cfg.wifiSsid || (Number.isFinite(clientVer) && clientVer >= cfg.configVersion)) {
       return res.json({ upToDate: true, version: cfg.configVersion });
     }
@@ -2348,6 +2390,7 @@ app.get('/api/settings/gateway-config', requireOfficial, async (req, res) => {
       configVersion: cfg.configVersion,
       serialConnected: serial.connected,
       serialPort: serial.portPath,
+      gateway: gatewayStatusForDashboard(),
     });
   } catch (err) {
     return res.status(500).json({ message: 'Failed to fetch gateway configuration.' });
@@ -2937,7 +2980,11 @@ if (require.main === module) {
     console.log(`   LoRa telemetry, Citizen SOS, Mobile Auth, Web Admin API — all on :${PORT}`);
     console.log(`   SQLite DB: ${require('./database').db ? 'connected' : 'initializing...'}\n`);
     startKeepAwake();
-    serialGatewayHandle = startSerialGatewayReader((packet) => Boolean(ingestTelemetryPacket(packet)));
+    serialGatewayHandle = startSerialGatewayReader((packet) => {
+      const report = ingestTelemetryPacket(packet);
+      if (report) noteGatewaySeen({ gatewayId: report.gatewayId, via: 'usb' });
+      return Boolean(report);
+    });
   });
 }
 
