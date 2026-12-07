@@ -45,6 +45,7 @@ export default function DashboardPage() {
         households={dashboard.households}
         incidents={dashboard.incidents}
         pods={dashboard.pods}
+        meshState={dashboard.meshState}
         selectedAlert={dashboard.selectedAlert}
         setSelectedAlert={dashboard.setSelectedAlert}
         selectedCasualtyId={dashboard.selectedCasualtyId}

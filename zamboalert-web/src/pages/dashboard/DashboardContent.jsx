@@ -25,6 +25,7 @@ import {
   DispatchModal,
 } from "./DashboardModals";
 import { apiFetch, downloadFile } from "./dashboardApi";
+import MeshNetworkPanel from "./MeshNetworkPanel";
 
 export default function DashboardContent({
   now,
@@ -36,6 +37,7 @@ export default function DashboardContent({
   households,
   incidents,
   pods = [],
+  meshState,
   selectedAlert,
   setSelectedAlert,
   selectedCasualtyId,
@@ -66,6 +68,7 @@ export default function DashboardContent({
 }) {
   const currentTitle = {
     map: "Tactical Command Map",
+    mesh: "Mesh Network",
     alerts: "SOS Emergency Stream",
     residents: "Resident Registry & Broadcast Log",
     units: "Units & Barangay Tanods",
@@ -541,6 +544,7 @@ export default function DashboardContent({
 
   const renderContent = () => {
     if (activeTab === "map") return renderMapTab();
+    if (activeTab === "mesh") return <MeshNetworkPanel pods={pods} meshState={meshState} />;
     if (activeTab === "alerts") return renderAlertsTab();
     if (activeTab === "residents") return renderResidentsTab();
     if (activeTab === "units") return renderUnitsTab();

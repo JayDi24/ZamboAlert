@@ -5,6 +5,7 @@ import {
   ClipboardList,
   Compass,
   Home,
+  Network,
   Settings,
   ShieldAlert,
   ShieldCheck,
@@ -13,6 +14,7 @@ import {
 import { useNavigate } from "react-router-dom";
 import { CITIZEN_APP_GATEWAY_ID, INITIAL_ALERTS, INITIAL_RESCUERS, useNow } from "./dashboardData";
 import { apiFetch, fetchCitizenSos, fetchTelemetry } from "./dashboardApi";
+import { initialMeshState, updateMeshLog } from "./meshRelay";
 
 const formatLat = (value) =>
   typeof value === "number" && Number.isFinite(value) ? `${value.toFixed(4)}° N` : null;
@@ -79,6 +81,8 @@ export function useDashboardData() {
   const [incidents, setIncidents] = useState([]);
   const [isFetchingIncidents, setIsFetchingIncidents] = useState(false);
   const [pods, setPods] = useState([]);
+  // Mesh packet log lives here (not in the panel) so it survives tab switches.
+  const [meshState, setMeshState] = useState(initialMeshState);
 
   const [isFetchingRescuers, setIsFetchingRescuers] = useState(false);
   const [flashCount, setFlashCount] = useState(0);
@@ -321,6 +325,10 @@ export function useDashboardData() {
     return () => clearInterval(interval);
   }, []);
 
+  useEffect(() => {
+    setMeshState((prev) => updateMeshLog(prev, pods, Date.now()));
+  }, [pods]);
+
   const handleLogout = () => {
     localStorage.removeItem("zamboalert_auth");
     navigate("/login");
@@ -371,6 +379,7 @@ export function useDashboardData() {
         title: "TACTICAL OPERATIONS",
         items: [
           { id: "map", label: "Tactical Map", icon: Compass },
+          { id: "mesh", label: "Mesh Network", icon: Network },
           { id: "alerts", label: "SOS Stream", icon: AlertTriangle, badge: unassignedAlerts.length },
           { id: "victims", label: "Victims DB", icon: ClipboardList, count: casualtyLogs.length },
         ],
@@ -410,6 +419,7 @@ export function useDashboardData() {
     incidents,
     setIncidents,
     pods,
+    meshState,
     selectedAlert,
     setSelectedAlert,
     selectedCasualtyId,
