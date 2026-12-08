@@ -635,14 +635,17 @@ export default function DashboardContent({
         </div>
 
         <div className="flex items-center gap-3">
-          <button
-            onClick={() => setShowBroadcast(true)}
-            className="flex items-center gap-2 px-3 py-2 bg-red-700 hover:bg-red-800 text-white text-xs font-bold uppercase tracking-wider rounded-xl shadow-sm transition-colors cursor-pointer"
-            title="Send a broadcast to rescuers and/or citizens"
-          >
-            <Megaphone size={14} />
-            <span className="hidden sm:inline">Broadcast</span>
-          </button>
+          {/* Quick send on the map only; other tabs send from Broadcast Log's New Broadcast. */}
+          {activeTab === "map" && (
+            <button
+              onClick={() => setShowBroadcast(true)}
+              className="flex items-center gap-2 px-3 py-2 bg-red-700 hover:bg-red-800 text-white text-xs font-bold uppercase tracking-wider rounded-xl shadow-sm transition-colors cursor-pointer"
+              title="Send a broadcast to rescuers and/or citizens"
+            >
+              <Megaphone size={14} />
+              <span className="hidden sm:inline">Broadcast</span>
+            </button>
+          )}
 
           <div className="text-right hidden sm:block">
             <div className="text-xs font-mono font-bold text-slate-900">{fmtTime(now)}</div>
