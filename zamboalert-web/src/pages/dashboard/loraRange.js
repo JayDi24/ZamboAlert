@@ -4,7 +4,7 @@
 // firmware/zamboalert-pod/include/config.h. Change both together.
 export const POD_RADIO = {
   freqHz: 433e6,      // LORA_FREQ_HZ
-  txPowerDbm: 2,      // LORA_TX_POWER_DBM (bench-test value; 17 for deployment)
+  txPowerDbm: 17,     // LORA_TX_POWER_DBM
   spreadingFactor: 9, // LORA_SF
   bandwidthHz: 125e3, // LORA_BW_HZ
 };
