@@ -22,7 +22,7 @@ During typhoons, floods, and storm surges, Zamboanga City often loses cellular a
 |-------|------------|
 | **Citizen** | Mobile app broadcasts offline SOS via BLE |
 | **Rescuer** | Wearable ESP32 pod + mobile app for radar/map/pods/logs |
-| **Barangay official** | Web dashboard for tactical map, dispatch, households, manpower |
+| **Barangay official** | Web dashboard for tactical map, dispatch, broadcasts, manpower |
 
 ### End-to-end data flow
 
@@ -65,7 +65,7 @@ ZamboAlert-merge/
 | `backend/` | Auth for mobile users, LoRa telemetry ingest/read, simple rescuer-approval admin UI |
 | `zamboalert-app/` | Single Expo app branching on role: Citizen vs Rescuer |
 | `zamboalert-web/` | Officials dashboard (Vite) |
-| `zamboalert-web/backend/` | Admin portal API (SQLite): officials auth, households, incidents, manpower |
+| `zamboalert-web/backend/` | Admin portal API (SQLite): officials auth, broadcasts, incidents, manpower |
 | `firmware/zamboalert-pod/` | Portable rescuer node firmware |
 | `firmware/zamboalert-gateway/` | Fixed barangay hall bridge firmware |
 
@@ -242,7 +242,7 @@ Session: JWT in `localStorage` as `{ user, token, expiry }` (~1h). Key: `zamboal
 | `map` | Mapbox tactical map: buildings, rescuers, victims, pods, dispatch routes |
 | `alerts` | SOS stream (client state) |
 | `victims` | Casualty DB |
-| `residents` | Household registry + broadcast UI |
+| `broadcasts` | Broadcast Log: every message sent to rescuer/citizen phones |
 | `units` | Rescuers/tanods status & dispatch |
 | `personnel` | Manpower / mutual aid |
 | `reports` | Incident analytics + CSV |
@@ -260,12 +260,12 @@ Key route groups:
 - `/api/logs/casualties` — victim logs
 - `/api/rescuers/*` — register, verify, dispatch, resolve, assign-zone, location
 - `/api/settings` — key/value ops rules
-- `/api/households` — registry + broadcast stub (no real SMS gateway)
+- `/api/broadcasts` — send to phones + Broadcast Log; phones read `/api/broadcasts/inbox`
 - `/api/incidents` — analytics + CSV export
 - `/api/manpower/*` — barangay inventory, deficit alerts, mutual-aid transfer, agency escalation
 
 #### SQLite tables
-`users`, `rescuers`, `casualty_logs`, `settings`, `households`, `incidents`, `barangays`, `manpower_alerts`, `manpower_transfers`, `manpower_escalations`
+`users`, `rescuers`, `casualty_logs`, `settings`, `broadcasts`, `incidents`, `barangays`, `manpower_alerts`, `manpower_transfers`, `manpower_escalations`
 
 Firebase Admin may init if env set; **Firestore is not used in route handlers**.
 
@@ -479,7 +479,7 @@ pio run -d firmware/zamboalert-gateway -t upload
 | Gateway HTTP telemetry forward | Yes |
 | Gateway MQTT forward | Code present, default off |
 | Barangay tactical map + dispatch | Yes (web) |
-| Household registry | Yes (SQLite) |
+| Broadcasts to phones + log | Yes (app inbox, 24 h) |
 | Incident analytics + CSV | Yes |
 | Manpower / mutual aid / escalation | Yes (web) |
 | SMS / real cellular fallback | Stub only |

@@ -2627,79 +2627,6 @@ app.post('/api/logs/casualties/clear', requireOfficial, (req, res) => {
 });
 
 // ══════════════════════════════════════════════════════════════════════════════
-// SECTION 7: Households / Resident Registry
-// ══════════════════════════════════════════════════════════════════════════════
-
-app.get('/api/households', requireOfficial, (req, res) => {
-  const { purok } = req.query;
-  let sql = 'SELECT * FROM households';
-  const params = [];
-  if (purok && purok !== 'ALL') { sql += ' WHERE purok_zone=?'; params.push(purok); }
-  sql += ' ORDER BY created_at DESC';
-  db.all(sql, params, (err, rows) => {
-    if (err) return res.status(500).json({ message: 'Database query error', error: err.message });
-    res.json(rows);
-  });
-});
-
-app.post('/api/households', requireOfficial, (req, res) => {
-  const { resident_name, household_head, phone_number, purok_zone, occupants_count, vulnerable_count, status, latitude, longitude } = req.body;
-  if (!resident_name || !phone_number || !purok_zone) {
-    return res.status(400).json({ message: 'Resident Name, Phone Number, and Purok/Zone are required.' });
-  }
-  db.run(
-    `INSERT INTO households (resident_name, household_head, phone_number, purok_zone, occupants_count, vulnerable_count, status, latitude, longitude)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-    [resident_name, household_head||resident_name, phone_number, purok_zone,
-     occupants_count?parseInt(occupants_count):1, vulnerable_count?parseInt(vulnerable_count):0,
-     status||'Active', latitude?parseFloat(latitude):null, longitude?parseFloat(longitude):null],
-    function (err) {
-      if (err) return res.status(500).json({ message: 'Failed to add household record', error: err.message });
-      res.status(201).json({ message: 'Household registered successfully', householdId: this.lastID });
-    }
-  );
-});
-
-app.put('/api/households/:id', requireOfficial, (req, res) => {
-  const { id } = req.params;
-  const { resident_name, household_head, phone_number, purok_zone, occupants_count, vulnerable_count, status, latitude, longitude } = req.body;
-  db.run(
-    `UPDATE households SET resident_name=?, household_head=?, phone_number=?, purok_zone=?,
-     occupants_count=?, vulnerable_count=?, status=?, latitude=?, longitude=? WHERE id=?`,
-    [resident_name, household_head, phone_number, purok_zone,
-     parseInt(occupants_count||1), parseInt(vulnerable_count||0), status,
-     latitude?parseFloat(latitude):null, longitude?parseFloat(longitude):null, id],
-    err => {
-      if (err) return res.status(500).json({ message: 'Failed to update household', error: err.message });
-      res.json({ message: 'Household updated successfully.' });
-    }
-  );
-});
-
-app.delete('/api/households/:id', requireOfficial, (req, res) => {
-  db.run('DELETE FROM households WHERE id=?', [req.params.id], err => {
-    if (err) return res.status(500).json({ message: 'Failed to delete household', error: err.message });
-    res.json({ message: 'Household record deleted.' });
-  });
-});
-
-app.post('/api/households/broadcast', requireOfficial, (req, res) => {
-  const { purok_zone, message, priority } = req.body;
-  if (!message) return res.status(400).json({ message: 'Broadcast message is required.' });
-  let sql = "SELECT phone_number, resident_name FROM households WHERE status='Active'";
-  const params = [];
-  if (purok_zone && purok_zone !== 'ALL') { sql += ' AND purok_zone=?'; params.push(purok_zone); }
-  db.all(sql, params, (err, rows) => {
-    if (err) return res.status(500).json({ message: 'Database query error', error: err.message });
-    console.log(`[BROADCAST] ${rows.length} households (${purok_zone||'All Zones'}): "${message}"`);
-    res.json({
-      message: `Broadcast recorded for ${rows.length} household contact(s). SMS sending is not connected yet, so no messages were sent.`,
-      recipientsCount: rows.length, smsSent: false, timestamp: new Date().toISOString(),
-    });
-  });
-});
-
-// ══════════════════════════════════════════════════════════════════════════════
 // SECTION 7b: Broadcasts to rescuers and citizens
 // ══════════════════════════════════════════════════════════════════════════════
 const BROADCAST_PRIORITIES = new Set(['emergency', 'advisory', 'info']);
@@ -2725,6 +2652,21 @@ app.post('/api/broadcasts', requireOfficial, async (req, res) => {
     res.status(201).json({ message: 'Broadcast sent.', broadcast: row });
   } catch (e) {
     res.status(500).json({ message: 'Failed to send broadcast.' });
+  }
+});
+
+// GET /api/broadcasts — the dashboard's Broadcast Log: every broadcast, newest
+// first, with who sent it. Unlike the phone inbox it keeps all audiences and
+// has no 24-hour window, so officials can show what was sent and when.
+app.get('/api/broadcasts', requireOfficial, async (req, res) => {
+  try {
+    const rows = await dbAll(
+      `SELECT id, message, priority, audience, created_by, created_at FROM broadcasts
+       ORDER BY id DESC LIMIT 500`
+    );
+    res.json({ broadcasts: rows });
+  } catch (e) {
+    res.status(500).json({ message: 'Database error.' });
   }
 });
 

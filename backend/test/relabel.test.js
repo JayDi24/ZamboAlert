@@ -14,18 +14,6 @@ before(async () => {
 });
 after(async () => { await h.close(); });
 
-test('household broadcast reports that no SMS was sent', async () => {
-  const add = await h.api('POST', '/api/households', {
-    resident_name: 'Maria', household_head: 'Maria', phone_number: '0917', purok_zone: 'Purok 1',
-  }, auth);
-  assert.equal(add.status, 201);
-  const r = await h.api('POST', '/api/households/broadcast', { purok_zone: 'ALL', message: 'Evacuate now' }, auth);
-  assert.equal(r.status, 200);
-  assert.equal(r.body.smsSent, false);
-  assert.equal(r.body.recipientsCount, 1);
-  assert.equal(r.body.message, 'Broadcast recorded for 1 household contact(s). SMS sending is not connected yet, so no messages were sent.');
-});
-
 test('agency escalation is recorded, not transmitted', async () => {
   const r = await h.api('POST', '/api/manpower/escalate-agency', {
     target_barangays: ['Tetuan'], requested_agency: 'BFP', requested_units: 'Rescue boats', total_reinforcements: 5,

@@ -9,7 +9,6 @@
  *  - rescuers         (registered rescue personnel with verification status)
  *  - casualty_logs    (victim / casualty tracking)
  *  - settings         (system dispatch rules)
- *  - households       (barangay household registry)
  *  - incidents        (incident & analytics logs)
  *  - barangays        (barangay manpower inventory)
  *  - manpower_alerts  (worst-case disaster scenario alerts)
@@ -256,23 +255,6 @@ function createTables() {
         }
       });
     });
-
-    // ── Households / Resident Registry ────────────────────────────────────────
-    db.run(`
-      CREATE TABLE IF NOT EXISTS households (
-        id INTEGER PRIMARY KEY AUTOINCREMENT,
-        resident_name TEXT NOT NULL,
-        household_head TEXT NOT NULL,
-        phone_number TEXT NOT NULL,
-        purok_zone TEXT NOT NULL,
-        occupants_count INTEGER DEFAULT 1,
-        vulnerable_count INTEGER DEFAULT 0,
-        status TEXT DEFAULT 'Active',
-        latitude REAL,
-        longitude REAL,
-        created_at DATETIME DEFAULT CURRENT_TIMESTAMP
-      )
-    `);
 
     // ── Incidents & Analytics ─────────────────────────────────────────────────
     db.run(`

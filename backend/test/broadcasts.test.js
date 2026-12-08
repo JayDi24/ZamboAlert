@@ -74,6 +74,26 @@ test('broadcasts older than a day are left out of the inbox', async () => {
   assert.ok(!(await inbox(citizen.token)).includes('stale broadcast'));
 });
 
+test('officials can read the full broadcast log, newest first, with the sender', async () => {
+  const r = await h.api('GET', '/api/broadcasts', undefined, officialAuth());
+  assert.equal(r.status, 200, r.text);
+  const log = r.body.broadcasts;
+  const messages = log.map(b => b.message);
+  // The log keeps every audience and broadcasts older than the 24 h inbox window.
+  assert.ok(messages.includes('rescuers only msg'));
+  assert.ok(messages.includes('citizens only msg'));
+  assert.ok(messages.includes('stale broadcast'));
+  assert.equal(log[0].message, 'stale broadcast');
+  for (let i = 1; i < log.length; i++) assert.ok(log[i - 1].id > log[i].id);
+  assert.equal(log[0].created_by, 'broadcast.admin@example.com');
+});
+
+test('phones and anonymous callers cannot read the broadcast log', async () => {
+  assert.equal((await h.api('GET', '/api/broadcasts')).status, 401);
+  const r = await h.api('GET', '/api/broadcasts', undefined, bearer(citizen.token));
+  assert.ok(r.status === 401 || r.status === 403, `got ${r.status}`);
+});
+
 test('the inbox refuses dashboard tokens and missing tokens', async () => {
   assert.equal((await h.api('GET', '/api/broadcasts/inbox', undefined, officialAuth())).status, 403);
   assert.equal((await h.api('GET', '/api/broadcasts/inbox')).status, 401);

@@ -4,7 +4,7 @@ import {
   BarChart2,
   ClipboardList,
   Compass,
-  Home,
+  Megaphone,
   Network,
   Settings,
   ShieldAlert,
@@ -75,8 +75,8 @@ export function useDashboardData() {
   const [selectedCasualtyId, setSelectedCasualtyId] = useState(null);
   const [isFetchingCasualties, setIsFetchingCasualties] = useState(false);
 
-  const [households, setHouseholds] = useState([]);
-  const [isFetchingHouseholds, setIsFetchingHouseholds] = useState(false);
+  const [broadcasts, setBroadcasts] = useState([]);
+  const [isFetchingBroadcasts, setIsFetchingBroadcasts] = useState(false);
 
   const [incidents, setIncidents] = useState([]);
   const [isFetchingIncidents, setIsFetchingIncidents] = useState(false);
@@ -232,18 +232,18 @@ export function useDashboardData() {
     }
   };
 
-  const fetchHouseholds = async () => {
-    setIsFetchingHouseholds(true);
+  const fetchBroadcasts = async () => {
+    setIsFetchingBroadcasts(true);
     try {
-      const res = await apiFetch("/api/households");
+      const res = await apiFetch("/api/broadcasts");
       if (res.ok) {
         const data = await res.json();
-        setHouseholds(data);
+        if (Array.isArray(data.broadcasts)) setBroadcasts(data.broadcasts);
       }
     } catch (error) {
       console.error(error);
     } finally {
-      setIsFetchingHouseholds(false);
+      setIsFetchingBroadcasts(false);
     }
   };
 
@@ -295,7 +295,7 @@ export function useDashboardData() {
     fetchCasualtyLogs();
     fetchRescuerReports();
     fetchRescuers();
-    fetchHouseholds();
+    fetchBroadcasts();
     fetchIncidents();
     fetchPods();
     fetchLiveCitizenSos();
@@ -304,7 +304,7 @@ export function useDashboardData() {
       fetchCasualtyLogs();
       fetchRescuerReports();
       fetchRescuers();
-      fetchHouseholds();
+      fetchBroadcasts();
       fetchIncidents();
     }, 12000);
 
@@ -387,7 +387,7 @@ export function useDashboardData() {
       {
         title: "COMMUNITY & UNITS",
         items: [
-          { id: "residents", label: "Residents", icon: Home },
+          { id: "broadcasts", label: "Broadcast Log", icon: Megaphone, count: broadcasts.length },
           { id: "units", label: "Units & Tanods", icon: Users },
           { id: "personnel", label: "Personnel Alert", icon: ShieldAlert },
         ],
@@ -401,7 +401,7 @@ export function useDashboardData() {
         ],
       },
     ],
-    [casualtyLogs.length, pendingApprovals.length, unassignedAlerts.length],
+    [broadcasts.length, casualtyLogs.length, pendingApprovals.length, unassignedAlerts.length],
   );
 
   return {
@@ -414,8 +414,7 @@ export function useDashboardData() {
     rescuerReports,
     fetchRescuerReports,
     setCasualtyLogs,
-    households,
-    setHouseholds,
+    broadcasts,
     incidents,
     setIncidents,
     pods,
@@ -438,7 +437,7 @@ export function useDashboardData() {
     sessionUser,
     sessionRemaining,
     isFetchingCasualties,
-    isFetchingHouseholds,
+    isFetchingBroadcasts,
     isFetchingIncidents,
     isFetchingRescuers,
     flashCount,
@@ -446,7 +445,7 @@ export function useDashboardData() {
     handleDispatch,
     handleResolve,
     fetchCasualtyLogs,
-    fetchHouseholds,
+    fetchBroadcasts,
     fetchRescuers,
     fetchIncidents,
     navGroups,

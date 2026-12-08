@@ -42,7 +42,7 @@ export default function DashboardPage() {
         casualtyLogs={dashboard.casualtyLogs}
         rescuerReports={dashboard.rescuerReports}
         fetchRescuerReports={dashboard.fetchRescuerReports}
-        households={dashboard.households}
+        broadcasts={dashboard.broadcasts}
         incidents={dashboard.incidents}
         pods={dashboard.pods}
         meshState={dashboard.meshState}
@@ -61,13 +61,13 @@ export default function DashboardPage() {
         isMobileSidebarOpen={dashboard.isMobileSidebarOpen}
         setIsMobileSidebarOpen={dashboard.setIsMobileSidebarOpen}
         isFetchingCasualties={dashboard.isFetchingCasualties}
-        isFetchingHouseholds={dashboard.isFetchingHouseholds}
+        isFetchingBroadcasts={dashboard.isFetchingBroadcasts}
         isFetchingIncidents={dashboard.isFetchingIncidents}
         isFetchingRescuers={dashboard.isFetchingRescuers}
         handleDispatch={dashboard.handleDispatch}
         handleResolve={dashboard.handleResolve}
         fetchCasualtyLogs={dashboard.fetchCasualtyLogs}
-        fetchHouseholds={dashboard.fetchHouseholds}
+        fetchBroadcasts={dashboard.fetchBroadcasts}
         fetchRescuers={dashboard.fetchRescuers}
         fetchIncidents={dashboard.fetchIncidents}
         navGroups={dashboard.navGroups}

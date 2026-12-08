@@ -13,7 +13,7 @@ import {
 import { formatAlertLocation } from "./dashboardData";
 import { apiFetch } from "./dashboardApi";
 
-const BROADCAST_AUDIENCES = [
+export const BROADCAST_AUDIENCES = [
   { value: "all", label: "Everyone" },
   { value: "rescuer", label: "Rescuers" },
   { value: "citizen", label: "Citizens" },
@@ -21,7 +21,7 @@ const BROADCAST_AUDIENCES = [
 
 const BROADCAST_PRIORITIES = ["emergency", "advisory", "info"];
 
-export function BroadcastModal({ onClose }) {
+export function BroadcastModal({ onClose, onSent }) {
   const [msg, setMsg] = useState("");
   const [priority, setPriority] = useState("emergency");
   const [audience, setAudience] = useState("all");
@@ -45,6 +45,7 @@ export function BroadcastModal({ onClose }) {
         return;
       }
       setSentTo(BROADCAST_AUDIENCES.find((a) => a.value === audience)?.label || audience);
+      onSent?.();
       setTimeout(() => onClose(), 1600);
     } catch {
       setError("Cannot reach the server. The broadcast was not sent.");

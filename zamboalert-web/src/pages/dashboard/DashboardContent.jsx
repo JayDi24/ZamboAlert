@@ -20,12 +20,29 @@ import SettingsPage from "../settings/SettingsPage";
 import { fmtTime, formatAlertLocation, formatPing } from "./dashboardData";
 import { TacticalMap, PingDot, StatusBadge, RescuerBadge } from "./DashboardMap";
 import {
+  BROADCAST_AUDIENCES,
   BroadcastModal,
   MessageRescuerModal,
   DispatchModal,
 } from "./DashboardModals";
 import { apiFetch, downloadFile } from "./dashboardApi";
 import MeshNetworkPanel from "./MeshNetworkPanel";
+
+// Phones list a broadcast for 24 hours (GET /api/broadcasts/inbox).
+const BROADCAST_INBOX_MS = 24 * 60 * 60 * 1000;
+
+const PRIORITY_BADGE = {
+  emergency: "bg-red-50 text-red-700 border-red-200",
+  advisory: "bg-amber-50 text-amber-700 border-amber-200",
+  info: "bg-sky-50 text-sky-700 border-sky-200",
+};
+
+// SQLite CURRENT_TIMESTAMP is UTC "YYYY-MM-DD HH:MM:SS" with no zone marker.
+function parseServerTime(value) {
+  if (!value) return null;
+  const date = new Date(`${String(value).replace(" ", "T")}Z`);
+  return Number.isNaN(date.getTime()) ? null : date;
+}
 
 export default function DashboardContent({
   now,
@@ -34,7 +51,7 @@ export default function DashboardContent({
   casualtyLogs,
   rescuerReports = [],
   fetchRescuerReports,
-  households,
+  broadcasts = [],
   incidents,
   pods = [],
   meshState,
@@ -53,13 +70,13 @@ export default function DashboardContent({
   isMobileSidebarOpen,
   setIsMobileSidebarOpen,
   isFetchingCasualties,
-  isFetchingHouseholds,
+  isFetchingBroadcasts,
   isFetchingIncidents,
   isFetchingRescuers,
   handleDispatch,
   handleResolve,
   fetchCasualtyLogs,
-  fetchHouseholds,
+  fetchBroadcasts,
   fetchRescuers,
   fetchIncidents,
   navGroups,
@@ -70,7 +87,7 @@ export default function DashboardContent({
     map: "Tactical Command Map",
     mesh: "Mesh Network",
     alerts: "SOS Emergency Stream",
-    residents: "Resident Registry & Broadcast Log",
+    broadcasts: "Broadcast Log",
     units: "Units & Barangay Tanods",
     reports: "BDRRMO Incident Reports & Analytics",
     victims: "Victims Database & Casualty Logs",
@@ -151,7 +168,7 @@ export default function DashboardContent({
   const renderQuickOperations = () => (
     <div role="group" aria-label="Quick Operations" className="pointer-events-auto flex items-center gap-2 p-1.5 bg-white/95 backdrop-blur-md rounded-2xl border border-slate-200/80 shadow-lg">
       <MapAction icon={MessageSquare} label="Message Rescuer" onClick={() => setShowCallRescuerModal(true)} className="bg-slate-800 hover:bg-slate-900 text-white" />
-      <MapAction icon={Home} label="Residents (SMS off)" title="Resident Broadcast (SMS not connected)" onClick={() => setActiveTab("residents")} className="bg-slate-50 hover:bg-slate-100 border border-slate-200 text-slate-700" />
+      <MapAction icon={Megaphone} label="Broadcast Log" title="Open the Broadcast Log" onClick={() => setActiveTab("broadcasts")} className="bg-slate-50 hover:bg-slate-100 border border-slate-200 text-slate-700" />
     </div>
   );
 
@@ -224,56 +241,84 @@ export default function DashboardContent({
     </div>
   );
 
-  const renderResidentsTab = () => (
-    <div className="flex-1 bg-white rounded-2xl border border-slate-200 shadow-sm p-6 overflow-y-auto custom-scrollbar">
-      <div className="flex items-center justify-between mb-6">
-        <div>
-          <h2 className="text-base font-extrabold text-slate-900 tracking-tight">Resident Registry & Broadcast Log</h2>
-          <p className="text-xs text-slate-500 mt-0.5">Barangay Tumaga household directory and broadcast log (SMS not connected yet)</p>
+  const renderBroadcastsTab = () => {
+    const dayAgo = now.getTime() - BROADCAST_INBOX_MS;
+    const inInbox = (b) => (parseServerTime(b.created_at)?.getTime() ?? 0) >= dayAgo;
+    return (
+      <div className="flex-1 bg-white rounded-2xl border border-slate-200 shadow-sm p-6 overflow-y-auto custom-scrollbar">
+        <div className="flex flex-wrap items-center justify-between gap-3 mb-6">
+          <div>
+            <h2 className="text-base font-extrabold text-slate-900 tracking-tight">Broadcast Log</h2>
+            <p className="text-xs text-slate-500 mt-0.5">Every broadcast sent to rescuer and citizen phones. Phones show a broadcast for 24 hours.</p>
+          </div>
+          <div className="flex gap-2">
+            <button onClick={() => setShowBroadcast(true)} className="px-4 py-2 bg-red-700 hover:bg-red-800 text-white text-xs font-bold rounded-xl transition-all cursor-pointer flex items-center gap-2">
+              <Megaphone size={13} />
+              <span>New Broadcast</span>
+            </button>
+            <button onClick={fetchBroadcasts} disabled={isFetchingBroadcasts} className="px-4 py-2 bg-slate-100 hover:bg-slate-200 text-slate-700 text-xs font-bold rounded-xl transition-all cursor-pointer flex items-center gap-2">
+              <RefreshCw size={13} className={isFetchingBroadcasts ? "animate-spin" : ""} />
+              <span>Refresh</span>
+            </button>
+          </div>
         </div>
-        <button onClick={fetchHouseholds} disabled={isFetchingHouseholds} className="px-4 py-2 bg-slate-100 hover:bg-slate-200 text-slate-700 text-xs font-bold rounded-xl transition-all cursor-pointer flex items-center gap-2">
-          <RefreshCw size={13} className={isFetchingHouseholds ? "animate-spin" : ""} />
-          <span>Sync Directory</span>
-        </button>
-      </div>
 
-      <div className="grid grid-cols-1 sm:grid-cols-4 gap-4 mb-6">
-        <StatCard label="Total Households" value={households.length} tone="slate" />
-        <StatCard label="Active Contacts" value={households.filter((household) => household.status === "Active").length} tone="emerald" />
-        <StatCard label="Covered Residents" value={households.reduce((sum, household) => sum + (household.occupants_count || 1), 0)} tone="sky" />
-        <StatCard label="Seniors / PWD" value={households.reduce((sum, household) => sum + (household.vulnerable_count || 0), 0)} tone="amber" />
-      </div>
+        <div className="grid grid-cols-2 lg:grid-cols-4 gap-4 mb-6">
+          <StatCard label="Total Sent" value={broadcasts.length} tone="slate" />
+          <StatCard label="Emergency" value={broadcasts.filter((b) => b.priority === "emergency").length} tone="amber" />
+          <StatCard label="Advisory / Info" value={broadcasts.filter((b) => b.priority !== "emergency").length} tone="sky" />
+          <StatCard label="On Phones Now" value={broadcasts.filter(inInbox).length} tone="emerald" />
+        </div>
 
-      <div className="border border-slate-200 rounded-xl overflow-hidden">
-        <table className="w-full text-left text-xs border-collapse">
-          <thead className="bg-slate-50 border-b border-slate-200 text-slate-600 uppercase font-mono font-bold text-[10px]">
-            <tr>
-              <th className="p-3.5 pl-4">Resident Name</th>
-              <th className="p-3.5">Mobile Number</th>
-              <th className="p-3.5">Purok / Zone</th>
-              <th className="p-3.5">Occupants</th>
-              <th className="p-3.5">Status</th>
-            </tr>
-          </thead>
-          <tbody className="divide-y divide-slate-100">
-            {households.length === 0 ? (
-              <tr><td colSpan="5" className="p-8 text-center text-slate-400 italic">No registered households found.</td></tr>
-            ) : (
-              households.map((household) => (
-                <tr key={household.id} className="hover:bg-slate-50/80 transition-colors">
-                  <td className="p-3.5 pl-4 font-bold text-slate-900">{household.resident_name}</td>
-                  <td className="p-3.5 font-mono text-slate-700">{household.phone_number}</td>
-                  <td className="p-3.5 font-semibold text-slate-600">{household.purok_zone}</td>
-                  <td className="p-3.5 font-mono">{household.occupants_count} resident(s)</td>
-                  <td className="p-3.5"><span className="px-2.5 py-0.5 rounded-full text-[10px] font-bold uppercase bg-emerald-50 text-emerald-700 border border-emerald-200">{household.status || "Active"}</span></td>
-                </tr>
-              ))
-            )}
-          </tbody>
-        </table>
+        <div className="border border-slate-200 rounded-xl overflow-x-auto">
+          <table className="w-full text-left text-xs border-collapse">
+            <thead className="bg-slate-50 border-b border-slate-200 text-slate-600 uppercase font-mono font-bold text-[10px]">
+              <tr>
+                <th className="p-3.5 pl-4">Sent</th>
+                <th className="p-3.5">Priority</th>
+                <th className="p-3.5">Audience</th>
+                <th className="p-3.5">Message</th>
+                <th className="p-3.5">Sent By</th>
+                <th className="p-3.5">Phone Inbox</th>
+              </tr>
+            </thead>
+            <tbody className="divide-y divide-slate-100">
+              {broadcasts.length === 0 ? (
+                <tr><td colSpan="6" className="p-8 text-center text-slate-400 italic">No broadcasts sent yet. Use New Broadcast to send one.</td></tr>
+              ) : (
+                broadcasts.map((b) => {
+                  const sentAt = parseServerTime(b.created_at);
+                  const live = inInbox(b);
+                  return (
+                    <tr key={b.id} className="hover:bg-slate-50/80 transition-colors align-top">
+                      <td className="p-3.5 pl-4 font-mono text-slate-700 whitespace-nowrap">
+                        {sentAt ? sentAt.toLocaleString("en-PH", { month: "short", day: "numeric", hour: "2-digit", minute: "2-digit", hour12: false }) : "--"}
+                      </td>
+                      <td className="p-3.5">
+                        <span className={`px-2.5 py-0.5 rounded-full text-[10px] font-bold uppercase border ${PRIORITY_BADGE[b.priority] || PRIORITY_BADGE.info}`}>{b.priority}</span>
+                      </td>
+                      <td className="p-3.5 font-semibold text-slate-600 whitespace-nowrap">
+                        {BROADCAST_AUDIENCES.find((a) => a.value === b.audience)?.label || b.audience}
+                      </td>
+                      <td className="p-3.5 text-slate-900 max-w-md break-words">{b.message}</td>
+                      <td className="p-3.5 font-mono text-slate-500 whitespace-nowrap">{b.created_by || "--"}</td>
+                      <td className="p-3.5 whitespace-nowrap">
+                        {live ? (
+                          <span className="px-2.5 py-0.5 rounded-full text-[10px] font-bold uppercase bg-emerald-50 text-emerald-700 border border-emerald-200">Showing</span>
+                        ) : (
+                          <span className="px-2.5 py-0.5 rounded-full text-[10px] font-bold uppercase bg-slate-50 text-slate-500 border border-slate-200">Expired</span>
+                        )}
+                      </td>
+                    </tr>
+                  );
+                })
+              )}
+            </tbody>
+          </table>
+        </div>
       </div>
-    </div>
-  );
+    );
+  };
 
   const renderUnitsTab = () => (
     <div className="flex-1 bg-white rounded-2xl border border-slate-200 shadow-sm p-6 overflow-y-auto custom-scrollbar">
@@ -546,7 +591,7 @@ export default function DashboardContent({
     if (activeTab === "map") return renderMapTab();
     if (activeTab === "mesh") return <MeshNetworkPanel pods={pods} meshState={meshState} />;
     if (activeTab === "alerts") return renderAlertsTab();
-    if (activeTab === "residents") return renderResidentsTab();
+    if (activeTab === "broadcasts") return renderBroadcastsTab();
     if (activeTab === "units") return renderUnitsTab();
     if (activeTab === "reports") return renderReportsTab();
     if (activeTab === "victims") return renderVictimsTab();
@@ -613,7 +658,7 @@ export default function DashboardContent({
         {renderContent()}
       </div>
 
-      {showBroadcast && <BroadcastModal onClose={() => setShowBroadcast(false)} />}
+      {showBroadcast && <BroadcastModal onClose={() => setShowBroadcast(false)} onSent={fetchBroadcasts} />}
       {dispatchTarget && (
         <DispatchModal
           alert={dispatchTarget}
