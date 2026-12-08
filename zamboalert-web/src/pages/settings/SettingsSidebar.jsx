@@ -2,17 +2,18 @@ import { Activity, LogOut, MapPin, Settings, Shield, Sliders, User, UserCheck, W
 import { SETTINGS_TABS, getInitials } from "./settingsUtils";
 
 export default function SettingsSidebar({ profile, activeTab, setActiveTab, handleLogout, badges = {} }) {
+  const fullName = `${profile.firstName || ""} ${profile.lastName || ""}`.trim();
   return (
     <aside className="w-full md:w-64 flex-shrink-0 flex flex-col gap-4">
       <div className="bg-white rounded-xl border border-slate-200/60 p-4 shadow-sm">
         <div className="flex items-center gap-3 pb-4 border-b border-slate-100">
           <div className="w-10 h-10 rounded-full bg-red-50 border border-red-100 flex items-center justify-center text-red-600 font-bold text-xs uppercase font-mono shadow-xs">
-            {getInitials(profile.name)}
+            {getInitials(fullName)}
           </div>
           <div className="flex-1 min-w-0">
-            <h3 className="text-xs font-bold text-slate-900 truncate">{profile.name}</h3>
+            <h3 className="text-xs font-bold text-slate-900 truncate">{fullName || "Barangay Official"}</h3>
             <span className="text-[9px] font-mono font-medium text-slate-500 uppercase tracking-wide block truncate">
-              {profile.role.split(" - ")[0]}
+              {profile.jobTitle || "Barangay Official"}
             </span>
           </div>
         </div>
