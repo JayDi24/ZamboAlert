@@ -708,9 +708,12 @@ app.get('/api/telemetry', requireReader, async (req, res) => {
   // has set the gateway position on the dashboard (PUT /api/settings/gateway-location),
   // show that instead on every hardware pod. Copies only: the stored reports keep
   // the firmware value, and citizen virtual pods are untouched. A DB error here
-  // falls back to the gateway-sent values.
+  // falls back to the gateway-sent values. gatewayLocationSet tells the map
+  // whether the position came from the dashboard (true) or the firmware (false).
   const gw = await readGatewayLocation();
-  if (gw) pods = pods.map(p => ({ ...p, gatewayLat: gw.lat, gatewayLng: gw.lng }));
+  pods = pods.map(p => (gw
+    ? { ...p, gatewayLat: gw.lat, gatewayLng: gw.lng, gatewayLocationSet: true }
+    : { ...p, gatewayLocationSet: false }));
   let virtualPods;
   try {
     virtualPods = await citizenVirtualPods();

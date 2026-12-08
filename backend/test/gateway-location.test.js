@@ -60,10 +60,16 @@ test('telemetry shows the dashboard gateway position on hardware pods; null clea
   const sent = await h.api('POST', '/api/telemetry', report('A1B2'), { 'X-Gateway-Key': GATEWAY_KEY });
   assert.equal(sent.status, 202);
 
-  assert.equal((await put({ lat: 7.1, lng: 122.2 })).status, 200);
+  // An earlier test saved a position; start from none.
+  assert.equal((await put({ lat: null, lng: null })).status, 200);
   let pod = await hardwarePod('A1B2');
+  assert.equal(pod.gatewayLocationSet, false);
+
+  assert.equal((await put({ lat: 7.1, lng: 122.2 })).status, 200);
+  pod = await hardwarePod('A1B2');
   assert.equal(pod.gatewayLat, 7.1);
   assert.equal(pod.gatewayLng, 122.2);
+  assert.equal(pod.gatewayLocationSet, true);
   // Stored report keeps the firmware value.
   const stored = h.app.podTelemetry.find(p => p.nodeId === 'A1B2');
   assert.equal(stored.gatewayLat, FIRMWARE_LAT);
@@ -78,4 +84,5 @@ test('telemetry shows the dashboard gateway position on hardware pods; null clea
   pod = await hardwarePod('A1B2');
   assert.equal(pod.gatewayLat, FIRMWARE_LAT);
   assert.equal(pod.gatewayLng, FIRMWARE_LNG);
+  assert.equal(pod.gatewayLocationSet, false);
 });

@@ -59,8 +59,6 @@ function podColor() {
 
 // Citizen phone SOS virtual pods (CITIZEN_APP_GATEWAY_ID) are not a real
 // device, so they get no gateway marker.
-// Default GATEWAY_LAT/LNG in firmware/zamboalert-gateway/include/config.h.
-const GATEWAY_PLACEHOLDER = { lat: 6.912345, lng: 122.079876 };
 
 // One entry per LoRa gateway, built from the reports it forwarded. Telemetry
 // rows expire after 90 s on the backend, so a gateway is shown only while
@@ -77,21 +75,20 @@ function getGateways(pods) {
       lng: pod.gatewayLng,
       lastHeardAt: 0,
       podIds: new Set(),
+      locationSet: false,
     };
     gw.podIds.add(pod.nodeId);
     if (receivedAt >= gw.lastHeardAt) {
       gw.lastHeardAt = receivedAt;
       gw.lat = pod.gatewayLat;
       gw.lng = pod.gatewayLng;
+      gw.locationSet = pod.gatewayLocationSet === true;
     }
     byId.set(pod.gatewayId, gw);
   });
-  return [...byId.values()].map((gw) => ({
-    ...gw,
-    isPlaceholder:
-      Math.abs(gw.lat - GATEWAY_PLACEHOLDER.lat) < 1e-6 &&
-      Math.abs(gw.lng - GATEWAY_PLACEHOLDER.lng) < 1e-6,
-  }));
+  // The gateway has no GPS: until an official saves its position in
+  // Settings -> Location, it sits at the GATEWAY_LAT/LNG built into its firmware.
+  return [...byId.values()].map((gw) => ({ ...gw, isPlaceholder: !gw.locationSet }));
 }
 
 // Mapbox GL draws 512 px tiles, so one pixel at zoom 0 covers this many meters.
@@ -406,7 +403,7 @@ function fillGatewayPopup(container, gw, pods) {
   if (gw.isPlaceholder) {
     rows.push(
       line(
-        "Location not set: placeholder from firmware. Set it in Settings → Location.",
+        "Position built into the gateway firmware, not its real spot. Set it in Settings → Location.",
         "color:#b45309;font-weight:600;margin-top:2px"
       )
     );
@@ -1456,7 +1453,7 @@ export function TacticalMap({
           <div style="
             display:flex;align-items:center;justify-content:center;
             width:32px;height:32px;border-radius:10px;
-            background:#0f172a;border:2px solid #f59e0b;color:#fbbf24;
+            background:#000000;border:2px solid #000000;color:#ffffff;
             font:bold 10px monospace;box-shadow:0 3px 10px rgba(15,23,42,.45)
           ">GW</div>
         `;
@@ -1707,7 +1704,7 @@ export function TacticalMap({
                 <span>LoRa Rescuer Pod</span>
               </div>
               <div className="flex items-center gap-2">
-                <span className="w-4 h-4 rounded-md bg-slate-900 border border-amber-500 text-amber-400 flex items-center justify-center text-[7px] font-bold">
+                <span className="w-4 h-4 rounded-md bg-black text-white flex items-center justify-center text-[7px] font-bold">
                   GW
                 </span>
                 <span>LoRa Gateway</span>
