@@ -92,14 +92,18 @@ inline bool decodePacket(const uint8_t* buf, int len, MeshPacket& out) {
 }
 
 // ---------------------------------------------------------------------
-// Duplicate-suppression cache ("In-Packet Bloom Filter Routing" in the
-// spec). This is a small ring buffer of recently-seen (nodeId, seq)
-// hashes, NOT a true bit-array Bloom filter - it never gives a false
-// "already seen", only ages out old entries once the buffer wraps. For
-// a 1-gateway/2-pod pilot this is enough to stop a packet being relayed
-// back and forth in a loop. If you need a real bit-array Bloom filter
-// later (closer to Meshtastic/Wirepas), this class is the only thing
-// you'd replace.
+// Duplicate suppression: a packet-ID cache, as in Meshtastic's managed
+// flooding. Each node keeps its own cache (nothing is carried in the
+// packet), so this is neither a Bloom filter nor in-packet routing.
+// It is a ring buffer of the last SIZE (nodeId, seq) keys this node has
+// handled: a packet whose key is already there is not relayed (pods) or
+// not forwarded to the backend (gateway) again. Together with hopCount
+// (TTL) this stops a packet looping between pods.
+//
+// The key mixes nodeId and seq into 32 bits, so two different packets
+// can rarely share a key and the second is wrongly dropped as seen.
+// Old keys are overwritten once the buffer wraps; by then the packet
+// has long died out of the mesh.
 // ---------------------------------------------------------------------
 class SeenFilter {
 public:
