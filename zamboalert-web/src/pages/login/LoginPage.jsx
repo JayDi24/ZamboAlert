@@ -18,6 +18,7 @@ import LoginBrandPanel from "./LoginBrandPanel";
 import LoginFormCard from "./LoginFormCard";
 import ViewHeader from "./ViewHeader";
 import PasswordStrengthMeter from "./PasswordStrengthMeter";
+import { MIN_PASSWORD_SCORE, getPasswordStrength } from "./passwordStrength";
 
 // Tokens that let this browser skip the 2FA code for 30 days, one per email so
 // two officials can share a PC. Logout keeps them. The password is still needed.
@@ -69,12 +70,6 @@ export default function LoginPage() {
   const [showConfirmPassword, setShowConfirmPassword] = useState(false);
   const resendRef = useRef(null);
   const [mfaCode, setMfaCode] = useState("123456");
-  const [strength, setStrength] = useState({
-    score: 0,
-    label: "None",
-    color: "bg-slate-200",
-    checks: { length: false, upper: false, lower: false, number: false, special: false },
-  });
   const [notification, setNotification] = useState({ msg: "", type: "" });
   const timerRef = useRef(null);
   const notificationTimeoutRef = useRef(null);
@@ -143,34 +138,7 @@ export default function LoginPage() {
     return () => clearInterval(interval);
   }, []);
 
-  useEffect(() => {
-    const checks = {
-      length: password.length >= 8,
-      upper: /[A-Z]/.test(password),
-      lower: /[a-z]/.test(password),
-      number: /[0-9]/.test(password),
-      special: /[!@#$%^&*(),.?":{}|<>]/.test(password),
-    };
-
-    const count = Object.values(checks).filter(Boolean).length;
-    let label = "None";
-    let color = "bg-slate-200";
-
-    if (password.length > 0) {
-      if (count <= 2) {
-        label = "Weak (Insecure)";
-        color = "bg-red-700";
-      } else if (count <= 4) {
-        label = "Medium (Fair)";
-        color = "bg-amber-500";
-      } else {
-        label = "Strong (Secure)";
-        color = "bg-green-500";
-      }
-    }
-
-    setStrength({ score: count, label, color, checks });
-  }, [password]);
+  const strength = getPasswordStrength(password);
 
   
   const showNotificationMsg = (msg, type = "error") => {
@@ -295,7 +263,7 @@ export default function LoginPage() {
       showNotificationMsg("Passwords do not match!", "error");
       return;
     }
-    if (strength.score < 3) {
+    if (strength.score < MIN_PASSWORD_SCORE) {
       showNotificationMsg("Password is too weak. Please ensure it is at least medium strength.", "error");
       return;
     }
@@ -403,7 +371,7 @@ export default function LoginPage() {
       showNotificationMsg("Passwords do not match!", "error");
       return;
     }
-    if (strength.score < 3) {
+    if (strength.score < MIN_PASSWORD_SCORE) {
       showNotificationMsg("Password is too weak. Please ensure it is at least medium strength.", "error");
       return;
     }

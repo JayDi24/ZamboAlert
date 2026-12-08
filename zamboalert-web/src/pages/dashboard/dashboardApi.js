@@ -27,6 +27,20 @@ function getAuthToken() {
   }
 }
 
+/** Fired on window after the signed-in official renames themselves (detail: the new name). */
+export const SESSION_USER_EVENT = 'zamboalert:session-user';
+
+/** Stores the official's new display name in the saved session and tells open views. */
+export function updateSessionUserName(name) {
+  try {
+    const saved = JSON.parse(localStorage.getItem(AUTH_STORAGE_KEY) || 'null');
+    if (saved) localStorage.setItem(AUTH_STORAGE_KEY, JSON.stringify({ ...saved, user: name }));
+  } catch {
+    // A damaged session is left for the login check to clear.
+  }
+  window.dispatchEvent(new CustomEvent(SESSION_USER_EVENT, { detail: name }));
+}
+
 /** The backend rejected the session: clear it and return to the login page. */
 function handleUnauthorized() {
   localStorage.removeItem(AUTH_STORAGE_KEY);

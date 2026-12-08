@@ -1,5 +1,16 @@
 import { Lock, Save, Sliders, User } from "lucide-react";
-import { NOTIFICATION_ITEMS } from "./settingsUtils";
+import PasswordStrengthMeter from "../login/PasswordStrengthMeter";
+
+// users.created_at is SQLite CURRENT_TIMESTAMP text ("YYYY-MM-DD HH:MM:SS", UTC).
+function formatJoined(createdAt) {
+  if (!createdAt) return "—";
+  const text = String(createdAt);
+  const iso = /[zZ]|[+-]\d\d:?\d\d$/.test(text) ? text : `${text.replace(" ", "T")}Z`;
+  const date = new Date(iso);
+  return Number.isNaN(date.getTime())
+    ? "—"
+    : date.toLocaleDateString("en-PH", { month: "short", day: "numeric", year: "numeric" });
+}
 
 export default function AccountTab({
   profile,
@@ -9,9 +20,11 @@ export default function AccountTab({
   passwords,
   setPasswords,
   handleProfileSave,
+  profileLoaded,
+  profileSaving,
   handleSecuritySave,
-  notificationSettings,
-  handleToggleNotif,
+  passwordStrength,
+  passwordSaving,
 }) {
   return (
     <div className="space-y-6 animate-in fade-in-30 duration-200 flex-grow">
@@ -33,55 +46,81 @@ export default function AccountTab({
             <User size={13} className="text-slate-400" />
           </div>
           <form onSubmit={handleProfileSave} className="space-y-3.5">
-            <div className="space-y-1">
-              <label className="text-[10px] font-bold text-slate-500 uppercase">Administrator Name</label>
-              <input
-                type="text"
-                value={profile.name}
-                onChange={(e) => setProfile({ ...profile, name: e.target.value })}
-                className="w-full bg-white border border-slate-200/80 rounded px-2.5 py-1.5 text-xs text-slate-900 focus:outline-none focus:ring-1 focus:ring-red-500/30 focus:border-red-500"
-                placeholder="Full name"
-              />
+            <div className="grid grid-cols-2 gap-3">
+              <div className="space-y-1">
+                <label htmlFor="profile-firstName" className="text-[10px] font-bold text-slate-500 uppercase">First Name</label>
+                <input
+                  id="profile-firstName"
+                  type="text"
+                  value={profile.firstName}
+                  onChange={(e) => setProfile({ ...profile, firstName: e.target.value })}
+                  maxLength={60}
+                  disabled={!profileLoaded}
+                  className="w-full bg-white border border-slate-200/80 rounded px-2.5 py-1.5 text-xs text-slate-900 focus:outline-none focus:ring-1 focus:ring-red-500/30 focus:border-red-500 disabled:bg-slate-100"
+                  placeholder="First name"
+                />
+              </div>
+              <div className="space-y-1">
+                <label htmlFor="profile-lastName" className="text-[10px] font-bold text-slate-500 uppercase">Last Name</label>
+                <input
+                  id="profile-lastName"
+                  type="text"
+                  value={profile.lastName}
+                  onChange={(e) => setProfile({ ...profile, lastName: e.target.value })}
+                  maxLength={60}
+                  disabled={!profileLoaded}
+                  className="w-full bg-white border border-slate-200/80 rounded px-2.5 py-1.5 text-xs text-slate-900 focus:outline-none focus:ring-1 focus:ring-red-500/30 focus:border-red-500 disabled:bg-slate-100"
+                  placeholder="Last name"
+                />
+              </div>
             </div>
             <div className="space-y-1">
-              <label className="text-[10px] font-bold text-slate-500 uppercase">Government Email</label>
+              <label htmlFor="profile-email" className="text-[10px] font-bold text-slate-500 uppercase">Government Email</label>
               <input
+                id="profile-email"
                 type="email"
                 value={profile.email}
-                onChange={(e) => setProfile({ ...profile, email: e.target.value })}
-                className="w-full bg-white border border-slate-200/80 rounded px-2.5 py-1.5 text-xs text-slate-900 focus:outline-none focus:ring-1 focus:ring-red-500/30 focus:border-red-500"
-                placeholder="Email address"
+                readOnly
+                className="w-full bg-slate-100 border border-slate-200/80 rounded px-2.5 py-1.5 text-xs text-slate-500 cursor-not-allowed focus:outline-none"
               />
+              <p className="text-[9px] text-slate-400">Your sign-in email and where 2FA codes are sent. It can't be changed here.</p>
             </div>
             <div className="space-y-1">
-              <label className="text-[10px] font-bold text-slate-500 uppercase">Role / Title</label>
+              <label htmlFor="profile-jobTitle" className="text-[10px] font-bold text-slate-500 uppercase">Role / Title</label>
               <input
+                id="profile-jobTitle"
                 type="text"
-                value={profile.role}
-                onChange={(e) => setProfile({ ...profile, role: e.target.value })}
-                className="w-full bg-white border border-slate-200/80 rounded px-2.5 py-1.5 text-xs text-slate-900 focus:outline-none focus:ring-1 focus:ring-red-500/30 focus:border-red-500"
-                placeholder="Role or Office title"
+                value={profile.jobTitle}
+                onChange={(e) => setProfile({ ...profile, jobTitle: e.target.value })}
+                maxLength={80}
+                disabled={!profileLoaded}
+                className="w-full bg-white border border-slate-200/80 rounded px-2.5 py-1.5 text-xs text-slate-900 focus:outline-none focus:ring-1 focus:ring-red-500/30 focus:border-red-500 disabled:bg-slate-100"
+                placeholder="e.g. Barangay Captain"
               />
             </div>
             <div className="space-y-1">
-              <label className="text-[10px] font-bold text-slate-500 uppercase">Assigned Base / Station</label>
+              <label htmlFor="profile-station" className="text-[10px] font-bold text-slate-500 uppercase">Assigned Base / Station</label>
               <input
+                id="profile-station"
                 type="text"
                 value={profile.station}
                 onChange={(e) => setProfile({ ...profile, station: e.target.value })}
-                className="w-full bg-white border border-slate-200/80 rounded px-2.5 py-1.5 text-xs text-slate-900 focus:outline-none focus:ring-1 focus:ring-red-500/30 focus:border-red-500"
-                placeholder="Command center details"
+                maxLength={80}
+                disabled={!profileLoaded}
+                className="w-full bg-white border border-slate-200/80 rounded px-2.5 py-1.5 text-xs text-slate-900 focus:outline-none focus:ring-1 focus:ring-red-500/30 focus:border-red-500 disabled:bg-slate-100"
+                placeholder="e.g. Tumaga Barangay Hall"
               />
             </div>
             <div className="flex items-center justify-between text-[10px] text-slate-400 font-mono pt-1">
-              <span>Joined: {profile.joinedDate}</span>
+              <span>Joined: {formatJoined(profile.createdAt)}</span>
             </div>
             <button
               type="submit"
-              className="w-full py-2 bg-slate-900 hover:bg-slate-800 text-white rounded text-xs font-semibold tracking-wide transition-colors cursor-pointer flex items-center justify-center gap-1.5"
+              disabled={!profileLoaded || profileSaving}
+              className="w-full py-2 bg-slate-900 hover:bg-slate-800 disabled:bg-slate-400 disabled:cursor-not-allowed text-white rounded text-xs font-semibold tracking-wide transition-colors cursor-pointer flex items-center justify-center gap-1.5"
             >
               <Save size={12} />
-              Save Profile Changes
+              {profileSaving ? "Saving…" : "Save Profile Changes"}
             </button>
           </form>
         </div>
@@ -135,9 +174,11 @@ export default function AccountTab({
             </div>
             <form onSubmit={handleSecuritySave} className="space-y-3">
               <div className="space-y-1">
-                <label className="text-[10px] font-bold text-slate-500 uppercase">Current Password</label>
+                <label htmlFor="password-current" className="text-[10px] font-bold text-slate-500 uppercase">Current Password</label>
                 <input
+                  id="password-current"
                   type="password"
+                  autoComplete="current-password"
                   value={passwords.current}
                   onChange={(e) => setPasswords({ ...passwords, current: e.target.value })}
                   className="w-full bg-white border border-slate-200/80 rounded px-2.5 py-1.2 text-xs focus:outline-none focus:ring-1 focus:ring-red-500/30 focus:border-red-500"
@@ -148,9 +189,11 @@ export default function AccountTab({
 
               <div className="grid grid-cols-2 gap-3">
                 <div className="space-y-1">
-                  <label className="text-[10px] font-bold text-slate-500 uppercase">New Password</label>
+                  <label htmlFor="password-new" className="text-[10px] font-bold text-slate-500 uppercase">New Password</label>
                   <input
+                    id="password-new"
                     type="password"
+                    autoComplete="new-password"
                     value={passwords.new}
                     onChange={(e) => setPasswords({ ...passwords, new: e.target.value })}
                     className="w-full bg-white border border-slate-200/80 rounded px-2.5 py-1.2 text-xs focus:outline-none focus:ring-1 focus:ring-red-500/30 focus:border-red-500"
@@ -159,9 +202,11 @@ export default function AccountTab({
                   />
                 </div>
                 <div className="space-y-1">
-                  <label className="text-[10px] font-bold text-slate-500 uppercase">Confirm Password</label>
+                  <label htmlFor="password-confirm" className="text-[10px] font-bold text-slate-500 uppercase">Confirm Password</label>
                   <input
+                    id="password-confirm"
                     type="password"
+                    autoComplete="new-password"
                     value={passwords.confirm}
                     onChange={(e) => setPasswords({ ...passwords, confirm: e.target.value })}
                     className="w-full bg-white border border-slate-200/80 rounded px-2.5 py-1.2 text-xs focus:outline-none focus:ring-1 focus:ring-red-500/30 focus:border-red-500"
@@ -170,46 +215,23 @@ export default function AccountTab({
                   />
                 </div>
               </div>
+              <PasswordStrengthMeter strength={passwordStrength} password={passwords.new} />
+              {passwords.confirm && passwords.confirm !== passwords.new && (
+                <p className="text-[10px] text-red-700">Passwords do not match.</p>
+              )}
 
               <button
                 type="submit"
-                className="w-full py-2 bg-red-700 hover:bg-red-800 text-white rounded text-xs font-semibold tracking-wide transition-colors cursor-pointer flex items-center justify-center gap-1.5"
+                disabled={passwordSaving}
+                className="w-full py-2 bg-red-700 hover:bg-red-800 disabled:bg-red-300 disabled:cursor-not-allowed text-white rounded text-xs font-semibold tracking-wide transition-colors cursor-pointer flex items-center justify-center gap-1.5"
               >
                 <Lock size={12} />
-                Change Admin Password
+                {passwordSaving ? "Changing…" : "Change Admin Password"}
               </button>
+              <p className="text-[9px] text-slate-400">
+                Also changes your password in the mobile app. Remembered browsers will ask for a 2FA code again.
+              </p>
             </form>
-          </div>
-        </div>
-      </div>
-
-      <div className="grid grid-cols-1 lg:grid-cols-2 gap-6 pt-4 border-t border-slate-100">
-        <div className="space-y-4">
-          <span className="text-[10px] font-bold text-slate-700 tracking-wider uppercase font-mono block">
-            Sound & Alert Notifications
-          </span>
-          <div className="space-y-3.5 bg-slate-50/20 p-4 border border-slate-100 rounded-xl">
-            {NOTIFICATION_ITEMS.map((notif) => (
-              <div key={notif.id} className="flex items-start justify-between gap-4">
-                <div className="flex-1">
-                  <span className="text-[10.5px] font-bold text-slate-900 block">{notif.label}</span>
-                  <span className="text-[9px] text-slate-500 block leading-tight mt-0.5">{notif.desc}</span>
-                </div>
-                <button
-                  type="button"
-                  onClick={() => handleToggleNotif(notif.id)}
-                  className={`relative inline-flex h-4.5 w-8 flex-shrink-0 cursor-pointer rounded-full border-2 border-transparent transition-colors duration-200 ease-in-out focus:outline-none ${
-                    notificationSettings[notif.id] ? "bg-red-600" : "bg-slate-300"
-                  }`}
-                >
-                  <span
-                    className={`pointer-events-none inline-block h-3.5 w-3.5 transform rounded-full bg-white shadow-xs ring-0 transition duration-200 ease-in-out ${
-                      notificationSettings[notif.id] ? "translate-x-3.5" : "translate-x-0"
-                    }`}
-                  />
-                </button>
-              </div>
-            ))}
           </div>
         </div>
       </div>

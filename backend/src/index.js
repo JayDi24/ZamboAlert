@@ -152,6 +152,23 @@ function minutesUntil(ts) {
   return Math.max(1, Math.ceil((Number(ts) - Date.now()) / 60000));
 }
 
+/**
+ * Counts one wrong password for a user; the MAX_LOGIN_FAILURES-th starts a
+ * lockout and resets the counter. Returns the lockout end time if the account
+ * is now locked, else null.
+ */
+async function recordWrongPassword(userId) {
+  await dbRun(
+    `UPDATE users SET
+       lockout_until = CASE WHEN COALESCE(failed_attempts,0)+1 >= ? THEN ? ELSE lockout_until END,
+       failed_attempts = CASE WHEN COALESCE(failed_attempts,0)+1 >= ? THEN 0 ELSE COALESCE(failed_attempts,0)+1 END
+     WHERE id=?`,
+    [MAX_LOGIN_FAILURES, Date.now() + LOCKOUT_MS, MAX_LOGIN_FAILURES, userId]
+  );
+  const after = await dbGet('SELECT lockout_until FROM users WHERE id=?', [userId]);
+  return after && after.lockout_until && Number(after.lockout_until) > Date.now() ? after.lockout_until : null;
+}
+
 function lockoutMessage(lockoutUntil) {
   const n = minutesUntil(lockoutUntil);
   return `Too many failed sign-in attempts. Try again in ${n} minute${n === 1 ? '' : 's'}.`;
@@ -1430,16 +1447,9 @@ app.post('/api/auth/login', async (req, res) => {
       if (!sha256Match && !bcryptMatch) {
         try {
           // Count the failure; the 5th one starts a lockout and resets the counter.
-          await dbRun(
-            `UPDATE users SET
-               lockout_until = CASE WHEN COALESCE(failed_attempts,0)+1 >= ? THEN ? ELSE lockout_until END,
-               failed_attempts = CASE WHEN COALESCE(failed_attempts,0)+1 >= ? THEN 0 ELSE COALESCE(failed_attempts,0)+1 END
-             WHERE id=?`,
-            [MAX_LOGIN_FAILURES, Date.now() + LOCKOUT_MS, MAX_LOGIN_FAILURES, user.id]
-          );
-          const after = await dbGet('SELECT lockout_until FROM users WHERE id=?', [user.id]);
-          if (after && after.lockout_until && Number(after.lockout_until) > Date.now()) {
-            const msg = lockoutMessage(after.lockout_until);
+          const lockedUntil = await recordWrongPassword(user.id);
+          if (lockedUntil) {
+            const msg = lockoutMessage(lockedUntil);
             return res.status(429).json({ error: msg, message: msg });
           }
         } catch (e) {
@@ -2314,6 +2324,103 @@ app.post('/api/admin/officials/:id/reject', async (req, res) => {
 
 // GET /api/officials — dashboard list of official accounts, pending first then newest.
 // isSelf compares with the email in the verify-2fa JWT (it carries no user id).
+// ── Signed-in official's own profile (Settings → Account) ─────────────────────
+// The account is found by the email in the JWT. Email is not editable here: it is
+// the login name and where 2FA codes go, so changing it would need re-verification.
+const PROFILE_LIMITS = { firstName: 60, lastName: 60, jobTitle: 80, station: 80 };
+
+function officialProfile(u) {
+  return {
+    firstName: u.first_name || '', lastName: u.last_name || '', email: u.email,
+    jobTitle: u.job_title || '', station: u.station || '', createdAt: u.created_at,
+  };
+}
+
+async function findSignedInOfficial(req) {
+  const email = String(req.official.email || '').toLowerCase();
+  return email ? dbGet('SELECT * FROM users WHERE LOWER(email)=?', [email]) : null;
+}
+
+app.get('/api/officials/me', requireOfficial, async (req, res) => {
+  try {
+    const user = await findSignedInOfficial(req);
+    if (!user) return res.status(404).json({ message: 'Account not found.' });
+    res.json(officialProfile(user));
+  } catch (err) {
+    res.status(500).json({ message: 'Failed to load profile.' });
+  }
+});
+
+app.put('/api/officials/me', requireOfficial, async (req, res) => {
+  const body = req.body || {};
+  const values = {};
+  for (const [field, max] of Object.entries(PROFILE_LIMITS)) {
+    const raw = body[field] === undefined || body[field] === null ? '' : body[field];
+    if (typeof raw !== 'string') return res.status(400).json({ message: `${field} must be text.` });
+    const v = raw.trim();
+    if (v.length > max) return res.status(400).json({ message: `${field} must be at most ${max} characters.` });
+    values[field] = v;
+  }
+  if (!values.firstName || !values.lastName) {
+    return res.status(400).json({ message: 'First name and last name are required.' });
+  }
+  try {
+    const user = await findSignedInOfficial(req);
+    if (!user) return res.status(404).json({ message: 'Account not found.' });
+    await dbRun('UPDATE users SET first_name=?, last_name=?, job_title=?, station=? WHERE id=?',
+      [values.firstName, values.lastName, values.jobTitle || null, values.station || null, user.id]);
+    res.json(officialProfile(await dbGet('SELECT * FROM users WHERE id=?', [user.id])));
+  } catch (err) {
+    res.status(500).json({ message: 'Failed to save profile.' });
+  }
+});
+
+// Change the signed-in official's password. Checks the current one (a wrong
+// guess counts toward the same lockout as login), then writes both hashes so
+// the mobile and web logins keep working, and forgets remembered browsers as a
+// password reset does.
+const PASSWORD_MIN = 8;
+const PASSWORD_MAX = 128;
+
+app.post('/api/officials/me/password', requireOfficial, async (req, res) => {
+  const { currentPassword, newPassword } = req.body || {};
+  const bad = message => res.status(400).json({ error: message, message });
+  if (typeof currentPassword !== 'string' || !currentPassword ||
+      typeof newPassword !== 'string' || !newPassword) {
+    return bad('Current password and new password are required.');
+  }
+  if (newPassword.length < PASSWORD_MIN || newPassword.length > PASSWORD_MAX) {
+    return bad(`New password must be ${PASSWORD_MIN} to ${PASSWORD_MAX} characters.`);
+  }
+  if (newPassword === currentPassword) return bad('New password must be different from the current one.');
+
+  try {
+    const user = await findSignedInOfficial(req);
+    if (!user) return res.status(404).json({ message: 'Account not found.' });
+    if (user.lockout_until && Number(user.lockout_until) > Date.now()) {
+      const msg = lockoutMessage(user.lockout_until);
+      return res.status(429).json({ error: msg, message: msg });
+    }
+    const matches = user.password_hash === sha256(currentPassword) ||
+      (!!user.password_bcrypt && await bcrypt.compare(currentPassword, user.password_bcrypt));
+    if (!matches) {
+      const lockedUntil = await recordWrongPassword(user.id);
+      if (lockedUntil) {
+        const msg = lockoutMessage(lockedUntil);
+        return res.status(429).json({ error: msg, message: msg });
+      }
+      return bad('Current password is incorrect.');
+    }
+
+    await dbRun('UPDATE users SET password_hash=?, password_bcrypt=?, failed_attempts=0, lockout_until=NULL WHERE id=?',
+      [sha256(newPassword), await bcrypt.hash(newPassword, 10), user.id]);
+    await dbRun('DELETE FROM trusted_devices WHERE user_id=?', [user.id]);
+    res.json({ success: true, message: 'Password changed. Use the new password next time you sign in.' });
+  } catch (err) {
+    res.status(500).json({ message: 'Failed to change password.' });
+  }
+});
+
 app.get('/api/officials', requireOfficial, async (req, res) => {
   try {
     const selfEmail = String(req.official.email || '').toLowerCase();

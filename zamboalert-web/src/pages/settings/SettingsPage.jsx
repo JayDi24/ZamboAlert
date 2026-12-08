@@ -10,7 +10,8 @@ import RescuersTab from "./RescuersTab";
 import OfficialsTab from "./OfficialsTab";
 import LocationTab from "./LocationTab";
 import GatewaySetupTab from "./GatewaySetupTab";
-import { apiFetch } from "../dashboard/dashboardApi";
+import { apiFetch, updateSessionUserName } from "../dashboard/dashboardApi";
+import { MIN_PASSWORD_SCORE, getPasswordStrength } from "../login/passwordStrength";
 import ConfirmDeleteRescuerModal from "../../components/ConfirmDeleteRescuerModal";
 
 export default function SettingsPage() {
@@ -24,12 +25,36 @@ export default function SettingsPage() {
   };
 
   const [profile, setProfile] = useState({
-    name: "",
+    firstName: "",
+    lastName: "",
     email: "",
-    role: "",
+    jobTitle: "",
     station: "",
-    joinedDate: "",
+    createdAt: "",
   });
+  const [profileLoaded, setProfileLoaded] = useState(false);
+  const [profileSaving, setProfileSaving] = useState(false);
+
+  useEffect(() => {
+    let cancelled = false;
+    (async () => {
+      try {
+        const response = await apiFetch("/api/officials/me");
+        if (!response.ok) throw new Error("load failed");
+        const data = await response.json();
+        if (!cancelled) {
+          setProfile(data);
+          setProfileLoaded(true);
+        }
+      } catch (err) {
+        console.error("Failed to load profile", err);
+        if (!cancelled) showToast("Could not load your profile from the backend.");
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, []);
 
   const [rules, setRules] = useState({
     requireRescuerApproval: true,
@@ -44,26 +69,77 @@ export default function SettingsPage() {
     confirm: "",
   });
 
-  const [notificationSettings, setNotificationSettings] = useState({
-    emailAlerts: true,
-    browserSound: true,
-    highPrioritySMS: true,
-    autoCallZcdrrmo: true,
-    weeklyReport: false,
-  });
-
-  const handleProfileSave = (e) => {
+  const handleProfileSave = async (e) => {
     e.preventDefault();
-    showToast("Profile updates are not connected to the backend yet.");
-  };
-
-  const handleSecuritySave = (e) => {
-    e.preventDefault();
-    if (passwords.new !== passwords.confirm) {
-      alert("New password and confirm password do not match.");
+    if (!profile.firstName.trim() || !profile.lastName.trim()) {
+      showToast("First name and last name are required.");
       return;
     }
-    showToast("Password changes are not connected to the backend yet.");
+    setProfileSaving(true);
+    try {
+      const response = await apiFetch("/api/officials/me", {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          firstName: profile.firstName,
+          lastName: profile.lastName,
+          jobTitle: profile.jobTitle,
+          station: profile.station,
+        }),
+      });
+      const data = await response.json().catch(() => ({}));
+      if (!response.ok) {
+        showToast(data.message || "Failed to save profile.");
+        return;
+      }
+      setProfile(data);
+      updateSessionUserName(`${data.firstName} ${data.lastName}`.trim());
+      showToast("Profile saved.");
+    } catch (err) {
+      console.error("Failed to save profile", err);
+      showToast("Error saving profile.");
+    } finally {
+      setProfileSaving(false);
+    }
+  };
+
+  const [passwordSaving, setPasswordSaving] = useState(false);
+  const passwordStrength = getPasswordStrength(passwords.new);
+
+  const handleSecuritySave = async (e) => {
+    e.preventDefault();
+    if (passwords.new !== passwords.confirm) {
+      showToast("New password and confirm password do not match.");
+      return;
+    }
+    if (passwords.new.length < 8 || passwordStrength.score < MIN_PASSWORD_SCORE) {
+      showToast("New password is too weak: use at least 8 characters and medium strength.");
+      return;
+    }
+    if (passwords.new === passwords.current) {
+      showToast("New password must be different from the current one.");
+      return;
+    }
+    setPasswordSaving(true);
+    try {
+      const response = await apiFetch("/api/officials/me/password", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ currentPassword: passwords.current, newPassword: passwords.new }),
+      });
+      const data = await response.json().catch(() => ({}));
+      if (!response.ok) {
+        showToast(data.message || "Failed to change password.");
+        return;
+      }
+      setPasswords({ current: "", new: "", confirm: "" });
+      showToast(data.message || "Password changed.");
+    } catch (err) {
+      console.error("Failed to change password", err);
+      showToast("Error changing password.");
+    } finally {
+      setPasswordSaving(false);
+    }
   };
 
   const handleToggleRule = async (key) => {
@@ -91,10 +167,6 @@ export default function SettingsPage() {
       console.error("Failed to save rule setting", err);
       showToast("Error updating setting in backend database.");
     }
-  };
-
-  const handleToggleNotif = (key) => {
-    setNotificationSettings((prev) => ({ ...prev, [key]: !prev[key] }));
   };
 
   const [lat, setLat] = useState("6.9214");
@@ -698,9 +770,11 @@ export default function SettingsPage() {
                   passwords={passwords}
                   setPasswords={setPasswords}
                   handleProfileSave={handleProfileSave}
+                  profileLoaded={profileLoaded}
+                  profileSaving={profileSaving}
                   handleSecuritySave={handleSecuritySave}
-                  notificationSettings={notificationSettings}
-                  handleToggleNotif={handleToggleNotif}
+                  passwordStrength={passwordStrength}
+                  passwordSaving={passwordSaving}
                 />
               )}
 

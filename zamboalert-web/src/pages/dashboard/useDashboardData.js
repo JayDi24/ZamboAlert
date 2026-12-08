@@ -12,7 +12,7 @@ import {
 } from "lucide-react";
 import { useNavigate } from "react-router-dom";
 import { CITIZEN_APP_GATEWAY_ID, INITIAL_ALERTS, INITIAL_RESCUERS, useNow } from "./dashboardData";
-import { apiFetch, fetchCitizenSos, fetchTelemetry } from "./dashboardApi";
+import { SESSION_USER_EVENT, apiFetch, fetchCitizenSos, fetchTelemetry } from "./dashboardApi";
 import { initialMeshState, updateMeshLog } from "./meshRelay";
 
 const formatLat = (value) =>
@@ -125,6 +125,13 @@ export function useDashboardData() {
       navigate("/login");
     }
   }, [navigate]);
+
+  // Settings → Account can rename the signed-in official.
+  useEffect(() => {
+    const onRename = (e) => setSessionUser(e.detail || "Barangay Admin");
+    window.addEventListener(SESSION_USER_EVENT, onRename);
+    return () => window.removeEventListener(SESSION_USER_EVENT, onRename);
+  }, []);
 
   useEffect(() => {
     const tick = setInterval(() => setFlashCount((count) => count + 1), 800);

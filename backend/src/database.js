@@ -93,6 +93,9 @@ function createTables() {
       'lockout_until INTEGER',
       'doc_upload_token_hash TEXT',
       'doc_upload_token_expires INTEGER',
+      // Dashboard official's own profile (Settings → Account): free-text office title and station.
+      'job_title TEXT',
+      'station TEXT',
     ];
     typedUserCols.forEach(def => {
       db.run(`ALTER TABLE users ADD COLUMN ${def}`, () => {});
