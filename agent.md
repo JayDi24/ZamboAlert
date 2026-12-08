@@ -22,7 +22,7 @@ During typhoons, floods, and storm surges, Zamboanga City often loses cellular a
 |-------|------------|
 | **Citizen** | Mobile app broadcasts offline SOS via BLE |
 | **Rescuer** | Wearable ESP32 pod + mobile app for radar/map/pods/logs |
-| **Barangay official** | Web dashboard for tactical map, dispatch, broadcasts, manpower |
+| **Barangay official** | Web dashboard for tactical map, dispatch, broadcasts |
 
 ### End-to-end data flow
 
@@ -65,7 +65,7 @@ ZamboAlert-merge/
 | `backend/` | Auth for mobile users, LoRa telemetry ingest/read, simple rescuer-approval admin UI |
 | `zamboalert-app/` | Single Expo app branching on role: Citizen vs Rescuer |
 | `zamboalert-web/` | Officials dashboard (Vite) |
-| `zamboalert-web/backend/` | Admin portal API (SQLite): officials auth, broadcasts, incidents, manpower |
+| `zamboalert-web/backend/` | Admin portal API (SQLite): officials auth, broadcasts, incidents |
 | `firmware/zamboalert-pod/` | Portable rescuer node firmware |
 | `firmware/zamboalert-gateway/` | Fixed barangay hall bridge firmware |
 
@@ -217,8 +217,7 @@ zamboalert-web/
 │   └── pages/
 │       ├── login/               # register, verify, 2FA, forgot password
 │       ├── dashboard/           # map, SOS, residents, units, reports, approvals…
-│       ├── settings/            # account, activity, rescuers, location
-│       └── personnel-alert/     # manpower matrix / mutual aid
+│       └── settings/            # account, activity, rescuers, location
 └── backend/                     # separate Express + SQLite API
     ├── server.js                # ~1460 lines, all routes
     ├── zamboalert.db
@@ -232,7 +231,6 @@ zamboalert-web/
 | `/login` | public | Officials login/register/2FA |
 | `/dashboard` | PrivateRoute | Main ops dashboard |
 | `/settings` | private | Settings |
-| `/personnel-alert`, `/manpower-alert` | private | Manpower UI |
 
 Session: JWT in `localStorage` as `{ user, token, expiry }` (~1h). Key: `zamboalert_auth`.
 
@@ -244,7 +242,6 @@ Session: JWT in `localStorage` as `{ user, token, expiry }` (~1h). Key: `zamboal
 | `victims` | Casualty DB |
 | `broadcasts` | Broadcast Log: every message sent to rescuer/citizen phones |
 | `units` | Rescuers/tanods status & dispatch |
-| `personnel` | Manpower / mutual aid |
 | `reports` | Incident analytics + CSV |
 | `approvals` | Pending rescuer approvals |
 | `settings` | Embedded settings |
@@ -262,10 +259,9 @@ Key route groups:
 - `/api/settings` — key/value ops rules
 - `/api/broadcasts` — send to phones + Broadcast Log; phones read `/api/broadcasts/inbox`
 - `/api/incidents` — analytics + CSV export
-- `/api/manpower/*` — barangay inventory, deficit alerts, mutual-aid transfer, agency escalation
 
 #### SQLite tables
-`users`, `rescuers`, `casualty_logs`, `settings`, `broadcasts`, `incidents`, `barangays`, `manpower_alerts`, `manpower_transfers`, `manpower_escalations`
+`users`, `rescuers`, `casualty_logs`, `settings`, `broadcasts`, `incidents`
 
 Firebase Admin may init if env set; **Firestore is not used in route handlers**.
 
@@ -481,7 +477,6 @@ pio run -d firmware/zamboalert-gateway -t upload
 | Barangay tactical map + dispatch | Yes (web) |
 | Broadcasts to phones + log | Yes (app inbox, 24 h) |
 | Incident analytics + CSV | Yes |
-| Manpower / mutual aid / escalation | Yes (web) |
 | SMS / real cellular fallback | Stub only |
 | Shared single database | No — intentional split |
 | WebSockets push | No — polling |

@@ -15,7 +15,6 @@ import {
 } from "lucide-react";
 import RescuerReviewModal from "../../components/RescuerReviewModal";
 import ConfirmDeleteRescuerModal from "../../components/ConfirmDeleteRescuerModal";
-import PersonnelPage from "../personnel-alert/PersonnelAlertPage";
 import SettingsPage from "../settings/SettingsPage";
 import { fmtTime, formatAlertLocation, formatPing } from "./dashboardData";
 import { TacticalMap, PingDot, StatusBadge, RescuerBadge } from "./DashboardMap";
@@ -92,7 +91,6 @@ export default function DashboardContent({
     reports: "BDRRMO Incident Reports & Analytics",
     victims: "Victims Database & Casualty Logs",
     approvals: "Rescuer Verification Approvals",
-    personnel: "Personnel Alert & Manpower Defense",
     settings: "System Settings & Configuration",
   }[activeTab] || "Operations Dashboard";
 
@@ -596,7 +594,6 @@ export default function DashboardContent({
     if (activeTab === "reports") return renderReportsTab();
     if (activeTab === "victims") return renderVictimsTab();
     if (activeTab === "approvals") return renderApprovalsTab();
-    if (activeTab === "personnel" || activeTab === "manpower") return <PersonnelPage />;
     if (activeTab === "settings") return <div className="flex-1 bg-white rounded-2xl border border-slate-200 shadow-sm overflow-y-auto custom-scrollbar flex flex-col"><SettingsPage /></div>;
     return renderMapTab();
   };

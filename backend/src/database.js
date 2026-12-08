@@ -10,10 +10,6 @@
  *  - casualty_logs    (victim / casualty tracking)
  *  - settings         (system dispatch rules)
  *  - incidents        (incident & analytics logs)
- *  - barangays        (barangay manpower inventory)
- *  - manpower_alerts  (worst-case disaster scenario alerts)
- *  - manpower_transfers (cross-barangay mutual aid)
- *  - manpower_escalations (external agency escalations)
  *  - citizen_sos      (citizen phone GPS SOS and its dispatch progress)
  *  - citizen_sos_photos (one optional photo per citizen SOS)
  *  - broadcasts       (official broadcasts to rescuers, citizens, or both)
@@ -286,91 +282,6 @@ function createTables() {
         priority TEXT NOT NULL DEFAULT 'emergency',
         audience TEXT NOT NULL DEFAULT 'all',
         created_by TEXT,
-        created_at DATETIME DEFAULT CURRENT_TIMESTAMP
-      )
-    `);
-
-    // ── Barangays (manpower inventory) ────────────────────────────────────────
-    db.run(`
-      CREATE TABLE IF NOT EXISTS barangays (
-        id INTEGER PRIMARY KEY AUTOINCREMENT,
-        name TEXT UNIQUE NOT NULL,
-        district TEXT NOT NULL,
-        population INTEGER NOT NULL,
-        households INTEGER NOT NULL,
-        risk_level TEXT NOT NULL,
-        active_sar INTEGER DEFAULT 10,
-        active_tanods INTEGER DEFAULT 20,
-        active_medics INTEGER DEFAULT 6,
-        active_logistics INTEGER DEFAULT 8,
-        active_boat_crews INTEGER DEFAULT 4,
-        rescue_boats INTEGER DEFAULT 2,
-        ambulances INTEGER DEFAULT 1,
-        contact_person TEXT,
-        contact_number TEXT,
-        latitude REAL NOT NULL,
-        longitude REAL NOT NULL,
-        created_at DATETIME DEFAULT CURRENT_TIMESTAMP
-      )
-    `);
-
-    // ── Manpower Alerts ───────────────────────────────────────────────────────
-    db.run(`
-      CREATE TABLE IF NOT EXISTS manpower_alerts (
-        id INTEGER PRIMARY KEY AUTOINCREMENT,
-        barangay_id INTEGER,
-        barangay_name TEXT NOT NULL,
-        disaster_type TEXT NOT NULL,
-        scenario_level TEXT NOT NULL,
-        projected_affected_pop INTEGER,
-        required_sar INTEGER,
-        required_tanods INTEGER,
-        required_medics INTEGER,
-        required_logistics INTEGER,
-        required_total INTEGER,
-        available_total INTEGER,
-        deficit_count INTEGER,
-        deficit_percentage REAL,
-        alert_level TEXT NOT NULL,
-        status TEXT DEFAULT 'Active',
-        mobilization_status TEXT DEFAULT 'Pending Mobilization',
-        triggered_by TEXT DEFAULT 'ZCDRRMO AI System',
-        created_at DATETIME DEFAULT CURRENT_TIMESTAMP
-      )
-    `);
-
-    // ── Manpower Transfers ────────────────────────────────────────────────────
-    db.run(`
-      CREATE TABLE IF NOT EXISTS manpower_transfers (
-        id INTEGER PRIMARY KEY AUTOINCREMENT,
-        from_barangay TEXT NOT NULL,
-        to_barangay TEXT NOT NULL,
-        disaster_type TEXT NOT NULL,
-        sar_count INTEGER DEFAULT 0,
-        tanod_count INTEGER DEFAULT 0,
-        medic_count INTEGER DEFAULT 0,
-        logistics_count INTEGER DEFAULT 0,
-        total_personnel INTEGER NOT NULL,
-        status TEXT DEFAULT 'En-Route',
-        notes TEXT,
-        created_at DATETIME DEFAULT CURRENT_TIMESTAMP
-      )
-    `);
-
-    // ── Manpower Escalations ──────────────────────────────────────────────────
-    db.run(`
-      CREATE TABLE IF NOT EXISTS manpower_escalations (
-        id INTEGER PRIMARY KEY AUTOINCREMENT,
-        reference_no TEXT UNIQUE NOT NULL,
-        target_barangays TEXT NOT NULL,
-        disaster_type TEXT NOT NULL,
-        scenario_level TEXT NOT NULL,
-        requested_agency TEXT NOT NULL,
-        requested_units TEXT NOT NULL,
-        total_reinforcements INTEGER NOT NULL,
-        priority TEXT NOT NULL,
-        notes TEXT,
-        status TEXT DEFAULT 'Acknowledged & Dispatched',
         created_at DATETIME DEFAULT CURRENT_TIMESTAMP
       )
     `);

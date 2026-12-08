@@ -3,7 +3,6 @@ import { BrowserRouter, Routes, Route, Navigate } from "react-router-dom";
 import LoginPage from "./pages/login/LoginPage";
 import DashboardPage from "./pages/dashboard/DashboardPage";
 import SettingsPage from "./pages/settings/SettingsPage";
-import PersonnelAlertPage from "./pages/personnel-alert/PersonnelAlertPage";
 
 function PrivateRoute({ children }) {
   const auth = localStorage.getItem("zamboalert_auth");
@@ -39,22 +38,6 @@ export default function App() {
           element={
             <PrivateRoute>
               <SettingsPage />
-            </PrivateRoute>
-          }
-        />
-        <Route
-          path="/personnel-alert"
-          element={
-            <PrivateRoute>
-              <PersonnelAlertPage />
-            </PrivateRoute>
-          }
-        />
-        <Route
-          path="/manpower-alert"
-          element={
-            <PrivateRoute>
-              <PersonnelAlertPage />
             </PrivateRoute>
           }
         />

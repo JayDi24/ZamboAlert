@@ -7,7 +7,6 @@ import {
   Megaphone,
   Network,
   Settings,
-  ShieldAlert,
   ShieldCheck,
   Users,
 } from "lucide-react";
@@ -389,7 +388,6 @@ export function useDashboardData() {
         items: [
           { id: "broadcasts", label: "Broadcast Log", icon: Megaphone, count: broadcasts.length },
           { id: "units", label: "Units & Tanods", icon: Users },
-          { id: "personnel", label: "Personnel Alert", icon: ShieldAlert },
         ],
       },
       {
