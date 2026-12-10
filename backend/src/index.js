@@ -289,11 +289,15 @@ async function sendMail(to, subject, text, html, code = null) {
   const fromName = process.env.SMTP_FROM_NAME || 'ZamboAlert Security';
   if (transporter) {
     try {
-      await transporter.sendMail({ from: `"${fromName}" <${fromEmail}>`, to, subject, text, html });
-      console.log(`[SMTP] Email sent to ${to}`);
+      const info = await transporter.sendMail({ from: `"${fromName}" <${fromEmail}>`, to, subject, text, html });
+      // Host, sender and the server's reply show which account and service
+      // really took the message, to trace mail that is accepted but never arrives.
+      const host = transporter.options && transporter.options.host;
+      const rejected = info.rejected && info.rejected.length ? ` | rejected: ${info.rejected.join(', ')}` : '';
+      console.log(`[SMTP ${host}] Email sent to ${to} from ${fromEmail} | ${info.response}${rejected}`);
       return true;
     } catch (err) {
-      console.error(`[SMTP] Failed: ${err.message}`);
+      console.error(`[SMTP ${transporter.options && transporter.options.host}] Failed from ${fromEmail}: ${err.message}`);
       if (code && !IS_PROD) console.log(`>>> FALLBACK CODE for ${to}: ${code} <<<`);
       return false;
     }
