@@ -83,6 +83,9 @@ export function MainTabNavigator() {
   const [gatewayTelemetry, setGatewayTelemetry] = useState<PodTelemetry[]>([]);
   const [citizenSosList, setCitizenSosList] = useState<CitizenSosReport[]>([]);
   const [gatewayStatus, setGatewayStatus] = useState<"connecting" | "online" | "offline">("connecting");
+  // When the server SOS list last arrived. With no signal the last lists stay
+  // on the map, marked with their age, instead of vanishing.
+  const [serverSyncedAt, setServerSyncedAt] = useState<number | null>(null);
 
   // GPS-map navigation target (Navigate on a pin or on the assignment card).
   const [navTarget, setNavTarget] = useState<NavigationTarget | null>(null);
@@ -212,10 +215,11 @@ export function MainTabNavigator() {
           setCitizenSosList(
             citizenResult.value.filter((sos) => sos.status !== "resolved" && sos.status !== "cancelled"),
           );
+          setServerSyncedAt(Date.now());
         } else if (citizenResult.reason instanceof TelemetryAuthError) {
           authRejected = authRejected ?? citizenResult.reason;
         } else {
-          console.error("Failed to fetch citizen SOS", citizenResult.reason);
+          console.warn("Failed to fetch citizen SOS; keeping the last list", citizenResult.reason);
         }
       } catch (error) {
         console.error("Error in telemetry polling cycle", error);
@@ -300,13 +304,18 @@ export function MainTabNavigator() {
 
   const liveVictims = victimsList;
 
-  // Merge online gateway telemetry with offline BLE pod/mesh telemetry.
+  // Offline: the server data below is the last that arrived; say how old it is.
+  const serverDataAge =
+    gatewayStatus === "offline" && serverSyncedAt !== null
+      ? ` · last online update ${Math.max(0, Math.round((Date.now() - serverSyncedAt) / 60000))} min ago`
+      : "";
+
+  // Merge gateway telemetry (the last list received, kept while offline) with
+  // offline BLE pod/mesh telemetry; the newer report per pod wins.
   const effectiveTelemetry = (() => {
     const byNode = new Map<string, PodTelemetry>();
-    if (gatewayStatus !== "offline") {
-      for (const report of gatewayTelemetry) {
-        byNode.set(report.nodeId, report);
-      }
+    for (const report of gatewayTelemetry) {
+      byNode.set(report.nodeId, report);
     }
     for (const bleReport of blePods) {
       const existing = byNode.get(bleReport.nodeId);
@@ -351,7 +360,9 @@ export function MainTabNavigator() {
         // Pod-to-citizen signal: it does not change as the rescuer walks.
         signalSource: "pod" as const,
         situation: situationByStatus[report.victimStatus] || "SOS",
-        lastPing: `via Pod ${report.nodeId}`,
+        lastPing: `via Pod ${report.nodeId}${
+          report.gatewayId === "BLE-POD-LOCAL" || report.gatewayId === "BLE-POD-LORA" ? "" : serverDataAge
+        }`,
         disasterType: report.disasterType || "",
         lat: hasGpsFix ? report.lat : nearRescuer?.lat ?? null,
         lng: hasGpsFix ? report.lng : nearRescuer?.lng ?? null,
@@ -374,7 +385,7 @@ export function MainTabNavigator() {
       floor: null,
       signalStrength: null,
       situation: "trapped",
-      lastPing: "live beacon",
+      lastPing: `live beacon${serverDataAge}`,
       disasterType: sos.disasterType || "Emergency",
       lat: hasCoords ? sos.lat : null,
       lng: hasCoords ? sos.lng : null,

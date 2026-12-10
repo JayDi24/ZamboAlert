@@ -1,4 +1,8 @@
 import { API_BASE_URL } from '../../config';
+import { fetchWithTimeout } from '../../services/fetchWithTimeout';
+
+/** A read that takes longer gives up, so a dead link fails fast and the next poll runs. */
+export const TELEMETRY_TIMEOUT_MS = 10_000;
 
 export interface PodTelemetry {
   nodeId: string;
@@ -87,9 +91,11 @@ function isPodTelemetry(value: unknown): value is PodTelemetry {
 
 /** GET /api/telemetry (requires a rescuer or official token). Throws TelemetryAuthError on 401/403. */
 export async function fetchPodTelemetry(token: string): Promise<PodTelemetry[]> {
-  const response = await fetch(`${API_BASE_URL}/api/telemetry`, {
-    headers: authHeaders(token),
-  });
+  const response = await fetchWithTimeout(
+    `${API_BASE_URL}/api/telemetry`,
+    { headers: authHeaders(token) },
+    TELEMETRY_TIMEOUT_MS,
+  );
   if (response.status === 401 || response.status === 403) {
     throw new TelemetryAuthError(response.status);
   }
@@ -106,29 +112,25 @@ export async function fetchPodTelemetry(token: string): Promise<PodTelemetry[]> 
 
 /**
  * GET /api/sos (requires a rescuer or official token).
- * Throws TelemetryAuthError on 401/403; any other failure returns [].
+ * Throws TelemetryAuthError on 401/403, and an Error on any other failure
+ * (offline, timeout, server error, bad answer), so the caller keeps the last
+ * list it had instead of wiping every SOS pin when the signal drops.
  */
 export async function fetchCitizenSos(token: string): Promise<CitizenSosReport[]> {
-  let response: Response;
-  try {
-    response = await fetch(`${API_BASE_URL}/api/sos`, {
-      headers: authHeaders(token),
-    });
-  } catch (error) {
-    console.warn('Failed to fetch citizen SOS reports', error);
-    return [];
-  }
+  const response = await fetchWithTimeout(
+    `${API_BASE_URL}/api/sos`,
+    { headers: authHeaders(token) },
+    TELEMETRY_TIMEOUT_MS,
+  );
   if (response.status === 401 || response.status === 403) {
     throw new TelemetryAuthError(response.status);
   }
-  if (!response.ok) return [];
-
-  try {
-    const payload: unknown = await response.json();
-    if (!Array.isArray(payload)) return [];
-    return payload as CitizenSosReport[];
-  } catch (error) {
-    console.warn('Citizen SOS response was not valid JSON', error);
-    return [];
+  if (!response.ok) {
+    throw new Error(`Citizen SOS request failed (${response.status}).`);
   }
+  const payload: unknown = await response.json();
+  if (!Array.isArray(payload)) {
+    throw new Error('Citizen SOS response was not a list.');
+  }
+  return payload as CitizenSosReport[];
 }
