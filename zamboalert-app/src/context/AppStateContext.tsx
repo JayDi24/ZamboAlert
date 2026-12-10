@@ -439,7 +439,7 @@ export function AppStateProvider({ children }: { children: ReactNode }) {
       setSosServerStatus('resolved');
       setSosRescuerName(payload.rescuerName);
       void stopLocalBeacon();
-      addLog('info', 'Your SOS was marked resolved by the barangay');
+      addLog('info', 'Your SOS was marked resolved: a rescuer or the barangay closed it');
       return;
     }
 

@@ -15,6 +15,11 @@ export interface RescuerLogPayload {
   client_id?: string;
   /** When the log was made (ISO), for logs that reach the server later. */
   recorded_at?: string;
+  /** victim_update about a server SOS: its citizen_sos id. Status 'safe' closes it. */
+  sos_id?: string;
+  /** victim_update about a pod or Bluetooth SOS with no server id: the citizen's name and SOS type. */
+  sos_match_name?: string;
+  sos_match_type?: string;
 }
 
 /**

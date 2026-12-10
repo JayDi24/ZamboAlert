@@ -8,6 +8,10 @@ import { styles } from '../theme/styles';
 import { DISASTERS, disasterKey } from '../../theme/disasters';
 import { useAnimatedValue } from '../utils/hooks';
 import { pulseIntervalMs, signalBand, type SignalTrend } from '../services/signalTrend';
+import { situationLabel } from '../services/sosResolution';
+
+// An unchecked SOS (and any unknown situation) shows in red.
+const SOS_COLORS = { text: '#ffffff', bg: '#dc2626', dot: '#ef4444' };
 
 const BAND_TEXT = {
   very_close: 'VERY CLOSE',
@@ -96,11 +100,7 @@ export function RadarView({
       </View>
     );
   }
-  const targetColors = situationColors[target.situation as keyof typeof situationColors] || {
-    text: "#ffffff",
-    bg: "#dc2626",
-    dot: "#ef4444",
-  };
+  const targetColors = situationColors[target.situation as keyof typeof situationColors] || SOS_COLORS;
 
   return (
     <View style={styles.viewContainer}>
@@ -124,7 +124,7 @@ export function RadarView({
                 { color: targetColors.text },
               ]}
             >
-              {target.situation.toUpperCase()}
+              {situationLabel(target.situation)}
             </Text>
           </View>
         </View>
@@ -263,7 +263,7 @@ export function RadarView({
 
               let dotBg = "#9ca3af";
               let dotBorder = "#6b7280";
-              if (v.situation === "trapped") {
+              if (v.situation === "trapped" || v.situation === "SOS") {
                 dotBg = "#ef4444";
                 dotBorder = "#dc2626";
               } else if (v.situation === "injured") {
@@ -331,7 +331,7 @@ export function RadarView({
       <View style={styles.listContainer}>
         {victims.map((v) => {
           const isSelected = v.id === selected;
-          const config = situationColors[v.situation as keyof typeof situationColors] || targetColors;
+          const config = situationColors[v.situation as keyof typeof situationColors] || SOS_COLORS;
 
           return (
             <TouchableOpacity
@@ -369,7 +369,7 @@ export function RadarView({
                 <View style={styles.victimCardRight}>
                   <View style={[styles.miniBadge, { backgroundColor: config.bg }]}>
                     <Text style={[styles.miniBadgeText, { color: config.text }]}>
-                      {v.situation.toUpperCase()}
+                      {situationLabel(v.situation)}
                     </Text>
                   </View>
                 </View>

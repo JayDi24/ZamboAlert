@@ -25,6 +25,7 @@ import { Mono } from '../components/SharedUI';
 import { situationColors, logTypeColors } from '../assets/displayConfig';
 import { colors } from '../../theme/colors';
 import { DISASTERS, DisasterKey } from '../../theme/disasters';
+import { sameSosCitizen } from '../../services/sosBeacon';
 
 export interface VictimItem {
   id: string;
@@ -34,6 +35,19 @@ export interface VictimItem {
   floor?: number;
   distance?: number;
   bearing?: number;
+}
+
+/** A live SOS the rescuer can log a status for. */
+export interface SosPick {
+  id: string;
+  label: string;
+  /** Citizen name (or the label when the SOS has none). */
+  name: string;
+  matchName: string | null;
+  matchType: string | null;
+  /** "SOS" until a rescuer checks them, else one of the conditions. */
+  situation: string;
+  disasterType: string;
 }
 
 export interface LogEntry {
@@ -53,6 +67,14 @@ export interface LogViewProps {
     toastDesc?: string
   ) => void;
   victims: VictimItem[];
+  /** Live SOS citizens; a status logged for one goes through `onRecordSosStatus`. */
+  sosVictims?: SosPick[];
+  /** Records a status for a live SOS (one log; Safe closes the SOS). */
+  onRecordSosStatus?: (
+    id: string,
+    status: Situation,
+    extra: { notes?: string; disasterType?: string },
+  ) => void;
   onUpdateVictimSituation: (
     id: string,
     newSituation: string,
@@ -112,7 +134,28 @@ const LOG_ICONS: Record<string, typeof Info> = {
 const URGENCY: Record<string, number> = { trapped: 0, 'lost or unable to move': 1, injured: 2, safe: 3 };
 
 function conditionLabel(key: string) {
+  if (key === 'SOS') return 'SOS · not checked';
   return CONDITIONS.find((c) => c.key === key)?.label ?? key;
+}
+
+const isCondition = (key: string): key is Situation => CONDITIONS.some((c) => c.key === key);
+
+// Chip colour for a situation; an unchecked SOS shows red.
+const chipColor = (key: string) =>
+  isCondition(key) ? situationColors[key].bg : situationColors.trapped.bg;
+
+/**
+ * The live SOS a typed name refers to: its label or name exactly, else (from
+ * 3 letters) the same citizen as a short beacon name would match.
+ */
+function findSos(text: string, list: SosPick[]): SosPick | undefined {
+  const t = text.trim().toLowerCase();
+  if (!t) return undefined;
+  const exact = list.find(
+    (v) => v.label.toLowerCase() === t || v.name.toLowerCase() === t || v.id.toLowerCase() === t,
+  );
+  if (exact || t.length < 3) return exact;
+  return list.find((v) => sameSosCitizen(text, null, v.matchName, v.matchType));
 }
 
 /** Translucent version of a #rrggbb color, for soft backgrounds. */
@@ -125,6 +168,8 @@ export function LogView({
   log,
   onAddLog,
   victims,
+  sosVictims = [],
+  onRecordSosStatus,
   onUpdateVictimSituation,
   onAddNewVictim,
   rescuerCoords,
@@ -163,15 +208,19 @@ export function LogView({
           v.id.toLowerCase() === trimmedLabel.toLowerCase()
       )
     : undefined;
+  // A live SOS (only when no logged victim has this name).
+  const matchedSos = !matchedVictim && onRecordSosStatus ? findSos(trimmedLabel, sosVictims) : undefined;
 
-  // Known victims for one-tap selection, most urgent first.
+  // Live SOS first, then known victims most urgent first, for one-tap selection.
   const quickVictims = useMemo(
-    () =>
-      [...victims]
+    () => [
+      ...sosVictims.map((v) => ({ kind: 'sos' as const, id: v.id, label: v.label, situation: v.situation, sos: v })),
+      ...[...victims]
         .filter((v) => v.label)
         .sort((a, b) => (URGENCY[a.situation] ?? 9) - (URGENCY[b.situation] ?? 9))
-        .slice(0, 12),
-    [victims]
+        .map((v) => ({ kind: 'victim' as const, id: v.id, label: v.label, situation: v.situation as string, victim: v })),
+    ].slice(0, 12),
+    [victims, sosVictims]
   );
 
   const filteredLog = useMemo(() => {
@@ -195,6 +244,14 @@ export function LogView({
   const pickVictim = (v: VictimItem) => {
     setVictimLabel(v.label);
     setVictimSituation(v.situation);
+    setVictimDisaster(
+      (DISASTER_OPTIONS.find((d) => d.key === (v.disasterType || '').toLowerCase())?.name as DisasterName) || ''
+    );
+  };
+
+  const pickSos = (v: SosPick) => {
+    setVictimLabel(v.label);
+    setVictimSituation(isCondition(v.situation) ? v.situation : '');
     setVictimDisaster(
       (DISASTER_OPTIONS.find((d) => d.key === (v.disasterType || '').toLowerCase())?.name as DisasterName) || ''
     );
@@ -238,8 +295,25 @@ export function LogView({
     setDisasterType('');
   };
 
+  const resetVictimForm = () => {
+    setVictimLabel('');
+    setVictimSituation('');
+    setVictimDisaster('');
+    setLogNotes('');
+  };
+
   const handleVictimLog = () => {
     if (!victimReady || !victimSituation) return;
+
+    // A live SOS: one log through the SOS path (Safe also closes the SOS).
+    if (matchedSos && onRecordSosStatus) {
+      onRecordSosStatus(matchedSos.id, victimSituation, {
+        notes: logNotes.trim() || undefined,
+        disasterType: victimDisaster || undefined,
+      });
+      resetVictimForm();
+      return;
+    }
 
     const label = trimmedLabel.toUpperCase();
     const situation = victimSituation;
@@ -284,10 +358,7 @@ export function LogView({
         : `Updated ${label}: ${conditionLabel(situation)}.`
     );
 
-    setVictimLabel('');
-    setVictimSituation('');
-    setVictimDisaster('');
-    setLogNotes('');
+    resetVictimForm();
   };
 
   const renderDisasterChips = (value: DisasterName | '', onChange: (d: DisasterName | '') => void, optional: boolean) => (
@@ -330,9 +401,13 @@ export function LogView({
         accessibilityLabel="Victim name or ID"
       />
       {trimmedLabel ? (
-        <Text style={[s.helper, matchedVictim ? { color: colors.statusSelf } : null]}>
+        <Text style={[s.helper, matchedVictim || matchedSos ? { color: colors.statusSelf } : null]}>
           {matchedVictim
             ? `Updating ${matchedVictim.label} · now ${conditionLabel(matchedVictim.situation)}`
+            : matchedSos
+            ? `Updating SOS from ${matchedSos.name} · now ${conditionLabel(matchedSos.situation)}${
+                victimSituation === 'safe' ? ' · Safe closes this SOS' : ''
+              }`
             : 'New victim · will be added to your map'}
         </Text>
       ) : null}
@@ -344,16 +419,16 @@ export function LogView({
           keyboardShouldPersistTaps="handled"
         >
           {quickVictims.map((v) => {
-            const c = situationColors[v.situation] || situationColors.safe;
-            const active = matchedVictim?.id === v.id;
+            const bg = chipColor(v.situation);
+            const active = v.kind === 'sos' ? matchedSos?.id === v.id : matchedVictim?.id === v.id;
             return (
               <TouchableOpacity
-                key={v.id}
-                onPress={() => pickVictim(v)}
-                style={[s.quickChip, active && { borderColor: c.bg, backgroundColor: tint(c.bg, 0.1) }]}
+                key={`${v.kind}-${v.id}`}
+                onPress={() => (v.kind === 'sos' ? pickSos(v.sos) : pickVictim(v.victim))}
+                style={[s.quickChip, active && { borderColor: bg, backgroundColor: tint(bg, 0.1) }]}
                 accessibilityLabel={`Select ${v.label}, ${conditionLabel(v.situation)}`}
               >
-                <View style={[s.dot, { backgroundColor: c.bg }]} />
+                <View style={[s.dot, { backgroundColor: bg }]} />
                 <Text style={s.quickChipText} numberOfLines={1}>
                   {v.label}
                 </Text>

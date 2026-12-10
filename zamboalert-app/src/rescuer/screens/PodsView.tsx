@@ -1,6 +1,6 @@
 import React from 'react';
 import { View, Text, TouchableOpacity, ActivityIndicator } from 'react-native';
-import { AlertTriangle, MapPin, Navigation } from 'lucide-react-native';
+import { AlertTriangle, MapPin, Route } from 'lucide-react-native';
 import { Mono, PulsingDot } from '../components/SharedUI';
 import { styles } from '../theme/styles';
 import { CitizenSosReport } from '../services/telemetry';
@@ -34,8 +34,8 @@ interface PodsViewProps {
   /** Accept/Arrived saved while offline, not yet on the server. */
   assignmentQueuedAction?: AssignmentAction | null;
   onAssignmentAction?: (action: AssignmentAction) => void;
-  /** Opens the GPS map and starts navigation to the assignment's target. */
-  onNavigateAssignment?: () => void;
+  /** Opens the GPS map with the route to the assignment's target. */
+  onShowAssignmentRoute?: () => void;
 }
 
 const STATUS_CHIP: Record<AssignmentStatus, { label: string; chip: object; text: object }> = {
@@ -65,13 +65,13 @@ function AssignmentCard({
   pendingAction,
   queuedAction,
   onAction,
-  onNavigate,
+  onShowRoute,
 }: {
   assignment: Assignment;
   pendingAction: AssignmentAction | null;
   queuedAction: AssignmentAction | null;
   onAction?: (action: AssignmentAction) => void;
-  onNavigate?: () => void;
+  onShowRoute?: () => void;
 }) {
   const chip = STATUS_CHIP[assignment.status] ?? STATUS_CHIP.assigned;
   const target = assignment.target as Record<string, unknown> | null;
@@ -123,19 +123,19 @@ function AssignmentCard({
       <Mono style={styles.assignmentDetail}>{detail}</Mono>
       <Mono style={styles.assignmentDetail}>{coordsLine}</Mono>
 
-      {onNavigate &&
+      {onShowRoute &&
         (assignment.status === 'assigned' || assignment.status === 'accepted') &&
         isFiniteNumber(lat) &&
         isFiniteNumber(lng) && (
           <View style={styles.assignmentActions}>
             <TouchableOpacity
-              onPress={onNavigate}
+              onPress={onShowRoute}
               accessibilityRole="button"
-              accessibilityLabel={`Navigate to ${assignment.targetName}`}
+              accessibilityLabel={`Show route to ${assignment.targetName}`}
               style={[styles.navBtnPrimary, styles.assignmentBtn, { backgroundColor: '#2563eb' }]}
             >
-              <Navigation size={14} color="#ffffff" />
-              <Text style={styles.navBtnText}>Navigate</Text>
+              <Route size={14} color="#ffffff" />
+              <Text style={styles.navBtnText}>Show route</Text>
             </TouchableOpacity>
           </View>
         )}
@@ -180,7 +180,7 @@ export function PodsView({
   assignmentPendingAction = null,
   assignmentQueuedAction = null,
   onAssignmentAction,
-  onNavigateAssignment,
+  onShowAssignmentRoute,
 }: PodsViewProps) {
   const podSosCount = nodes.filter((n) => n.isSos || (n.bleVictims && n.bleVictims > 0)).length;
   const totalSosCount = podSosCount + citizenSosList.length;
@@ -193,7 +193,7 @@ export function PodsView({
           pendingAction={assignmentPendingAction}
           queuedAction={assignmentQueuedAction}
           onAction={onAssignmentAction}
-          onNavigate={onNavigateAssignment}
+          onShowRoute={onShowAssignmentRoute}
         />
       )}
 

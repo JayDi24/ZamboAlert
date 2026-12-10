@@ -1,5 +1,5 @@
-// Pure helpers for on-foot navigation on the rescuer GPS map: distances,
-// bearings, labels, the road route from OSRM and when to ask for a new one.
+// Pure helpers for the rescuer GPS map: distances, bearings, labels, the road
+// route to a selected SOS from OSRM and when to ask for a new one.
 // No React Native or Expo imports, so `node --test` can load this file.
 
 export interface LatLng {
@@ -34,6 +34,8 @@ export const ROUTE_MAX_AGE_MS = 60_000;
 export const REROUTE_MIN_INTERVAL_MS = 15_000;
 /** Arrival counts within this distance (or the GPS accuracy, if larger). */
 export const ARRIVAL_RADIUS_M = 20;
+/** Tapping an SOS pin this close (or within the GPS accuracy) opens its status. */
+export const STATUS_REACH_M = 30;
 
 export function isValidLatLng(p: unknown): p is LatLng {
   if (!p || typeof p !== 'object') return false;
@@ -45,8 +47,8 @@ export function isValidLatLng(p: unknown): p is LatLng {
 }
 
 /**
- * A map pin the rescuer can navigate to: real coordinates. A live SOS without a
- * GPS fix is pinned at the rescuer's own position (heard nearby), so no.
+ * A map pin with a real position (a route can be drawn to it). A live SOS
+ * without a GPS fix is pinned at the rescuer's own position (heard nearby), so no.
  */
 export function isNavigableVictim(v: unknown): boolean {
   if (!v || typeof v !== 'object') return false;
@@ -292,9 +294,13 @@ export function shouldReroute({ now, lastAttemptAt, position, route, target }: R
   return false;
 }
 
-/** True when the rescuer is close enough to call it arrived. */
-export function hasArrived(distanceToTargetM: number, accuracyM?: number | null): boolean {
+/** True when the rescuer is within `radiusM` (or the GPS accuracy, if larger) of the target. */
+export function hasArrived(
+  distanceToTargetM: number,
+  accuracyM?: number | null,
+  radiusM: number = ARRIVAL_RADIUS_M,
+): boolean {
   if (!Number.isFinite(distanceToTargetM)) return false;
   const accuracy = typeof accuracyM === 'number' && Number.isFinite(accuracyM) ? accuracyM : 0;
-  return distanceToTargetM <= Math.max(ARRIVAL_RADIUS_M, accuracy);
+  return distanceToTargetM <= Math.max(radiusM, accuracy);
 }

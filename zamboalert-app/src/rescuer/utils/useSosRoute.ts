@@ -1,5 +1,4 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { Vibration } from 'react-native';
 import { fetchWithTimeout } from '../../services/fetchWithTimeout';
 import type { RescuerCoords } from '../services/rescuerLocation';
 import {
@@ -7,11 +6,8 @@ import {
   OFF_ROUTE_M,
   ParsedRoute,
   RoutePoint,
-  bearingDeg,
-  compassLabel,
   distanceM,
   distanceToPolylineM,
-  hasArrived,
   isValidLatLng,
   osrmRouteUrl,
   parseOsrmRoute,
@@ -24,45 +20,27 @@ import {
 const ROUTE_TIMEOUT_MS = 6_000;
 // Re-check the route rules this often even when no new fix arrives.
 const ROUTE_CHECK_INTERVAL_MS = 2_000;
-// How long the "You have arrived" banner stays up.
-const ARRIVED_BANNER_MS = 8_000;
 
-/** Where the rescuer is navigating to. A new `session` starts a new navigation. */
-export interface NavigationTarget {
+/** Where the route goes. A new `session` is a new selection (fit the map once). */
+export interface SosRouteTarget {
   session: number;
-  /** Map pin (victim / SOS id) whose position this follows; null for none. */
-  victimId: string | null;
-  /** `assignmentKey()` of the assignment this target is, if any. */
-  assignmentKey: string | null;
   lat: number;
   lng: number;
-  label: string;
-  situation: string | null;
 }
 
-/** What the map page draws (sent in the `update` message). */
-export interface NavigationMapState {
+/** The route to the selected SOS, for the map and its card. */
+export interface SosRouteView {
+  /** Changes with each new selection; the map fits rescuer + target once per id. */
   id: number;
-  target: { lat: number; lng: number; label: string };
+  target: LatLng;
+  /** Road route as [lat, lng] points; null for the straight line. */
   route: RoutePoint[] | null;
   mode: 'road' | 'straight';
-  follow: boolean;
-}
-
-/** What the map's navigation card shows. */
-export interface RescuerNavigationView {
-  map: NavigationMapState;
-  targetName: string;
-  situation: string | null;
-  mode: 'road' | 'straight';
+  /** True while the first road route is still being asked for. */
+  pending: boolean;
   /** Metres still to go; null until the rescuer has a GPS fix. */
   remainingM: number | null;
   etaS: number | null;
-  /** Compass direction to the target (straight mode only), e.g. "NE". */
-  headingHint: string | null;
-  follow: boolean;
-  /** True for a few seconds after the rescuer first gets close. */
-  arrivedBanner: boolean;
 }
 
 interface RouteState {
@@ -76,22 +54,14 @@ interface RouteState {
 }
 
 /**
- * Turn-by-turn-lite for the rescuer map. Given the rescuer's GPS and a target,
- * asks OSRM for a road route (online), re-asks per `shouldReroute`, and falls
- * back to a straight line when there is no route (offline or any failure).
- * Only one route request is ever in flight; nothing here blocks the UI.
- * Also tracks map follow mode and buzzes once on arrival.
+ * Route from the rescuer to the selected SOS. Online it asks OSRM for a road
+ * route, re-asks per `shouldReroute`, and falls back to a straight line when
+ * there is no route (offline or any failure). Only one request is ever in
+ * flight; nothing here blocks the UI or moves the map.
  */
-export function useRescuerNavigation(
-  position: RescuerCoords | null,
-  target: NavigationTarget | null,
-): {
-  view: RescuerNavigationView | null;
-  setFollow: (follow: boolean) => void;
-} {
+export function useSosRoute(position: RescuerCoords | null, target: SosRouteTarget | null): SosRouteView | null {
   const [route, setRoute] = useState<RouteState | null>(null);
-  const [follow, setFollowState] = useState(true);
-  const [arrivedBanner, setArrivedBanner] = useState(false);
+  const [triedSession, setTriedSession] = useState<number | null>(null);
 
   const positionRef = useRef(position);
   positionRef.current = position;
@@ -100,7 +70,6 @@ export function useRescuerNavigation(
   const routeRef = useRef<RouteState | null>(null);
   const lastAttemptRef = useRef<number | null>(null);
   const inFlightRef = useRef(false);
-  const arrivedSessionRef = useRef<number | null>(null);
   const mountedRef = useRef(true);
 
   const session = target ? target.session : null;
@@ -143,10 +112,11 @@ export function useRescuerNavigation(
       if (!mountedRef.current) return;
       const latest = targetRef.current;
       if (!latest || latest.session !== requestSession) {
-        // Navigation stopped or switched target while this was in flight.
+        // Selection cleared or changed while this was in flight.
         if (latest) maybeReroute();
         return;
       }
+      setTriedSession(requestSession);
       if (parsed) {
         applyRoute({ session: requestSession, ...parsed, fetchedAt: Date.now(), target: to });
         return;
@@ -165,13 +135,11 @@ export function useRescuerNavigation(
     })();
   }, [applyRoute]);
 
-  // A new navigation (or none): forget the old route, follow the dot again.
+  // A new selection (or none): forget the old route.
   useEffect(() => {
     applyRoute(null);
     lastAttemptRef.current = null;
-    setFollowState(true);
-    setArrivedBanner(false);
-    arrivedSessionRef.current = null;
+    setTriedSession(null);
     if (session === null) return;
     maybeReroute();
     const timer = setInterval(maybeReroute, ROUTE_CHECK_INTERVAL_MS);
@@ -190,29 +158,9 @@ export function useRescuerNavigation(
     };
   }, []);
 
-  const straightM =
-    target && position && isValidLatLng(position) ? distanceM(position, target) : null;
+  if (!target) return null;
 
-  // Arrival: buzz and show the banner once per navigation; never auto-stop.
-  useEffect(() => {
-    if (session === null || straightM === null) return;
-    if (arrivedSessionRef.current === session) return;
-    if (!hasArrived(straightM, position?.accuracy ?? null)) return;
-    arrivedSessionRef.current = session;
-    setArrivedBanner(true);
-    Vibration.vibrate(400);
-  }, [session, straightM, position?.accuracy]);
-
-  useEffect(() => {
-    if (!arrivedBanner) return;
-    const timer = setTimeout(() => setArrivedBanner(false), ARRIVED_BANNER_MS);
-    return () => clearTimeout(timer);
-  }, [arrivedBanner]);
-
-  const setFollow = useCallback((next: boolean) => setFollowState(next), []);
-
-  if (!target) return { view: null, setFollow };
-
+  const straightM = position && isValidLatLng(position) ? distanceM(position, target) : null;
   const activeRoute = route && route.session === target.session ? route : null;
   const mode: 'road' | 'straight' = activeRoute ? 'road' : 'straight';
   let remainingM: number | null = null;
@@ -226,29 +174,14 @@ export function useRescuerNavigation(
       etaS = straightEtaS(straightM);
     }
   }
-  const headingHint =
-    mode === 'straight' && position && straightM !== null && straightM > 0
-      ? compassLabel(bearingDeg(position, target))
-      : null;
 
   return {
-    view: {
-      map: {
-        id: target.session,
-        target: { lat: target.lat, lng: target.lng, label: target.label },
-        route: activeRoute ? activeRoute.coords : null,
-        mode,
-        follow,
-      },
-      targetName: target.label,
-      situation: target.situation,
-      mode,
-      remainingM,
-      etaS,
-      headingHint,
-      follow,
-      arrivedBanner,
-    },
-    setFollow,
+    id: target.session,
+    target: { lat: target.lat, lng: target.lng },
+    route: activeRoute ? activeRoute.coords : null,
+    mode,
+    pending: !activeRoute && straightM !== null && triedSession !== target.session,
+    remainingM,
+    etaS,
   };
 }

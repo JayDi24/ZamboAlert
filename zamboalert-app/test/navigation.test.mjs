@@ -18,6 +18,7 @@ import {
   scaledRouteEtaS,
   shouldReroute,
   straightEtaS,
+  STATUS_REACH_M,
 } from '../src/rescuer/services/navigation.ts';
 
 // Zamboanga City hall area.
@@ -252,4 +253,10 @@ test('arrival within 20 m, or within the GPS accuracy when it is larger', () => 
   assert.equal(hasArrived(21, 10), false);
   assert.equal(hasArrived(30, 35), true);
   assert.equal(hasArrived(Number.NaN, 5), false);
+});
+
+test('reach for the status tap: 30 m, or the GPS accuracy when it is larger', () => {
+  assert.equal(hasArrived(29, 5, STATUS_REACH_M), true);
+  assert.equal(hasArrived(31, 10, STATUS_REACH_M), false);
+  assert.equal(hasArrived(40, 45, STATUS_REACH_M), true);
 });
