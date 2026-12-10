@@ -1230,16 +1230,28 @@ app.post('/api/auth/signup', async (req, res) => {
       return res.json({ success: true, email: email.trim().toLowerCase(), ...tokenField });
     }
 
+    // sendMail returns false on failure (it does not throw).
+    let emailSent = false;
     try {
       const html = verificationEmailHtml(`${firstName} ${lastName}`, code);
-      await sendMail(email.trim().toLowerCase(), 'Your ZamboAlert verification code',
+      emailSent = await sendMail(email.trim().toLowerCase(), 'Your ZamboAlert verification code',
         `Your verification code is ${code}. It expires in 10 minutes.`, html, code);
     } catch (mailErr) {
       console.error('Signup email failed:', mailErr.message);
-      return res.status(503).json({ error: 'Could not send verification email. Check Gmail config and try again.', ...tokenField });
+    }
+    // In production nobody can see the code without the email. Outside
+    // production (a laptop backend with no internet) sendMail printed it in
+    // the console, so still open the code screen.
+    if (!emailSent && IS_PROD) {
+      return res.status(503).json({
+        error: 'Your account was created, but we could not send the verification email. Log in later to get a new code.',
+        email: email.trim().toLowerCase(),
+        emailSent: false,
+        ...tokenField,
+      });
     }
 
-    return res.json({ success: true, email: email.trim().toLowerCase(), ...tokenField });
+    return res.json({ success: true, email: email.trim().toLowerCase(), emailSent, ...tokenField });
   } catch (err) {
     console.error('Signup error:', err);
     return res.status(500).json({ error: 'Could not create your account. Please try again.' });
