@@ -2421,6 +2421,146 @@ app.post('/api/officials/me/password', requireOfficial, async (req, res) => {
   }
 });
 
+// ── Citizen profile (app Settings) ───────────────────────────────────────────
+// The signed-in citizen reads and edits their own name and contact number,
+// sets a profile photo, and changes their password. Email is read-only.
+const CITIZEN_NAME_MAX = 60;
+const PROFILE_PHOTO_MAX_BYTES = 3 * 1024 * 1024;
+
+/**
+ * Philippine mobile number, spaces/dashes/brackets ignored: 09XXXXXXXXX or
+ * +639XXXXXXXXX. Returns the cleaned number, or null when it is not one.
+ */
+function cleanPhMobile(raw) {
+  if (typeof raw !== 'string') return null;
+  const s = raw.replace(/[\s\-().]/g, '');
+  return /^(?:\+63|0)9\d{9}$/.test(s) ? s : null;
+}
+
+async function citizenProfile(userId) {
+  const u = await dbGet('SELECT id, first_name, last_name, email, contact_number FROM users WHERE id=?', [userId]);
+  if (!u) return null;
+  const photo = await dbGet('SELECT created_at FROM profile_photos WHERE user_id=?', [userId]);
+  return {
+    firstName: u.first_name || '', lastName: u.last_name || '',
+    email: u.email, contactNumber: u.contact_number || '',
+    hasPhoto: !!photo, photoAt: photo ? photo.created_at : null,
+  };
+}
+
+app.get('/api/citizens/me', requireCitizen, async (req, res) => {
+  try {
+    res.json(await citizenProfile(req.citizenAccount.id));
+  } catch (err) {
+    res.status(500).json({ message: 'Failed to load profile.' });
+  }
+});
+
+// Body { firstName, lastName, contactNumber }; all required.
+app.put('/api/citizens/me', requireCitizen, async (req, res) => {
+  const body = req.body || {};
+  const bad = message => res.status(400).json({ message });
+  const names = {};
+  for (const field of ['firstName', 'lastName']) {
+    if (typeof body[field] !== 'string') return bad('First name and last name are required.');
+    const v = body[field].trim();
+    if (!v) return bad('First name and last name are required.');
+    if (v.length > CITIZEN_NAME_MAX) return bad(`Names must be at most ${CITIZEN_NAME_MAX} characters.`);
+    names[field] = v;
+  }
+  const phone = cleanPhMobile(body.contactNumber);
+  if (!phone) return bad('Enter a mobile number like 09171234567 or +639171234567.');
+  try {
+    const id = req.citizenAccount.id;
+    await dbRun('UPDATE users SET first_name=?, last_name=?, contact_number=?, phone_number=? WHERE id=?',
+      [names.firstName, names.lastName, phone, phone, id]);
+    const user = await dbGet('SELECT * FROM users WHERE id=?', [id]);
+    res.json({ ...(await citizenProfile(id)), user: buildPublicUser(user) });
+  } catch (err) {
+    res.status(500).json({ message: 'Failed to save profile.' });
+  }
+});
+
+// Body { photo: base64 or data URL }. Replaces any earlier photo. The type
+// comes from the magic bytes, as for SOS photos.
+app.put('/api/citizens/me/photo', requireCitizen, async (req, res) => {
+  const data = decodeSosPhoto((req.body || {}).photo);
+  if (!data) return res.status(400).json({ message: 'Photo must be a base64-encoded image.' });
+  if (data.length > PROFILE_PHOTO_MAX_BYTES) return res.status(413).json({ message: 'Photo is too large.' });
+  const mime = sosPhotoMime(data);
+  if (!mime) return res.status(400).json({ message: 'Photo must be a JPEG, PNG, or WEBP image.' });
+  try {
+    const at = new Date().toISOString();
+    await dbRun(
+      `INSERT INTO profile_photos (user_id, mime, data, created_at) VALUES (?, ?, ?, ?)
+       ON CONFLICT(user_id) DO UPDATE SET mime=excluded.mime, data=excluded.data, created_at=excluded.created_at`,
+      [req.citizenAccount.id, mime, data, at]
+    );
+    res.json({ hasPhoto: true, photoAt: at });
+  } catch (err) {
+    res.status(500).json({ message: 'Could not save the photo.' });
+  }
+});
+
+app.delete('/api/citizens/me/photo', requireCitizen, async (req, res) => {
+  try {
+    await dbRun('DELETE FROM profile_photos WHERE user_id=?', [req.citizenAccount.id]);
+    res.json({ hasPhoto: false, photoAt: null });
+  } catch (err) {
+    res.status(500).json({ message: 'Could not remove the photo.' });
+  }
+});
+
+app.get('/api/citizens/me/photo', requireCitizen, async (req, res) => {
+  try {
+    const photo = await dbGet('SELECT mime, data FROM profile_photos WHERE user_id=?', [req.citizenAccount.id]);
+    if (!photo) return res.status(404).json({ message: 'No profile photo.' });
+    res.set({
+      'Content-Type': photo.mime,
+      'Cache-Control': 'private, no-store',
+      'X-Content-Type-Options': 'nosniff',
+    });
+    res.send(photo.data);
+  } catch (err) {
+    res.status(500).json({ message: 'Database error.' });
+  }
+});
+
+// Same rules as the official's password change: the current password is
+// checked (wrong guesses count toward the login lockout), both hashes written.
+app.post('/api/citizens/me/password', requireCitizen, async (req, res) => {
+  const { currentPassword, newPassword } = req.body || {};
+  const bad = message => res.status(400).json({ message });
+  if (typeof currentPassword !== 'string' || !currentPassword ||
+      typeof newPassword !== 'string' || !newPassword) {
+    return bad('Current password and new password are required.');
+  }
+  if (newPassword.length < PASSWORD_MIN || newPassword.length > PASSWORD_MAX) {
+    return bad(`New password must be ${PASSWORD_MIN} to ${PASSWORD_MAX} characters.`);
+  }
+  if (newPassword === currentPassword) return bad('New password must be different from the current one.');
+
+  try {
+    const user = await dbGet('SELECT * FROM users WHERE id=?', [req.citizenAccount.id]);
+    if (!user) return res.status(404).json({ message: 'Account not found.' });
+    if (user.lockout_until && Number(user.lockout_until) > Date.now()) {
+      return res.status(429).json({ message: lockoutMessage(user.lockout_until) });
+    }
+    const matches = user.password_hash === sha256(currentPassword) ||
+      (!!user.password_bcrypt && await bcrypt.compare(currentPassword, user.password_bcrypt));
+    if (!matches) {
+      const lockedUntil = await recordWrongPassword(user.id);
+      if (lockedUntil) return res.status(429).json({ message: lockoutMessage(lockedUntil) });
+      return bad('Current password is incorrect.');
+    }
+    await dbRun('UPDATE users SET password_hash=?, password_bcrypt=?, failed_attempts=0, lockout_until=NULL WHERE id=?',
+      [sha256(newPassword), await bcrypt.hash(newPassword, 10), user.id]);
+    res.json({ success: true, message: 'Password changed.' });
+  } catch (err) {
+    res.status(500).json({ message: 'Failed to change password.' });
+  }
+});
+
 app.get('/api/officials', requireOfficial, async (req, res) => {
   try {
     const selfEmail = String(req.official.email || '').toLowerCase();

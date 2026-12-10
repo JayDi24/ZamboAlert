@@ -12,7 +12,9 @@ import {
   newSalt,
   parseOfflineLogins,
   rememberLogin,
+  updateRememberedUser,
 } from '../services/offlineLogin';
+import { changePassword as postPasswordChange } from '../services/citizenProfile';
 
 // ── Password policy (ported from teammate's Auth.tsx) ──────────────────────
 export type PasswordRequirements = {
@@ -133,6 +135,10 @@ type AuthContextType = {
   /** `forgetOffline`: also forget this account's offline login (session revoked). */
   logout: (options?: { forgetOffline?: boolean }) => void;
   updateUser: (updates: Partial<Pick<UserRecord, 'mfaEnabled' | 'mfaSecret'>>) => void;
+  /** Applies a profile the server saved (name, number) to this session and the logins kept on the phone. */
+  applyProfile: (updates: Partial<PublicUser>) => void;
+  /** Changes the password on the server, then re-keys this phone's offline login. Throws with a message to show. */
+  changePassword: (currentPassword: string, newPassword: string) => Promise<string>;
 
   verifyEmailCode: (code: string) => Promise<boolean>;
   resendVerificationCode: () => Promise<boolean>;
@@ -645,12 +651,36 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     setUser(toPublicUser(found));
   }
 
+  function applyProfile(updates: Partial<PublicUser>) {
+    if (!user || !session) return;
+    const merged: PublicUser = { ...user, ...updates, id: user.id, role: user.role };
+    merged.name = [merged.firstName, merged.middleName, merged.lastName].filter(Boolean).join(' ').trim();
+    setUser(merged);
+    void saveAuth({ user: merged, session });
+    void (async () => {
+      try {
+        const records = parseOfflineLogins(await loadJson<unknown>(OFFLINE_LOGINS_KEY));
+        await saveJson(OFFLINE_LOGINS_KEY, updateRememberedUser(records, merged));
+      } catch (e) {
+        console.warn('Could not update the offline login', e);
+      }
+    })();
+  }
+
+  async function changePassword(currentPassword: string, newPassword: string): Promise<string> {
+    if (!user || !session) throw new Error('Sign in again to change your password.');
+    const result = await postPasswordChange(session.token, currentPassword, newPassword);
+    // The old password must no longer open this phone offline.
+    void rememberForOffline(user.email, newPassword, user.role, user, session);
+    return result.message || 'Password changed.';
+  }
+
   return (
     <AuthContext.Provider
       value={{
         user, session, restoring, loading, error, clearError,
         authStep, pendingEmail, devCode,
-        login, signUp, logout, updateUser,
+        login, signUp, logout, updateUser, applyProfile, changePassword,
         verifyEmailCode, resendVerificationCode,
         verifyMfaCode, cancelPendingAuth, beginEmailVerification,
         requestPasswordReset, resetPassword,

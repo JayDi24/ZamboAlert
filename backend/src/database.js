@@ -12,6 +12,7 @@
  *  - incidents        (incident & analytics logs)
  *  - citizen_sos      (citizen phone GPS SOS and its dispatch progress)
  *  - citizen_sos_photos (one optional photo per citizen SOS)
+ *  - profile_photos   (one optional profile photo per citizen account)
  *  - broadcasts       (official broadcasts to rescuers, citizens, or both)
  *
  * In-memory structures (NOT persisted — reset on restart):
@@ -176,6 +177,17 @@ function createTables() {
     db.run(`
       CREATE TABLE IF NOT EXISTS citizen_sos_photos (
         sos_id TEXT PRIMARY KEY,
+        mime TEXT NOT NULL,
+        data BLOB NOT NULL,
+        created_at TEXT NOT NULL
+      )
+    `);
+
+    // One optional profile photo per account (citizen Settings). Kept out of
+    // users so the many `SELECT * FROM users` never load the image bytes.
+    db.run(`
+      CREATE TABLE IF NOT EXISTS profile_photos (
+        user_id TEXT PRIMARY KEY,
         mime TEXT NOT NULL,
         data BLOB NOT NULL,
         created_at TEXT NOT NULL

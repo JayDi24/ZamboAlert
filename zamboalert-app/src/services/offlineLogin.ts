@@ -109,3 +109,13 @@ export function checkOfflineLogin(
   if (user.role === 'rescuer' && user.isRescuerVerified === false) return { ok: false, reason: 'pending' };
   return { ok: true, auth: record.auth };
 }
+
+/** Puts the edited profile into this user's saved records, so an offline sign-in shows it. */
+export function updateRememberedUser<U extends { id: string }>(
+  records: OfflineLoginRecord[],
+  user: U,
+): OfflineLoginRecord[] {
+  return records.map((r) =>
+    r.auth?.user?.id === user.id ? { ...r, auth: { ...r.auth, user: { ...r.auth.user, ...user } } } : r,
+  );
+}
