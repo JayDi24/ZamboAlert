@@ -52,6 +52,9 @@ const CITIZEN_SOS_RESOLVED_MS  = 60 * 60 * 1000;   // 60 min: resolved SOS stay 
 const POD_TTL_MS              = 90 * 1000;         // 90 s
 // Oldest buffered packet a gateway may deliver (its `ageMs`).
 const TELEMETRY_MAX_AGE_MS    = 10 * 60 * 1000;    // 10 min
+// A pod takes turns naming each SOS phone it hears (one per packet, each
+// repeated every few seconds). A name not repeated for this long is gone.
+const POD_VICTIM_TTL_MS       = 30 * 1000;         // 30 s
 // A gateway asks GET /api/gateway/config every 15 s; three missed checks = offline.
 const GATEWAY_ONLINE_WINDOW_MS = 45 * 1000;
 const DISASTER_TYPES = new Set(['earthquake', 'flood', 'landslide']);
@@ -649,12 +652,39 @@ function ingestTelemetryPacket(rawBody) {
   };
   const idx = podTelemetry.findIndex(p => p.nodeId === nodeId);
   if (idx === -1) {
+    report.victims = mergePodVictims([], report, receivedAtMs);
     podTelemetry.push(report);
   } else if (Date.parse(podTelemetry[idx].receivedAt) <= receivedAtMs) {
+    report.victims = mergePodVictims(podTelemetry[idx].victims || [], report, receivedAtMs);
     podTelemetry[idx] = report;
   }
   // else: a late buffered packet older than the one already stored; keep the newer.
   return report;
+}
+
+/**
+ * Every SOS phone a pod hears, built up packet by packet: each packet names one
+ * phone (nearestVictimId), and the pod takes turns through all of them.
+ * - bleVictims 0: the pod hears nobody now, so the list empties.
+ * - a named packet adds or refreshes that name.
+ * - names not repeated within POD_VICTIM_TTL_MS drop out, and the list never
+ *   holds more names than the pod says it hears (newest kept).
+ */
+function mergePodVictims(prev, report, atMs) {
+  if (!report.bleVictims) return [];
+  const byName = new Map(prev.map(v => [v.name, v]));
+  if (report.nearestVictimId) {
+    byName.set(report.nearestVictimId, {
+      name: report.nearestVictimId,
+      disasterType: report.disasterType,
+      rssi: report.nearestRssi,
+      lastSeenAt: report.receivedAt,
+    });
+  }
+  return Array.from(byName.values())
+    .filter(v => atMs - Date.parse(v.lastSeenAt) <= POD_VICTIM_TTL_MS)
+    .sort((a, b) => Date.parse(b.lastSeenAt) - Date.parse(a.lastSeenAt))
+    .slice(0, report.bleVictims);
 }
 
 function requireGatewayKey(req, res, next) {
@@ -771,9 +801,15 @@ app.get('/api/telemetry', requireReader, async (req, res) => {
   // falls back to the gateway-sent values. gatewayLocationSet tells the map
   // whether the position came from the dashboard (true) or the firmware (false).
   const gw = await readGatewayLocation();
-  pods = pods.map(p => (gw
-    ? { ...p, gatewayLat: gw.lat, gatewayLng: gw.lng, gatewayLocationSet: true }
-    : { ...p, gatewayLocationSet: false }));
+  const now = Date.now();
+  pods = pods.map(p => ({
+    ...p,
+    ...(gw
+      ? { gatewayLat: gw.lat, gatewayLng: gw.lng, gatewayLocationSet: true }
+      : { gatewayLocationSet: false }),
+    // Names the pod has not repeated lately are no longer in range.
+    victims: (p.victims || []).filter(v => now - Date.parse(v.lastSeenAt) <= POD_VICTIM_TTL_MS),
+  }));
   let virtualPods;
   try {
     virtualPods = await citizenVirtualPods();
