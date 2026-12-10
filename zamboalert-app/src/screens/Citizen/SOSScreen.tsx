@@ -3,6 +3,7 @@ import React from 'react';
 import {
   View, Text, StyleSheet, ScrollView, Pressable, Image, Animated, Dimensions, Modal,
 } from 'react-native';
+import type { ImageSourcePropType } from 'react-native';
 import { Ionicons } from '@expo/vector-icons';
 import * as Haptics from 'expo-haptics';
 import * as ImagePicker from 'expo-image-picker';
@@ -15,12 +16,14 @@ import SosStatusBanner from '../../components/SosStatusBanner';
 import { useAppState, SosPhotoStatus } from '../../context/AppStateContext';
 import { prepareSosPhoto } from '../../services/sosPhotoResize';
 import { gpsStatusLabel } from '../../services/phoneLocation';
+import { DISASTERS as DISASTER_STYLES } from '../../theme/disasters';
 
 // ─── Types ──────────────────────────────────────────────────────────────────
 type Disaster = {
   id: string;
   label: string;
-  icon: keyof typeof Ionicons.glyphMap;
+  /** White silhouette on transparent; tinted with `color`, or white when active. */
+  image: ImageSourcePropType;
   color: string;
   bg: string;
 };
@@ -42,27 +45,9 @@ type StatusRowProps = {
 
 // ─── Disaster types ─────────────────────────────────────────────────────────
 const DISASTERS: Disaster[] = [
-  {
-    id: 'earthquake',
-    label: 'Earthquake',
-    icon: 'earth-outline',
-    color: '#C0792A',
-    bg: 'rgba(192,121,42,0.12)',
-  },
-  {
-    id: 'flood',
-    label: 'Flash Flood',
-    icon: 'water-outline',
-    color: '#2F6FED',
-    bg: 'rgba(47,111,237,0.12)',
-  },
-  {
-    id: 'landslide',
-    label: 'Landslide',
-    icon: 'layers-outline',
-    color: '#7C5C2E',
-    bg: 'rgba(124,92,46,0.12)',
-  },
+  { id: 'earthquake', label: 'Earthquake', ...DISASTER_STYLES.earthquake },
+  { id: 'flood', label: 'Flash Flood', ...DISASTER_STYLES.flood },
+  { id: 'landslide', label: 'Landslide', ...DISASTER_STYLES.landslide },
 ];
 
 // Line under the SOS photo, by delivery state.
@@ -319,10 +304,10 @@ function DisasterCard({ disaster, active, dimmed, onPress }: DisasterCardProps) 
         />
       )}
 
-      <Ionicons
-        name={disaster.icon}
-        size={36}
-        color={active ? '#fff' : disaster.color}
+      <Image
+        source={disaster.image}
+        style={[cardStyles.icon, { tintColor: active ? '#fff' : disaster.color }]}
+        accessibilityIgnoresInvertColors
       />
       <Text style={[cardStyles.label, active && cardStyles.labelActive]}>
         {disaster.label}
@@ -340,6 +325,7 @@ function DisasterCard({ disaster, active, dimmed, onPress }: DisasterCardProps) 
 const screenWidth = Dimensions.get('window').width;
 
 const cardStyles = StyleSheet.create({
+  icon: { width: 44, height: 44, resizeMode: 'contain' },
   card: {
     width: (screenWidth - 32 - 24) / 3,   // (screen - horizontal padding - 2 gaps) / 3
     aspectRatio: 1,

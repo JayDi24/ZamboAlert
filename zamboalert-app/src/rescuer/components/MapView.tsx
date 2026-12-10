@@ -1,5 +1,5 @@
 import React, { useState, useEffect, useRef } from 'react';
-import { View, Text, TouchableOpacity, ScrollView, StyleSheet, Platform, Animated } from 'react-native';
+import { View, Text, TouchableOpacity, ScrollView, StyleSheet, Platform, Animated, Image } from 'react-native';
 import { WebView } from 'react-native-webview';
 import Svg, { Line, Rect, G } from 'react-native-svg';
 import { Navigation, ShieldAlert, ChevronRight, MapPin, X, Layers, LifeBuoy, AlertTriangle } from 'lucide-react-native';
@@ -9,6 +9,14 @@ import { styles } from '../theme/styles';
 import type { PodTelemetry } from '../services/telemetry';
 import type { RescuerCoords } from '../services/rescuerLocation';
 import { LEAFLET_CSS, LEAFLET_JS } from './leafletAssets';
+import { DISASTERS, disasterKey } from '../../theme/disasters';
+
+// Disaster icon + color per type, for the map page (it cannot load app assets).
+const MAP_DISASTERS = JSON.stringify(
+  Object.fromEntries(
+    Object.entries(DISASTERS).map(([key, d]) => [key, { name: d.name, color: d.color, uri: d.dataUri }]),
+  ),
+);
 
 /** Street-tile state reported by the map page: all tiles, some, or none loaded. */
 type BaseMapState = 'loading' | 'online' | 'partial' | 'offline';
@@ -118,6 +126,39 @@ const LEAFLET_HTML = `
       text-shadow: 0 0 3px #ffffff, 0 0 3px #ffffff, 0 0 3px #ffffff;
       padding: 0;
     }
+    .disaster-badge {
+      position: absolute;
+      top: -10px;
+      right: -10px;
+      width: 18px;
+      height: 18px;
+      border-radius: 50%;
+      background: #ffffff;
+      box-shadow: 0 1px 3px rgba(0,0,0,0.3);
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      z-index: 1000;
+    }
+    .disaster-glyph {
+      display: inline-block;
+      width: 12px;
+      height: 12px;
+      -webkit-mask-size: contain;
+      mask-size: contain;
+      -webkit-mask-repeat: no-repeat;
+      mask-repeat: no-repeat;
+      -webkit-mask-position: center;
+      mask-position: center;
+    }
+    .sos-popup-title {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      font-weight: bold;
+      font-size: 13px;
+    }
+    .sos-popup-title .disaster-glyph { width: 18px; height: 18px; flex: none; }
   </style>
 </head>
 <body>
@@ -300,13 +341,25 @@ const LEAFLET_HTML = `
       return '#9ca3af';
     }
 
-    function getDisasterEmoji(disaster) {
-      if (!disaster) return '';
-      var d = disaster.toLowerCase();
-      if (d === 'flood') return '🌊';
-      if (d === 'landslide') return '🪨';
-      if (d === 'earthquake') return '🏢';
-      return '⚠️';
+    var DISASTERS = ${MAP_DISASTERS};
+
+    function disasterInfo(type) {
+      return DISASTERS[String(type || '').trim().toLowerCase()] || null;
+    }
+
+    // The disaster silhouette in its color (a CSS mask over a colored box).
+    function disasterGlyph(d) {
+      return '<span class="disaster-glyph" style="background-color: ' + d.color +
+        '; -webkit-mask-image: url(' + d.uri + '); mask-image: url(' + d.uri + ');"></span>';
+    }
+
+    // Tap popup: "Name (Disaster)" with its icon, then status and location.
+    function victimPopupHtml(v, locationNote) {
+      var d = disasterInfo(v.disasterType);
+      var title = escapeHtml(v.name || v.label) +
+        (d ? ' (' + escapeHtml(d.name) + ')' : (v.disasterType ? ' (' + escapeHtml(v.disasterType) + ')' : ''));
+      return '<div class="sos-popup-title">' + (d ? disasterGlyph(d) : '') + '<span>' + title + '</span></div>' +
+        'Status: ' + escapeHtml(String(v.situation || '').toUpperCase()) + locationNote;
     }
 
     function sendReadyMessage() {
@@ -343,11 +396,11 @@ const LEAFLET_HTML = `
           var color = getSituationColor(v.situation);
           var borderStyle = v.isSelected ? 'border: 3.5px solid #000000; scale: 1.25;' : 'border: 2px solid #ffffff;';
           var locationNote = v.isLive
-            ? (v.hasGpsFix ? '<br>Location: GPS fix' : '<br>Location: approximate — ' + (v.approxNote || 'pod has no GPS fix'))
+            ? (v.hasGpsFix ? '<br>Location: GPS fix' : '<br>Location: approximate — ' + escapeHtml(v.approxNote || 'pod has no GPS fix'))
             : '';
           
-          var disasterEmoji = getDisasterEmoji(v.disasterType);
-          var badgeHtml = disasterEmoji ? '<span style="position: absolute; top: -10px; right: -10px; background: white; border-radius: 50%; width: 16px; height: 16px; display: flex; align-items: center; justify-content: center; font-size: 10px; box-shadow: 0 1px 3px rgba(0,0,0,0.3); z-index: 1000;">' + disasterEmoji + '</span>' : '';
+          var disaster = disasterInfo(v.disasterType);
+          var badgeHtml = disaster ? '<span class="disaster-badge">' + disasterGlyph(disaster) + '</span>' : '';
 
           var victimIcon = L.divIcon({
             className: 'victim-icon-' + v.id,
@@ -359,10 +412,11 @@ const LEAFLET_HTML = `
           if (victimMarkers[v.id]) {
             victimMarkers[v.id].setLatLng([v.lat, v.lng]);
             victimMarkers[v.id].setIcon(victimIcon);
-            victimMarkers[v.id].setPopupContent("<b>" + v.label + "</b><br>Status: " + v.situation.toUpperCase() + "<br>Disaster: " + (v.disasterType ? v.disasterType.toUpperCase() : 'N/A') + "<br>Floor: " + (v.floor === 0 ? 'G' : v.floor) + locationNote);
+            victimMarkers[v.id].setPopupContent(victimPopupHtml(v, locationNote));
           } else {
             var marker = L.marker([v.lat, v.lng], { icon: victimIcon }).addTo(map);
-            marker.bindPopup("<b>" + v.label + "</b><br>Status: " + v.situation.toUpperCase() + "<br>Disaster: " + (v.disasterType ? v.disasterType.toUpperCase() : 'N/A') + "<br>Floor: " + (v.floor === 0 ? 'G' : v.floor) + locationNote);
+            // Opens only when the rescuer taps the pin, never on its own.
+            marker.bindPopup(victimPopupHtml(v, locationNote));
             
             marker.on('click', function() {
               var msg = JSON.stringify({ type: 'selectVictim', id: v.id });
@@ -374,10 +428,6 @@ const LEAFLET_HTML = `
             });
 
             victimMarkers[v.id] = marker;
-          }
-
-          if (v.isSelected) {
-            victimMarkers[v.id].openPopup();
           }
         });
       }
@@ -490,6 +540,7 @@ export function MapView({
       return {
         id: v.id,
         label: v.label,
+        name: v.matchName || null,
         idx: idx + 1,
         lat: v.lat,
         lng: v.lng,
@@ -805,11 +856,8 @@ export function MapView({
                 v.situation === "safe" ? "#15803d" :
                 "#9ca3af";
 
-              const disasterEmoji =
-                v.disasterType?.toLowerCase() === "flood" ? "🌊" :
-                v.disasterType?.toLowerCase() === "landslide" ? "🪨" :
-                v.disasterType?.toLowerCase() === "earthquake" ? "🏢" :
-                "⚠️";
+              const disasterKeyed = disasterKey(v.disasterType);
+              const disaster = disasterKeyed ? DISASTERS[disasterKeyed] : null;
 
               return (
                 <TouchableOpacity
@@ -835,7 +883,7 @@ export function MapView({
                     ]}
                   >
                     <Text style={styles.mapVictimText}>{idx + 1}</Text>
-                    {v.disasterType && (
+                    {disaster && (
                       <View style={{
                         position: 'absolute',
                         top: -6,
@@ -852,7 +900,10 @@ export function MapView({
                         shadowRadius: 1,
                         elevation: 2,
                       }}>
-                        <Text style={{ fontSize: 8 }}>{disasterEmoji}</Text>
+                        <Image
+                          source={disaster.image}
+                          style={{ width: 9, height: 9, resizeMode: 'contain', tintColor: disaster.color }}
+                        />
                       </View>
                     )}
                   </View>

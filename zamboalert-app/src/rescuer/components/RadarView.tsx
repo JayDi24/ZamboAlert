@@ -1,10 +1,11 @@
 import React, { useState, useEffect, useRef } from 'react';
-import { View, Text, TouchableOpacity, Animated, StyleSheet, Vibration } from 'react-native';
+import { View, Text, TouchableOpacity, Animated, StyleSheet, Vibration, Image } from 'react-native';
 import Svg, { Circle, Line } from 'react-native-svg';
 import { ArrowDown, ArrowUp, Minus } from 'lucide-react-native';
 import { Mono, PulsingDot } from './SharedUI';
 import { situationColors } from '../assets/displayConfig';
 import { styles } from '../theme/styles';
+import { DISASTERS, disasterKey } from '../../theme/disasters';
 import { useAnimatedValue } from '../utils/hooks';
 import { pulseIntervalMs, signalBand, type SignalTrend } from '../services/signalTrend';
 
@@ -48,14 +49,19 @@ function signalSubtitle(v: any): string {
   return `Pod to victim signal ${v.signalStrength} dBm`;
 }
 
-const getDisasterEmoji = (disaster?: string) => {
-  if (!disaster) return '';
-  const d = disaster.toLowerCase();
-  if (d === 'flood') return '🌊';
-  if (d === 'landslide') return '🪨';
-  if (d === 'earthquake') return '🏢';
-  return '⚠️';
-};
+/** The reported disaster's icon, tinted in its color; nothing for an unknown type. */
+function DisasterIcon({ type }: { type?: string }) {
+  const key = disasterKey(type);
+  if (!key) return null;
+  const d = DISASTERS[key];
+  return (
+    <Image
+      source={d.image}
+      style={{ width: 12, height: 12, marginRight: 3, resizeMode: 'contain', tintColor: d.color }}
+      accessibilityIgnoresInvertColors
+    />
+  );
+}
 
 export function RadarView({
   victims,
@@ -350,8 +356,9 @@ export function RadarView({
                       {v.disasterType && (
                         <>
                           <Text style={styles.bullet}>·</Text>
+                          <DisasterIcon type={v.disasterType} />
                           <Mono style={[styles.victimCardSubText, { color: '#dc2626', fontWeight: 'bold' }]}>
-                            {getDisasterEmoji(v.disasterType)} {v.disasterType.toUpperCase()}
+                            {v.disasterType.toUpperCase()}
                           </Mono>
                         </>
                       )}
