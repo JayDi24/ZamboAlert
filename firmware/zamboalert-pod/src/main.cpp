@@ -799,7 +799,7 @@ void setup() {
 
     Serial.println();
     Serial.println("Wiring:");
-    Serial.print("GPS    -> 3V3/GND, GPS TX->GPIO"); Serial.print(GPS_RX_PIN);
+    Serial.print("GPS    -> 5V/GND, GPS TX->GPIO"); Serial.print(GPS_RX_PIN);
     Serial.print(", GPS RX->GPIO"); Serial.println(GPS_TX_PIN);
     Serial.print("SX1278 -> 3V3/GND, SCK"); Serial.print(LORA_SCK_PIN);
     Serial.print(" MISO"); Serial.print(LORA_MISO_PIN);

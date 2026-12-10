@@ -4,22 +4,20 @@
 // Fill in / adjust values below as needed for your hardware and build.
 // =====================================================================
 
-// ---------- GPS (NEO-6M) ----------
+// ---------- GPS (GY-GPS6MV2 / NEO-6M) ----------
+// Wiring: VCC -> ESP32 5V (the module has its own 3.3V regulator), GND -> GND.
 #define GPS_BAUD 9600
-// Moved off GPIO 16/17 (breadboard holes A52/A53), which were already taken.
-// UART2 can be routed to any free GPIO, so the GPS sits on GPIO 22/21.
-#define GPS_RX_PIN 22   // hole A44. ESP32 pin wired to GPS TX
-#define GPS_TX_PIN 21   // hole A47. ESP32 pin wired to GPS RX
+#define GPS_RX_PIN 22   // ESP32 GPIO22 <- GPS TX
+#define GPS_TX_PIN 21   // ESP32 GPIO21 -> GPS RX
 
 // ---------- LoRa radio (SX1278 / Ra-01) ----------
-// Must match the gateway's config.h exactly, or they won't hear each other.
+// Wiring: 3.3V -> ESP32 3V3 (never 5V), GND -> ESP32 GND (right side, pin 1).
+// Frequency/SF/BW/sync word must match the gateway's config.h exactly.
 #define LORA_SCK_PIN   18
 #define LORA_MISO_PIN  19
 #define LORA_MOSI_PIN  23
 #define LORA_NSS_PIN   5
 #define LORA_RST_PIN   14
-// DIO0 on GPIO 4 (B-side pin) so the 38-pin ESP32 fits one breadboard:
-// its J-side pins have no free holes. Was GPIO 26.
 #define LORA_DIO0_PIN  4
 #define LORA_FREQ_HZ   433E6
 // 17 dBm for field range. Wire the LoRa module's 3.3V and GND straight to the
