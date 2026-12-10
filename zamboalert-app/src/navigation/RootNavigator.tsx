@@ -13,6 +13,7 @@ import { useAuth } from '../context/AuthContext';
 import WelcomeScreen  from '../screens/auth/WelcomeScreen';
 import LoginScreen    from '../screens/auth/LoginScreen';
 import SignUpScreen   from '../screens/auth/SignUpScreen';
+import TermsScreen    from '../screens/auth/TermsScreen';
 import RescuerVerificationScreen from '../screens/auth/RescuerVerificationScreen';
 
 import SOSScreen      from '../screens/Citizen/SOSScreen';
@@ -78,6 +79,11 @@ function AuthStack() {
       }}
     >
       <Stack.Screen name="Welcome" component={WelcomeScreen} options={{ headerShown: false }} />
+      <Stack.Screen
+        name="Terms"
+        component={TermsScreen}
+        options={{ headerShown: false, gestureEnabled: false }}
+      />
       <Stack.Screen name="Login"   component={LoginScreen}   options={{ title: 'Login' }} />
       <Stack.Screen name="SignUp"  component={SignUpScreen}  options={{ title: 'Sign Up' }} />
       <Stack.Screen

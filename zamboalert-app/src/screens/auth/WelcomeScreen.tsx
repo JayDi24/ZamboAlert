@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useRef } from 'react';
+import React, { useState, useEffect, useRef, useCallback } from 'react';
 import { View, Text, StyleSheet, Dimensions, Image, Animated, Easing, ScrollView, Pressable } from 'react-native';
 import type { HostInstance } from 'react-native';
 import { SafeAreaView } from 'react-native-safe-area-context';
@@ -6,6 +6,7 @@ import { Ionicons } from '@expo/vector-icons';
 import { StatusBar } from 'expo-status-bar';
 import { colors } from '../../theme/colors';
 import { typography } from '../../theme/typography';
+import { loadTermsAccepted } from '../../services/termsConsent';
 
 const { width: SCREEN_WIDTH, height: SCREEN_HEIGHT } = Dimensions.get('window');
 
@@ -16,6 +17,31 @@ export default function WelcomeScreen({ navigation }: any) {
   const [animationDone, setAnimationDone] = useState(false);
 
   const logoWrapRef = useRef<HostInstance>(null);
+
+  // Whether this phone already agreed to the Terms. Read on mount and on each
+  // return to this screen; a press while it is still loading waits for it.
+  const termsCheck = useRef<Promise<boolean> | null>(null);
+  if (termsCheck.current === null) termsCheck.current = loadTermsAccepted();
+  const opening = useRef(false);
+  useEffect(() => {
+    return navigation.addListener('focus', () => {
+      termsCheck.current = loadTermsAccepted();
+    });
+  }, [navigation]);
+
+  const openAuth = useCallback(async (next: 'Login' | 'SignUp') => {
+    if (opening.current) return; // ignore a second tap while the first is deciding
+    opening.current = true;
+    let accepted = false;
+    try {
+      accepted = (await termsCheck.current) === true;
+    } catch {
+      accepted = false;
+    }
+    opening.current = false;
+    if (accepted) navigation.navigate(next);
+    else navigation.navigate('Terms', { next });
+  }, [navigation]);
 
   // Animated values for the transition
   const translateX = useRef(new Animated.Value(0)).current;
@@ -205,8 +231,8 @@ export default function WelcomeScreen({ navigation }: any) {
           ]}
         >
           <View style={styles.buttonStack}>
-            <GooglePrimaryButton label="Sign in" onPress={() => navigation.navigate('Login')} />
-            <GoogleSecondaryButton label="Create an account" onPress={() => navigation.navigate('SignUp')} />
+            <GooglePrimaryButton label="Sign in" onPress={() => openAuth('Login')} />
+            <GoogleSecondaryButton label="Create an account" onPress={() => openAuth('SignUp')} />
           </View>
           <Text style={styles.disclaimer}>
             By continuing, you agree to ZamboAlert's terms of use and privacy policy.
