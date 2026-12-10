@@ -1,7 +1,16 @@
 import { useState, useRef, useEffect, useCallback } from 'react';
-import { Platform } from 'react-native';
+import { AppState, Platform } from 'react-native';
 import * as Location from 'expo-location';
-import { checkRescuerSession, postRescuerLocation, RescuerCoords } from '../services/rescuerLocation';
+import {
+  GpsMode,
+  GpsPosition,
+  RescuerCoords,
+  RescuerGpsWatch,
+  checkRescuerSession,
+  createRescuerGpsWatch,
+  postRescuerLocation,
+} from '../services/rescuerLocation';
+import { LAST_KNOWN_MAX_AGE_MS } from '../../services/phoneLocation';
 import { HEADING_MIN_MOVE_M, HeadingInput, distanceM, pickHeading } from '../services/navigation';
 import {
   Assignment,
@@ -59,9 +68,37 @@ function angleDiff(a: number, b: number): number {
   return d > 180 ? 360 - d : d;
 }
 
+// How often the GPS watch is checked: started again after a failure (Location
+// was off, a prompt was refused or lost), and while no fresh fix has come in,
+// the phone's cached position is read again.
+const GPS_RETRY_MS = 10000;
+
+function watchOptions(mode: GpsMode): Location.LocationOptions {
+  return mode === 'navigating'
+    ? { accuracy: Location.Accuracy.BestForNavigation, distanceInterval: 2, timeInterval: 1000 }
+    : { accuracy: Location.Accuracy.High, distanceInterval: 5, timeInterval: 5000 };
+}
+
+function toGpsPosition(pos: Location.LocationObject): GpsPosition | null {
+  const { latitude, longitude, accuracy, heading, speed } = pos.coords;
+  if (!Number.isFinite(latitude) || !Number.isFinite(longitude)) return null;
+  return {
+    lat: latitude,
+    lng: longitude,
+    accuracy: finiteOrNull(accuracy),
+    heading: finiteOrNull(heading),
+    speed: finiteOrNull(speed),
+    timestamp: finiteOrNull(pos.timestamp) ?? Date.now(),
+  };
+}
+
 /**
  * Watches the device's foreground GPS while `enabled` is true.
- * Returns the latest fix, or null until one arrives (or if permission is denied).
+ * Returns the latest position, or null until one is known (or if permission is denied).
+ * Until the first fresh fix it returns the phone's cached position (at most
+ * 30 min old), since a first fix indoors or with no internet can take minutes.
+ * A watch that could not start is tried again every 10 s and when the app
+ * comes back to the front (Location turned on, permission granted in Settings).
  * `onPermissionDenied` is called at most once per mount.
  * While `navigating`, fixes come faster and more precise (BestForNavigation,
  * every 2 m / 1 s) and the compass fills in the heading when the rescuer moves
@@ -72,6 +109,9 @@ export function useRescuerGps(enabled: boolean, onPermissionDenied?: () => void,
   const deniedRef = useRef(onPermissionDenied);
   deniedRef.current = onPermissionDenied;
   const deniedNotifiedRef = useRef(false);
+  const navigatingRef = useRef(navigating);
+  navigatingRef.current = navigating;
+  const watchRef = useRef<RescuerGpsWatch | null>(null);
   // Latest fix, the fix the last movement bearing was measured from, the
   // heading shown, and the latest compass reading (navigation only).
   const coordsRef = useRef<RescuerCoords | null>(null);
@@ -91,81 +131,105 @@ export function useRescuerGps(enabled: boolean, onPermissionDenied?: () => void,
       return;
     }
 
-    let cancelled = false;
-    let subscription: Location.LocationSubscription | null = null;
-
-    (async () => {
-      try {
-        const { status } = await Location.requestForegroundPermissionsAsync();
-        if (cancelled) return;
-        if (status !== 'granted') {
-          if (!deniedNotifiedRef.current) {
-            deniedNotifiedRef.current = true;
-            deniedRef.current?.();
-          }
-          return;
-        }
-        const sub = await Location.watchPositionAsync(
-          navigating
-            ? {
-                accuracy: Location.Accuracy.BestForNavigation,
-                distanceInterval: 2,
-                timeInterval: 1000,
-              }
-            : {
-                accuracy: Location.Accuracy.High,
-                distanceInterval: 5,
-                timeInterval: 5000,
-              },
-          (pos) => {
-            if (cancelled) return;
-            const { latitude, longitude, accuracy, heading, speed } = pos.coords;
-            if (!Number.isFinite(latitude) || !Number.isFinite(longitude)) return;
-            const fix = {
-              lat: latitude,
-              lng: longitude,
-              heading: finiteOrNull(heading),
-              speed: finiteOrNull(speed),
-            };
-            fixRef.current = fix;
-            const anchor = anchorRef.current;
-            const nextHeading = pickHeading({
-              fix,
-              lastFix: anchor,
-              compass: navigating ? compassRef.current : null,
-              previous: headingRef.current,
-            });
-            if (!anchor || distanceM(anchor, fix) >= HEADING_MIN_MOVE_M) {
-              anchorRef.current = { lat: latitude, lng: longitude };
-            }
-            headingRef.current = nextHeading;
-            const next: RescuerCoords = {
-              lat: latitude,
-              lng: longitude,
-              accuracy: finiteOrNull(accuracy),
-              heading: nextHeading,
-              speed: fix.speed,
-            };
-            coordsRef.current = next;
-            setCoords(next);
-          },
-        );
-        if (cancelled) {
-          sub.remove();
-        } else {
-          subscription = sub;
-        }
-      } catch (error) {
-        console.warn('Rescuer GPS watch failed', error);
+    const applyPosition = (pos: GpsPosition, fresh: boolean) => {
+      if (!fresh) {
+        // The phone's cached position, shown until the first fix: its heading
+        // and speed may be old, and it does not anchor the movement bearing.
+        const cached: RescuerCoords = {
+          lat: pos.lat,
+          lng: pos.lng,
+          accuracy: pos.accuracy,
+          heading: headingRef.current,
+          speed: null,
+        };
+        coordsRef.current = cached;
+        setCoords(cached);
+        return;
       }
-    })();
+      const fix = { lat: pos.lat, lng: pos.lng, heading: pos.heading, speed: pos.speed };
+      fixRef.current = fix;
+      const anchor = anchorRef.current;
+      const nextHeading = pickHeading({
+        fix,
+        lastFix: anchor,
+        compass: navigatingRef.current ? compassRef.current : null,
+        previous: headingRef.current,
+      });
+      if (!anchor || distanceM(anchor, fix) >= HEADING_MIN_MOVE_M) {
+        anchorRef.current = { lat: pos.lat, lng: pos.lng };
+      }
+      headingRef.current = nextHeading;
+      const next: RescuerCoords = {
+        lat: pos.lat,
+        lng: pos.lng,
+        accuracy: pos.accuracy,
+        heading: nextHeading,
+        speed: pos.speed,
+      };
+      coordsRef.current = next;
+      setCoords(next);
+    };
+
+    let warned = false;
+    const watch = createRescuerGpsWatch(
+      {
+        getPermission: async () => {
+          const permission = await Location.getForegroundPermissionsAsync();
+          return { granted: permission.status === 'granted', canAskAgain: permission.canAskAgain };
+        },
+        requestPermission: async () => ({
+          granted: (await Location.requestForegroundPermissionsAsync()).status === 'granted',
+        }),
+        servicesEnabled: () => Location.hasServicesEnabledAsync(),
+        lastKnown: async () => {
+          const pos = await Location.getLastKnownPositionAsync({ maxAge: LAST_KNOWN_MAX_AGE_MS });
+          return pos ? toGpsPosition(pos) : null;
+        },
+        watch: (mode, allowSettingsDialog, onFix) =>
+          Location.watchPositionAsync(
+            { ...watchOptions(mode), mayShowUserSettingsDialog: allowSettingsDialog },
+            (pos) => {
+              const fix = toGpsPosition(pos);
+              if (fix) onFix(fix);
+            },
+          ),
+      },
+      {
+        onPosition: applyPosition,
+        onDenied: () => {
+          if (deniedNotifiedRef.current) return;
+          deniedNotifiedRef.current = true;
+          deniedRef.current?.();
+        },
+        onError: (error) => {
+          if (warned) return;
+          warned = true;
+          console.warn('Rescuer GPS watch failed; trying again every 10 s', error);
+        },
+      },
+      navigatingRef.current ? 'navigating' : 'normal',
+    );
+    watchRef.current = watch;
+    void watch.start();
+    const timer = setInterval(() => {
+      void watch.start();
+    }, GPS_RETRY_MS);
+    const appStateSub = AppState.addEventListener('change', (state) => {
+      if (state === 'active') void watch.start();
+    });
 
     return () => {
-      cancelled = true;
-      subscription?.remove();
-      subscription = null;
+      clearInterval(timer);
+      appStateSub.remove();
+      watch.stop();
+      if (watchRef.current === watch) watchRef.current = null;
     };
-  }, [enabled, navigating]);
+  }, [enabled]);
+
+  // Navigation asks for faster fixes; the position shown is kept meanwhile.
+  useEffect(() => {
+    watchRef.current?.setMode(navigating ? 'navigating' : 'normal');
+  }, [navigating]);
 
   // Compass: only while navigating; used when the GPS speed gives no heading.
   useEffect(() => {
