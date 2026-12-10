@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, useCallback } from "react";
+import { useEffect, useMemo, useRef, useState, useCallback } from "react";
 import { createPortal } from "react-dom";
 import mapboxgl from "mapbox-gl";
 import "mapbox-gl/dist/mapbox-gl.css";
@@ -14,7 +14,9 @@ import {
   X,
   ImageOff,
   CameraOff,
+  UserRound,
 } from "lucide-react";
+import { FIELD_VICTIM_STATUS, fieldVictimStatus, latestFieldVictims, timeAgo } from "./fieldVictims";
 import { useSosPhoto } from "./useSosPhoto";
 import { CITIZEN_APP_GATEWAY_ID, TUMAGA_BUILDINGS, formatAlertLocation, parseCoordinate, signalBars } from "./dashboardData";
 import {
@@ -593,6 +595,68 @@ function VictimCard({ victim, rescuers, onDispatch, onClose }) {
   );
 }
 
+// Status chip for a rescuer-logged victim: color plus glyph and words.
+export function FieldVictimStatusChip({ status, className = "" }) {
+  const cfg = fieldVictimStatus(status);
+  return (
+    <span
+      className={`inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[10px] font-bold uppercase tracking-wider text-white ${className}`}
+      style={{ background: cfg.color }}
+    >
+      <span aria-hidden="true" className="font-black">{cfg.glyph}</span>
+      {cfg.label}
+    </span>
+  );
+}
+
+// Popup body for a victim a rescuer logged from the field (Log tab in the app).
+function FieldVictimCard({ victim, onClose }) {
+  const cfg = fieldVictimStatus(victim.status);
+  return (
+    <div className="w-64 font-sans text-xs text-slate-700 overflow-hidden rounded-lg">
+      <div className="h-1.5" style={{ background: cfg.color }} />
+      <div className="p-3">
+        <div className="flex items-start justify-between gap-2">
+          <div className="min-w-0">
+            <div className="text-[10px] font-bold uppercase tracking-wider text-slate-400">Field victim report</div>
+            <div className="text-sm font-extrabold text-slate-900 break-words">{victim.label}</div>
+          </div>
+          <button
+            type="button"
+            onClick={onClose}
+            aria-label="Close victim report"
+            className="-mt-2 -mr-2 min-h-[48px] min-w-[48px] flex items-center justify-center text-slate-500 hover:text-slate-900 cursor-pointer shrink-0"
+          >
+            <X size={16} />
+          </button>
+        </div>
+        <FieldVictimStatusChip status={victim.status} className="mt-1" />
+        <dl className="mt-2.5 grid grid-cols-[auto_1fr] gap-x-3 gap-y-1 text-[11px]">
+          <dt className="text-slate-400">Logged by</dt>
+          <dd className="font-semibold text-slate-800 break-words">{victim.rescuerName}</dd>
+          <dt className="text-slate-400">Updated</dt>
+          <dd className="text-slate-800">
+            {timeAgo(victim.updatedMs)}
+            {victim.updates > 1 && <span className="text-slate-400"> · {victim.updates} updates</span>}
+          </dd>
+          <dt className="text-slate-400">Disaster</dt>
+          <dd className="text-slate-800">{victim.disasterType || "Not given"}</dd>
+          <dt className="text-slate-400">Position</dt>
+          <dd className="font-mono text-slate-600">
+            {victim.lat.toFixed(5)}, {victim.lng.toFixed(5)}
+          </dd>
+        </dl>
+        {victim.notes && (
+          <p className="mt-2 rounded-md bg-slate-50 border border-slate-100 p-2 text-[11px] italic text-slate-600 break-words">
+            “{victim.notes}”
+          </p>
+        )}
+        <p className="mt-2 text-[10px] text-slate-400">Position is the rescuer's phone GPS when the report was logged.</p>
+      </div>
+    </div>
+  );
+}
+
 // A popup for the selected item, kept apart from the markers (which are rebuilt
 // on every refresh) so it stays open while the data updates. Open while `id`,
 // `lat` and `lng` are all set; render its content into the returned node.
@@ -644,6 +708,7 @@ export function TacticalMap({
   alerts = [],
   rescuers = [],
   casualties = [],
+  fieldReports = [],
   pods: rawPods = [],
   selected,
   onSelect,
@@ -668,6 +733,15 @@ export function TacticalMap({
   const [isLegendOpen, setIsLegendOpen] = useState(() => window.innerWidth >= 1280);
   const [showPodRange, setShowPodRange] = useState(true);
   const lastFocusRef = useRef(null);
+
+  // Victims rescuers logged from the field, one pin per victim label.
+  const fieldVictims = useMemo(
+    () => latestFieldVictims(fieldReports).filter((v) => v.hasLocation),
+    [fieldReports]
+  );
+  const [showFieldVictims, setShowFieldVictims] = useState(true);
+  const [selectedFieldKey, setSelectedFieldKey] = useState(null);
+  const fieldMarkersRef = useRef([]);
 
   const mapContainerRef = useRef(null);
   const mapRef = useRef(null);
@@ -1112,6 +1186,81 @@ export function TacticalMap({
     parseCoordinate(selectedVictim?.latitude || selectedVictim?.lat),
     parseCoordinate(selectedVictim?.longitude || selectedVictim?.lng),
   );
+
+  const selectedField = showFieldVictims ? fieldVictims.find((v) => v.key === selectedFieldKey) : undefined;
+  const fieldPopupNode = useSelectionPopup(
+    mapRef,
+    selectedField ? `field:${selectedField.key}` : null,
+    selectedField?.lat ?? null,
+    selectedField?.lng ?? null,
+  );
+
+  // Selecting an SOS or casualty closes the field victim popup (one popup at a time).
+  useEffect(() => {
+    if (selected || selectedCasualtyId) setSelectedFieldKey(null);
+  }, [selected, selectedCasualtyId]);
+
+  // Field victim pins: a teardrop in the status color with the status glyph,
+  // plus the victim's label and status in words beneath it.
+  useEffect(() => {
+    const map = mapRef.current;
+    fieldMarkersRef.current.forEach((m) => m.remove());
+    fieldMarkersRef.current = [];
+    if (!map || !showFieldVictims) return undefined;
+
+    fieldVictims.forEach((v) => {
+      const cfg = fieldVictimStatus(v.status);
+      const isSel = v.key === selectedFieldKey;
+      const el = document.createElement("div");
+      el.className = "relative cursor-pointer";
+      el.style.cssText = "width:30px;height:30px;";
+      el.innerHTML = `
+        ${v.status === "trapped" ? `<span class="absolute inset-0 rounded-full motion-safe:animate-ping opacity-60" style="background:${cfg.color}"></span>` : ""}
+        <div style="
+          position:relative;width:30px;height:30px;
+          border-radius:50% 50% 50% 0;transform:rotate(-45deg) ${isSel ? "scale(1.2)" : ""};
+          background:${cfg.color};border:2.5px solid #fff;
+          box-shadow:0 4px 12px rgba(15,23,42,.35)${isSel ? `,0 0 0 3px ${cfg.color}55` : ""};
+          display:flex;align-items:center;justify-content:center;transition:transform .15s;
+        ">
+          <span style="transform:rotate(45deg);color:#fff;font:900 14px/1 system-ui,sans-serif;">${cfg.glyph}</span>
+        </div>
+        <span class="absolute left-1/2 -translate-x-1/2 top-[38px] flex flex-col items-center whitespace-nowrap rounded-md bg-white/95 px-1.5 py-0.5 shadow-md border border-slate-200 leading-tight">
+          <span data-field-label class="text-[9px] font-extrabold text-slate-900"></span>
+          <span class="text-[8px] font-bold uppercase tracking-wider" style="color:${cfg.color}">${cfg.label}</span>
+        </span>
+      `;
+      // The label is typed by a rescuer, so it is set as text, never as HTML.
+      el.querySelector("[data-field-label]").textContent = v.label;
+      el.setAttribute("role", "button");
+      el.setAttribute("tabindex", "0");
+      el.setAttribute("aria-label", `Victim ${v.label}, ${cfg.label}, logged by ${v.rescuerName}`);
+
+      const open = () => {
+        if (selected) onSelect(selected);
+        if (selectedCasualtyId) onSelectCasualty?.(selectedCasualtyId);
+        setSelectedFieldKey((current) => (current === v.key ? null : v.key));
+      };
+      el.addEventListener("click", open);
+      el.addEventListener("keydown", (event) => {
+        if (event.key === "Enter" || event.key === " ") {
+          event.preventDefault();
+          open();
+        }
+      });
+
+      // The tip of the rotated pin sits ~6 px below the box: lift it onto the spot.
+      const marker = new mapboxgl.Marker({ element: el, anchor: "bottom", offset: [0, -6] })
+        .setLngLat([v.lng, v.lat])
+        .addTo(map);
+      fieldMarkersRef.current.push(marker);
+    });
+
+    return () => {
+      fieldMarkersRef.current.forEach((m) => m.remove());
+      fieldMarkersRef.current = [];
+    };
+  }, [fieldVictims, showFieldVictims, selectedFieldKey, selected, selectedCasualtyId, onSelect, onSelectCasualty]);
 
   // Render Markers (Buildings, Alerts, Rescuers, Victims) & Dispatch Routes
   useEffect(() => {
@@ -1610,6 +1759,24 @@ export function TacticalMap({
               <span><span className="hidden @min-[900px]:inline">POD </span>RANGE: {showPodRange ? "ON" : "OFF"}</span>
             </button>
 
+            <button
+              onClick={() => setShowFieldVictims(!showFieldVictims)}
+              aria-pressed={showFieldVictims}
+              aria-label={`Field victim pins ${showFieldVictims ? "on" : "off"}, ${fieldVictims.length} logged`}
+              title="Show victims that rescuers logged from the field (safe, injured, trapped, lost)"
+              className={`min-h-[48px] @min-[900px]:min-h-0 px-3 py-1.5 text-xs font-bold font-mono rounded-xl transition-all cursor-pointer flex items-center gap-1.5 shadow-md border ${
+                showFieldVictims
+                  ? "bg-white/95 backdrop-blur-md text-red-700 border-red-200"
+                  : "bg-white/95 backdrop-blur-md text-slate-500 border-slate-200 hover:text-slate-800"
+              }`}
+            >
+              <UserRound size={13} className={showFieldVictims ? "text-red-600" : "text-slate-400"} />
+              <span>VICTIMS: {showFieldVictims ? "ON" : "OFF"}</span>
+              {fieldVictims.length > 0 && (
+                <span className="rounded-full bg-slate-100 px-1.5 text-[10px] text-slate-600">{fieldVictims.length}</span>
+              )}
+            </button>
+
             {is3D && (
               <button
                 onClick={handleToggle3DTilt}
@@ -1666,6 +1833,12 @@ export function TacticalMap({
             onClose={() => onSelectCasualty(selectedVictim.id)}
           />,
           victimPopupNode,
+        )}
+
+      {fieldPopupNode &&
+        createPortal(
+          <FieldVictimCard victim={selectedField} onClose={() => setSelectedFieldKey(null)} />,
+          fieldPopupNode,
         )}
 
       {/* Bottom bar: legend, quick operations, zoom. Raised to keep the Mapbox attribution visible. */}
@@ -1742,6 +1915,26 @@ export function TacticalMap({
                 </span>
                 <span>Reported Victim</span>
               </div>
+              {showFieldVictims && (
+                <div className="flex flex-col gap-1 pl-0.5">
+                  <span className="text-[10px] uppercase tracking-wider font-mono text-slate-500">
+                    Rescuer-logged victims
+                  </span>
+                  {Object.entries(FIELD_VICTIM_STATUS).map(([key, cfg]) => (
+                    <div key={key} className="flex items-center gap-2">
+                      <span
+                        className="w-4 h-4 flex items-center justify-center border-2 border-white shadow-sm"
+                        style={{ background: cfg.color, borderRadius: "50% 50% 50% 0", transform: "rotate(-45deg)" }}
+                      >
+                        <span className="text-[8px] font-black text-white" style={{ transform: "rotate(45deg)" }}>
+                          {cfg.glyph}
+                        </span>
+                      </span>
+                      <span>{cfg.label}</span>
+                    </div>
+                  ))}
+                </div>
+              )}
               <div className="flex items-center gap-2">
                 <span className="w-4 h-4 rounded-lg bg-sky-100 border border-sky-600 text-sky-700 flex items-center justify-center text-[8px] font-bold">
                   🏛️

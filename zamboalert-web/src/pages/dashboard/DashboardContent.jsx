@@ -17,7 +17,7 @@ import RescuerReviewModal from "../../components/RescuerReviewModal";
 import ConfirmDeleteRescuerModal from "../../components/ConfirmDeleteRescuerModal";
 import SettingsPage from "../settings/SettingsPage";
 import { fmtTime, formatAlertLocation, formatPing } from "./dashboardData";
-import { TacticalMap, PingDot, StatusBadge, RescuerBadge } from "./DashboardMap";
+import { TacticalMap, PingDot, StatusBadge, RescuerBadge, FieldVictimStatusChip } from "./DashboardMap";
 import {
   BROADCAST_AUDIENCES,
   BroadcastModal,
@@ -178,6 +178,7 @@ export default function DashboardContent({
           alerts={alerts}
           rescuers={rescuers}
           casualties={casualtyLogs}
+          fieldReports={rescuerReports}
           pods={pods}
           selected={selectedAlert}
           onSelect={(id) => {
@@ -461,11 +462,18 @@ export default function DashboardContent({
                   <td className="p-3.5 text-slate-600">
                     {log.log_type === "casualty_count"
                       ? `${log.casualty_count} casualties`
-                      : `${log.victim_label} · ${(log.victim_status || "").toUpperCase()}${log.notes ? ` · ${log.notes}` : ""}${
-                          log.latitude != null && log.longitude != null
-                            ? ` · ${Number(log.latitude).toFixed(5)}, ${Number(log.longitude).toFixed(5)}`
-                            : ""
-                        }`}
+                      : (
+                        <span className="inline-flex flex-wrap items-center gap-x-2 gap-y-1">
+                          <span className="font-bold text-slate-900">{log.victim_label}</span>
+                          <FieldVictimStatusChip status={log.victim_status} />
+                          {log.notes && <span>{log.notes}</span>}
+                          <span className="font-mono text-slate-400">
+                            {log.latitude != null && log.longitude != null
+                              ? `${Number(log.latitude).toFixed(5)}, ${Number(log.longitude).toFixed(5)}`
+                              : "No GPS"}
+                          </span>
+                        </span>
+                      )}
                   </td>
                 </tr>
               ))
