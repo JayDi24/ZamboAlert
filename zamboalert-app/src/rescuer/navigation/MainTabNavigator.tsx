@@ -683,7 +683,8 @@ export function MainTabNavigator() {
     }
     if (status === "safe" && selectedVictim === victim.id) clearSelection();
 
-    // Reaching the assignment's SOS also counts as arriving there.
+    // Reaching the assignment's SOS also counts as arriving there. Awaited: a
+    // Safe log sent alongside would close the SOS and free this rescuer first.
     if (
       victim.isLive &&
       assignment &&
@@ -691,7 +692,7 @@ export function MainTabNavigator() {
       assignment.targetType === "alert" &&
       (assignment.targetId === victim.serverSosId || assignment.targetId === victim.id)
     ) {
-      void runAssignmentAction("arrived");
+      await runAssignmentAction("arrived");
     }
 
     addLog("victim", payload.message || `Victim status update for ${name}`, false);

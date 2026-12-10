@@ -146,7 +146,7 @@ const chipColor = (key: string) =>
 
 /**
  * The live SOS a typed name refers to: its label or name exactly, else (from
- * 3 letters) the same citizen as a short beacon name would match.
+ * 3 letters) the one SOS whose short beacon name matches.
  */
 function findSos(text: string, list: SosPick[]): SosPick | undefined {
   const t = text.trim().toLowerCase();
@@ -155,7 +155,9 @@ function findSos(text: string, list: SosPick[]): SosPick | undefined {
     (v) => v.label.toLowerCase() === t || v.name.toLowerCase() === t || v.id.toLowerCase() === t,
   );
   if (exact || t.length < 3) return exact;
-  return list.find((v) => sameSosCitizen(text, null, v.matchName, v.matchType));
+  // Only when one SOS fits: with several, a status (Safe closes it) could land on the wrong citizen.
+  const hits = list.filter((v) => sameSosCitizen(text, null, v.matchName, v.matchType));
+  return hits.length === 1 ? hits[0] : undefined;
 }
 
 /** Translucent version of a #rrggbb color, for soft backgrounds. */

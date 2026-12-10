@@ -767,6 +767,12 @@ export function MapView({
     if (hasLiveAlert) setMapType('leaflet');
   }, [hasLiveAlert]);
 
+  // A route (selected SOS or "Show route" on the assignment) is drawn on the GPS map only.
+  const routeId = route ? route.id : null;
+  useEffect(() => {
+    if (routeId !== null) setMapType('leaflet');
+  }, [routeId]);
+
   const victimGpsList = victims
     .filter((v) => Number.isFinite(v.lat) && Number.isFinite(v.lng))
     .map((v, idx) => {

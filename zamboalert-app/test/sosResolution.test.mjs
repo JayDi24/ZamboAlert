@@ -66,6 +66,16 @@ test('hide rule: a server SOS sent after the mark is a new SOS and shows', () =>
   assert.equal(isSosResolved(again, resolved, NOW + 10 * 60_000), false);
   // Same id but created before the mark: still hidden.
   assert.equal(isSosResolved({ ...serverSos, createdAt: iso(NOW - 1) }, resolved, NOW + 1000), true);
+  // Same id with the server clock ahead of the phone: still hidden.
+  assert.equal(isSosResolved({ ...serverSos, createdAt: iso(NOW + 60_000) }, resolved, NOW + 1000), true);
+});
+
+test('hide rule: another server SOS with the same name is another citizen and shows', () => {
+  const resolved = addResolved([], serverSos, NOW);
+  const namesake = { ...serverSos, id: 'sos-3', serverSosId: 'sos-3', createdAt: iso(NOW - 2 * HOUR) };
+  assert.equal(isSosResolved(namesake, resolved, NOW + 1000), false);
+  const marks = setSosStatus([], serverSos, 'trapped', NOW);
+  assert.equal(findSosStatus(namesake, marks, NOW + 1000), null);
 });
 
 test('status override: found by id or by the same citizen, newest wins', () => {

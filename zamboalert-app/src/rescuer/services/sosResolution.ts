@@ -62,10 +62,14 @@ export function markFor(sos: SosRef, now: number): ResolvedSos {
  * and SOS type. A server SOS sent after the mark is a new SOS, so no.
  */
 export function markMatches(mark: ResolvedSos, sos: SosRef): boolean {
+  // Same id first: the server's createdAt and this phone's clock may disagree.
+  if (mark.entryId === sos.id) return true;
+  const serverId = str(sos.serverSosId);
+  if (mark.sosId && (mark.sosId === sos.id || mark.sosId === serverId)) return true;
+  // Two different server SOS are two citizens, even with the same name.
+  if (mark.sosId && serverId) return false;
   const createdMs = sos.createdAt ? Date.parse(sos.createdAt) : Number.NaN;
   if (Number.isFinite(createdMs) && createdMs > mark.at) return false;
-  if (mark.entryId === sos.id) return true;
-  if (mark.sosId && (mark.sosId === sos.id || mark.sosId === sos.serverSosId)) return true;
   return sameSosCitizen(mark.matchName, mark.matchType, sos.matchName, sos.matchType);
 }
 
