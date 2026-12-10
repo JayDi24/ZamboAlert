@@ -20,9 +20,10 @@ import { FIELD_VICTIM_STATUS, fieldVictimStatus, latestFieldVictims, timeAgo } f
 import { useSosPhoto } from "./useSosPhoto";
 import { CITIZEN_APP_GATEWAY_ID, TUMAGA_BUILDINGS, formatAlertLocation, parseCoordinate, signalBars } from "./dashboardData";
 import {
-  GATEWAY_RANGE_TIERS,
+  GATEWAY_RANGE_LABEL,
+  GATEWAY_RANGE_M,
+  GATEWAY_RANGE_MAX_M,
   POD_RANGE_M,
-  POD_RANGE_IS_MEASURED,
   distanceM,
   formatRange,
   radioSummary,
@@ -41,7 +42,7 @@ const POD_RANGE_PULSE_LAYERS = ["pod-range-pulse-a", "pod-range-pulse-b"];
 const POD_RANGE_PULSE_MS = 3200;
 const POD_RANGE_FRAME_MS = 33; // ~30 fps is smooth enough for a slow ring
 
-const podRangeLabel = `${POD_RANGE_IS_MEASURED ? "" : "~"}${formatRange(POD_RANGE_M)}`;
+const podRangeLabel = `~${formatRange(POD_RANGE_M)}`;
 
 function prefersReducedMotion() {
   return typeof window !== "undefined" && !!window.matchMedia?.("(prefers-reduced-motion: reduce)").matches;
@@ -325,33 +326,30 @@ function createGeoJSONCircle(centerLngLat, radiusInMeters, points = 64) {
   };
 }
 
-// Gateway coverage radar: one ring per range tier around each online gateway,
-// plus a label point on the north edge of each ring.
-const RADAR_TIER_COLORS = { strong: "#059669", reliable: "#d97706", edge: "#dc2626" };
+// Gateway coverage radar: one range ring around each online gateway, plus a
+// label point on the ring's north edge.
+const RADAR_COLOR = "#dc2626";
 const RADAR_LAYERS = ["radar-fill", "radar-lines", "radar-labels"];
 
 function getGatewayRadarGeoJSON(gateways) {
   const features = [];
   gateways.forEach((gw) => {
-    GATEWAY_RANGE_TIERS.forEach((tier) => {
-      const color = RADAR_TIER_COLORS[tier.id];
-      features.push({
-        ...createGeoJSONCircle([gw.lng, gw.lat], tier.radiusM, 128),
-        properties: { tier: tier.id, color },
-      });
-      features.push({
-        type: "Feature",
-        geometry: { type: "Point", coordinates: [gw.lng, gw.lat + tier.radiusM / 110540] },
-        properties: { color, label: `${tier.label} · ${formatRange(tier.radiusM)}` },
-      });
+    features.push({
+      ...createGeoJSONCircle([gw.lng, gw.lat], GATEWAY_RANGE_M, 128),
+      properties: { color: RADAR_COLOR },
+    });
+    features.push({
+      type: "Feature",
+      geometry: { type: "Point", coordinates: [gw.lng, gw.lat + GATEWAY_RANGE_M / 110540] },
+      properties: { color: RADAR_COLOR, label: `Gateway range ~${GATEWAY_RANGE_LABEL}` },
     });
   });
   return { type: "FeatureCollection", features };
 }
 
-// [[west, south], [east, north]] around a gateway's outermost ring.
+// [[west, south], [east, north]] around a gateway's range ring.
 function getGatewayRadarBounds(gw) {
-  const edgeM = Math.max(...GATEWAY_RANGE_TIERS.map((t) => t.radiusM));
+  const edgeM = GATEWAY_RANGE_M;
   const dLat = edgeM / 110540;
   const dLng = edgeM / (111320 * Math.cos((gw.lat * Math.PI) / 180));
   return [
@@ -360,13 +358,8 @@ function getGatewayRadarBounds(gw) {
   ];
 }
 
-// Which coverage tier a distance from the gateway falls in.
-function gatewayTierAt(meters) {
-  return GATEWAY_RANGE_TIERS.find((t) => meters <= t.radiusM) || null;
-}
-
-// Gateway popup: what it hears, and for each pod how far away it is, which
-// ring it's in and the measured signal. Carrying a pod away while this is open
+// Gateway popup: what it hears, and for each pod how far away it is, whether
+// it is inside the range ring and the measured signal. Carrying a pod away while this is open
 // works as a live range walk test.
 function fillGatewayPopup(container, gw, pods) {
   const line = (text, style = "") => {
@@ -380,8 +373,7 @@ function fillGatewayPopup(container, gw, pods) {
   const ageSec = Math.max(0, Math.round((Date.now() - gw.lastHeardAt) / 1000));
   const rows = [
     title,
-    line(`Coverage (est., pods at ${radioSummary()}):`, "color:#64748b;margin-top:2px"),
-    line(GATEWAY_RANGE_TIERS.map((t) => `${t.label} ${formatRange(t.radiusM)}`).join(" · ")),
+    line(`Range ~${GATEWAY_RANGE_LABEL} (pods at ${radioSummary()})`, "color:#64748b;margin-top:2px"),
   ];
 
   const heard = pods
@@ -395,10 +387,8 @@ function fillGatewayPopup(container, gw, pods) {
       return;
     }
     const meters = distanceM(gw.lat, gw.lng, p.lat, p.lng);
-    const tier = gatewayTierAt(meters);
-    rows.push(
-      line(`${p.nodeId} · ${formatRange(meters)} · ${tier ? tier.label : "Beyond edge"} · ${rssi}`)
-    );
+    const where = meters <= GATEWAY_RANGE_MAX_M ? "In range" : "Beyond range";
+    rows.push(line(`${p.nodeId} · ${formatRange(meters)} · ${where} · ${rssi}`));
   });
   rows.push(line(`Last packet ${ageSec}s ago`, "color:#64748b"));
 
@@ -872,7 +862,6 @@ export function TacticalMap({
         source: "radar-src",
         filter: ["==", ["geometry-type"], "Polygon"],
         paint: {
-          // Rings stack, so the center reads darkest where the signal is best.
           "fill-color": ["get", "color"],
           "fill-opacity": 0.04,
         },
@@ -1541,7 +1530,7 @@ export function TacticalMap({
       const signal = document.createElement("div");
       signal.textContent = `LoRa RSSI ${pod.loraRssi} dBm · ${pod.sats} satellites`;
       const range = document.createElement("div");
-      range.textContent = `LoRa range ${podRangeLabel} (${POD_RANGE_IS_MEASURED ? "measured" : "est."}, ${radioSummary()})`;
+      range.textContent = `LoRa range ${podRangeLabel} (${radioSummary()})`;
       range.style.color = "#64748b";
       popupContent.append(title, details);
       // Who is calling and which SOS button they pressed (from the phone's beacon).
@@ -1731,7 +1720,7 @@ export function TacticalMap({
               aria-label={`Gateway radar ${showDetectionWeb ? "on" : "off"}`}
               title={
                 gateways.length > 0
-                  ? "Show the gateway's LoRa coverage (strong / reliable / edge)"
+                  ? `Show the gateway's LoRa range (~${GATEWAY_RANGE_LABEL})`
                   : "Gateway coverage appears once a gateway is forwarding pod reports"
               }
               className={`min-h-[48px] @min-[900px]:min-h-0 px-3 py-1.5 text-xs font-bold font-mono rounded-xl transition-all cursor-pointer flex items-center gap-1.5 shadow-md border ${
@@ -1748,7 +1737,7 @@ export function TacticalMap({
               onClick={() => setShowPodRange(!showPodRange)}
               aria-pressed={showPodRange}
               aria-label={`Pod range ${showPodRange ? "on" : "off"}`}
-              title={`Show each pod's ${POD_RANGE_IS_MEASURED ? "measured" : "estimated"} LoRa range (${radioSummary()})`}
+              title={`Show each pod's LoRa range, ${podRangeLabel} (${radioSummary()})`}
               className={`min-h-[48px] @min-[900px]:min-h-0 px-3 py-1.5 text-xs font-bold font-mono rounded-xl transition-all cursor-pointer flex items-center gap-1.5 shadow-md border ${
                 showPodRange
                   ? "bg-white/95 backdrop-blur-md text-blue-700 border-blue-200"
@@ -1883,21 +1872,12 @@ export function TacticalMap({
                 <span>LoRa Gateway</span>
               </div>
               {showDetectionWeb && (
-                <div className="flex flex-col gap-1 pl-0.5">
-                  <span className="text-[10px] uppercase tracking-wider font-mono text-slate-500">
-                    Gateway coverage (est.)
-                  </span>
-                  {GATEWAY_RANGE_TIERS.map((tier) => (
-                    <div key={tier.id} className="flex items-center gap-2">
-                      <span
-                        className="w-4 h-4 rounded-full border-[1.5px] border-dashed"
-                        style={{ borderColor: RADAR_TIER_COLORS[tier.id] }}
-                      />
-                      <span>
-                        {tier.label} · {formatRange(tier.radiusM)}
-                      </span>
-                    </div>
-                  ))}
+                <div className="flex items-center gap-2">
+                  <span
+                    className="w-4 h-4 rounded-full border-[1.5px] border-dashed"
+                    style={{ borderColor: RADAR_COLOR }}
+                  />
+                  <span>Gateway range ~{GATEWAY_RANGE_LABEL}</span>
                 </div>
               )}
               {showPodRange && (
@@ -1905,7 +1885,6 @@ export function TacticalMap({
                   <span className="w-4 h-4 rounded-full border-[1.5px] border-dashed border-blue-600 bg-blue-600/10" />
                   <span>
                     Pod LoRa range {podRangeLabel}
-                    <span className="text-slate-400"> ({POD_RANGE_IS_MEASURED ? "measured" : "est."})</span>
                   </span>
                 </div>
               )}
