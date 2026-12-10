@@ -1,7 +1,7 @@
 export const situationColors = {
   trapped:                 { text: "#ffffff",  bg: "#dc2626",  dot: "#ef4444" },
   injured:                 { text: "#ffffff",  bg: "#d97706",  dot: "#f59e0b" },
-  "lost or unable to move": { text: "#000000",  bg: "#e5e7eb",  dot: "#9ca3af" },
+  "lost or unable to move": { text: "#ffffff",  bg: "#475569",  dot: "#94a3b8" },
   safe:                    { text: "#ffffff",  bg: "#15803d",  dot: "#22c55e" },
 };
 

@@ -32,8 +32,10 @@ export const colors = {
   // Misc indicators
   success: '#22C55E', // "CACHED" dot
   successLight: 'rgba(34, 197, 94, 0.12)', // resolved SOS banner background
+  successText: '#15803D', // green text on successLight (readable outdoors)
   warning: '#D97706', // amber: SOS sent, waiting for a rescuer
   warningLight: 'rgba(217, 119, 6, 0.12)',
+  warningText: '#B45309', // amber text on warningLight
   infoLight: 'rgba(47, 111, 237, 0.10)', // help-on-the-way banner background (pairs with statusSelf)
   warningBg: '#E0342B', // full-width alert banner background
   shadow: 'rgba(16, 24, 40, 0.06)',
