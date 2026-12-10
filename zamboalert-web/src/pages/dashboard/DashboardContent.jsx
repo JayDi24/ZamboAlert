@@ -218,7 +218,7 @@ export default function DashboardContent({
           <div key={alert.id} className="bg-white border border-slate-200 rounded-2xl p-5 shadow-xs flex flex-col justify-between space-y-4 hover:shadow-md transition-shadow">
             <div className="space-y-2">
               <div className="flex items-center justify-between">
-                <span className="font-mono font-bold text-sm text-red-700">{alert.id}</span>
+                <span className={`font-mono font-bold text-sm ${alert.status === "resolved" ? "text-emerald-700" : "text-red-700"}`}>{alert.id}</span>
                 <StatusBadge status={alert.status} dispatchStatus={alert.dispatchStatus} assignedTo={alert.assignedTo} />
               </div>
               <div className="text-base font-bold text-slate-900">{alert.name}</div>
@@ -230,6 +230,8 @@ export default function DashboardContent({
             <div className="pt-3 border-t border-slate-100 flex items-center justify-end">
               {alert.status === "unassigned" ? (
                 <button onClick={() => setDispatchTarget(alert)} className="px-4 py-2 bg-red-700 hover:bg-red-800 text-white font-bold text-xs rounded-xl transition-colors cursor-pointer">Dispatch</button>
+              ) : alert.status === "resolved" ? (
+                <span className="px-4 py-2 text-emerald-700 font-bold text-xs">Resolved</span>
               ) : (
                 <button onClick={() => handleResolve(alert.id)} className="px-4 py-2 bg-emerald-600 hover:bg-emerald-700 text-white font-bold text-xs rounded-xl transition-colors cursor-pointer">Resolve</button>
               )}
@@ -484,19 +486,73 @@ export default function DashboardContent({
     </div>
   );
 
+  // Victim updates logged in the rescuer app (POST /api/logs/rescuer), newest first.
+  const victimUpdates = rescuerReports.filter((log) => log.log_type === "victim_update");
+
   const renderVictimsTab = () => (
     <div className="flex-1 bg-white rounded-2xl border border-slate-200 shadow-sm p-6 overflow-y-auto custom-scrollbar">
       <div className="flex items-center justify-between mb-6">
         <div>
           <h2 className="text-base font-extrabold text-slate-900 tracking-tight">Victims Database & Casualties Log</h2>
-          <p className="text-xs text-slate-500 mt-0.5">Field rescuer reports and casualty tracking</p>
+          <p className="text-xs text-slate-500 mt-0.5">
+            Victim updates sent live from rescuer phones · {victimUpdates.length} total
+          </p>
         </div>
-        <button onClick={fetchCasualtyLogs} disabled={isFetchingCasualties} className="px-4 py-2 bg-slate-100 hover:bg-slate-200 text-slate-700 text-xs font-bold rounded-xl transition-all cursor-pointer flex items-center gap-2">
+        <button
+          onClick={() => {
+            fetchRescuerReports();
+            fetchCasualtyLogs();
+          }}
+          disabled={isFetchingCasualties}
+          className="px-4 py-2 bg-slate-100 hover:bg-slate-200 text-slate-700 text-xs font-bold rounded-xl transition-all cursor-pointer flex items-center gap-2"
+        >
           <RefreshCw size={13} className={isFetchingCasualties ? "animate-spin" : ""} />
           <span>Sync Victims</span>
         </button>
       </div>
 
+      <div className="border border-slate-200 rounded-xl overflow-hidden">
+        <table className="w-full text-left text-xs border-collapse">
+          <thead className="bg-slate-50 border-b border-slate-200 text-slate-600 uppercase font-mono font-bold text-[10px]">
+            <tr>
+              <th className="p-3.5 pl-4">Time</th>
+              <th className="p-3.5">Victim</th>
+              <th className="p-3.5">Status</th>
+              <th className="p-3.5">Disaster Type</th>
+              <th className="p-3.5">Logged By</th>
+              <th className="p-3.5">Location</th>
+              <th className="p-3.5">Notes</th>
+            </tr>
+          </thead>
+          <tbody className="divide-y divide-slate-100">
+            {victimUpdates.length === 0 ? (
+              <tr><td colSpan="7" className="p-8 text-center text-slate-400 italic">No victim updates logged yet. Rescuers add them from the app's Log screen.</td></tr>
+            ) : (
+              victimUpdates.map((log) => (
+                <tr key={log.id} className="hover:bg-slate-50/80 transition-colors">
+                  <td className="p-3.5 pl-4 font-mono text-slate-500 whitespace-nowrap">
+                    {log.created_at ? new Date(`${log.created_at.replace(" ", "T")}Z`).toLocaleString() : "--"}
+                  </td>
+                  <td className="p-3.5 font-bold text-slate-900">{log.victim_label}</td>
+                  <td className="p-3.5"><FieldVictimStatusChip status={log.victim_status} /></td>
+                  <td className="p-3.5 font-semibold text-slate-700">{log.disaster_type || "--"}</td>
+                  <td className="p-3.5 text-slate-700">{log.rescuer_name || log.rescuer_email || "Unknown"}</td>
+                  <td className="p-3.5 font-mono whitespace-nowrap">
+                    {log.latitude != null && log.longitude != null
+                      ? `${Number(log.latitude).toFixed(5)}, ${Number(log.longitude).toFixed(5)}`
+                      : "No GPS"}
+                  </td>
+                  <td className="p-3.5 text-slate-600 italic">{log.notes || "No comments"}</td>
+                </tr>
+              ))
+            )}
+          </tbody>
+        </table>
+      </div>
+
+      {casualtyLogs.length > 0 && (
+      <>
+      <h3 className="text-sm font-extrabold text-slate-900 tracking-tight mt-6 mb-3">Casualty Records</h3>
       <div className="border border-slate-200 rounded-xl overflow-hidden">
         <table className="w-full text-left text-xs border-collapse">
           <thead className="bg-slate-50 border-b border-slate-200 text-slate-600 uppercase font-mono font-bold text-[10px]">
@@ -510,10 +566,7 @@ export default function DashboardContent({
             </tr>
           </thead>
           <tbody className="divide-y divide-slate-100">
-            {casualtyLogs.length === 0 ? (
-              <tr><td colSpan="6" className="p-8 text-center text-slate-400 italic">No victim logs recorded yet.</td></tr>
-            ) : (
-              casualtyLogs.map((casualty) => (
+            {casualtyLogs.map((casualty) => (
                 <tr key={casualty.id} className="hover:bg-slate-50/80 transition-colors">
                   <td className="p-3.5 pl-4 font-bold text-slate-900">{casualty.victim_name}</td>
                   <td className="p-3.5">
@@ -532,11 +585,12 @@ export default function DashboardContent({
                   <td className="p-3.5 font-mono">{casualty.location}</td>
                   <td className="p-3.5 text-slate-600 italic">{casualty.injury_details || "No comments"}</td>
                 </tr>
-              ))
-            )}
+              ))}
           </tbody>
         </table>
       </div>
+      </>
+      )}
     </div>
   );
 

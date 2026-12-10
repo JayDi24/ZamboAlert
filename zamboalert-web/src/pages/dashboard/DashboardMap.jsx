@@ -1310,16 +1310,26 @@ export function TacticalMap({
       if (lat && lng) {
         const isSel = selected === a.id;
         const isUnassigned = a.status === "unassigned";
+        let sosClass;
+        if (a.status === "resolved") {
+          sosClass = isSel
+            ? "scale-125 border-white bg-emerald-800 text-white shadow-xl ring-2 ring-emerald-400"
+            : "bg-emerald-600 border-white text-white";
+        } else if (a.status === "assigned") {
+          sosClass = isSel
+            ? "scale-125 border-white bg-amber-600 text-white shadow-xl ring-2 ring-amber-400"
+            : "bg-amber-500 border-white text-white";
+        } else {
+          sosClass = isSel
+            ? "scale-125 border-white bg-red-900 text-white shadow-xl ring-2 ring-red-500"
+            : "bg-red-600 border-white text-white";
+        }
 
         const el = document.createElement("div");
         el.className = "relative flex flex-col items-center justify-center cursor-pointer";
         el.innerHTML = `
           ${isUnassigned ? '<span class="absolute w-9 h-9 rounded-full border-2 border-red-600 animate-ping opacity-75" style="margin-top:-6px;"></span>' : ""}
-          <div class="relative flex items-center justify-center w-7 h-7 rounded-full border-2 text-[9px] font-bold font-mono transition-transform shadow-lg ${
-            isSel
-              ? "scale-125 border-white bg-red-900 text-white shadow-xl ring-2 ring-red-500"
-              : "bg-red-600 border-white text-white"
-          } ${a.status === "assigned" ? "bg-amber-500 border-white text-white" : ""}">
+          <div class="relative flex items-center justify-center w-7 h-7 rounded-full border-2 text-[9px] font-bold font-mono transition-transform shadow-lg ${sosClass}">
             SOS
           </div>
           <span data-sos-name class="absolute top-8 bg-slate-900/90 backdrop-blur-xs text-white text-[9px] px-2 py-0.5 rounded-md border border-slate-700 font-semibold whitespace-nowrap shadow-lg z-50"></span>
@@ -1358,10 +1368,15 @@ export function TacticalMap({
 
         const el = document.createElement("div");
         el.className = "relative flex flex-col items-center justify-center cursor-pointer";
+        // Markers have no z-index, so the one added last is drawn on top. Pod
+        // markers are rebuilt on every 3 s telemetry poll and would cover a
+        // rescuer standing at a pod. Stay above all pins, below open popups (1020).
+        el.style.zIndex = "10";
         // Mapbox writes opacity on the marker element itself, so dim the children instead.
         const dimStyle = isStale ? ' style="opacity: 0.5;"' : "";
+        // The dark ring sets the rescuer apart from the white-bordered pod and SOS pins.
         el.innerHTML = `
-          <div${dimStyle} class="relative flex items-center justify-center w-6 h-6 rounded-lg border-2 border-white text-[9px] font-bold font-mono shadow-md ${
+          <div${dimStyle} class="relative flex items-center justify-center w-6 h-6 rounded-lg border-2 border-white ring-2 ring-slate-900 text-[9px] font-bold font-mono shadow-md ${
             isStale
               ? "bg-slate-500 text-white"
               : r.status === "available"

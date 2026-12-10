@@ -378,6 +378,7 @@ export function useDashboardData() {
 
   const unassignedAlerts = alerts.filter((alert) => alert.status === "unassigned");
   const pendingApprovals = rescuers.filter((rescuer) => !rescuer.isVerified);
+  const victimUpdateCount = rescuerReports.filter((log) => log.log_type === "victim_update").length;
 
   const navGroups = useMemo(
     () => [
@@ -387,7 +388,7 @@ export function useDashboardData() {
           { id: "map", label: "Tactical Map", icon: Compass },
           { id: "mesh", label: "Mesh Network", icon: Network },
           { id: "alerts", label: "SOS Stream", icon: AlertTriangle, badge: unassignedAlerts.length },
-          { id: "victims", label: "Victims DB", icon: ClipboardList, count: casualtyLogs.length },
+          { id: "victims", label: "Victims DB", icon: ClipboardList, count: victimUpdateCount + casualtyLogs.length },
         ],
       },
       {
@@ -406,7 +407,7 @@ export function useDashboardData() {
         ],
       },
     ],
-    [broadcasts.length, casualtyLogs.length, pendingApprovals.length, unassignedAlerts.length],
+    [broadcasts.length, casualtyLogs.length, pendingApprovals.length, unassignedAlerts.length, victimUpdateCount],
   );
 
   return {
