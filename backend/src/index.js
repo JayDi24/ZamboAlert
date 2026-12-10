@@ -50,6 +50,8 @@ const CITIZEN_SOS_TTL_MS       = 10 * 60 * 1000;   // 10 min
 const CITIZEN_SOS_LIST_MS      = 24 * 60 * 60 * 1000; // 24 h: open SOS stay in GET /api/sos
 const CITIZEN_SOS_RESOLVED_MS  = 60 * 60 * 1000;   // 60 min: resolved SOS stay in GET /api/sos
 const POD_TTL_MS              = 90 * 1000;         // 90 s
+// Oldest buffered packet a gateway may deliver (its `ageMs`).
+const TELEMETRY_MAX_AGE_MS    = 10 * 60 * 1000;    // 10 min
 // A gateway asks GET /api/gateway/config every 15 s; three missed checks = offline.
 const GATEWAY_ONLINE_WINDOW_MS = 45 * 1000;
 const DISASTER_TYPES = new Set(['earthquake', 'flood', 'landslide']);
@@ -620,11 +622,18 @@ function ingestTelemetryPacket(rawBody) {
     // Optional: the pod that last re-broadcast the packet. Absent when the packet
     // came straight from its origin pod, or from a gateway/pod on older firmware.
     (body.relayerId === undefined ||
-      (typeof body.relayerId === 'string' && /^[0-9A-Fa-f]{1,8}$/.test(body.relayerId)));
+      (typeof body.relayerId === 'string' && /^[0-9A-Fa-f]{1,8}$/.test(body.relayerId))) &&
+    // Optional: how long the gateway held the packet before this post (it
+    // buffers while Wi-Fi or the server is down). Absent = received just now.
+    (body.ageMs === undefined ||
+      (Number.isInteger(body.ageMs) && body.ageMs >= 0 && body.ageMs <= TELEMETRY_MAX_AGE_MS));
 
   if (!valid) return null;
 
-  const receivedAt = new Date().toISOString();
+  // A buffered packet keeps the time the gateway heard it, so a late delivery
+  // never shows an old position as fresh (and falls out of POD_TTL_MS on time).
+  const receivedAtMs = Date.now() - (body.ageMs || 0);
+  const receivedAt = new Date(receivedAtMs).toISOString();
   const report = {
     nodeId, gatewayId, seq: body.seq, msgType: body.msgType, fix,
     lat: fix ? body.lat : null, lng: fix ? body.lng : null,
@@ -639,7 +648,12 @@ function ingestTelemetryPacket(rawBody) {
     receivedAt,
   };
   const idx = podTelemetry.findIndex(p => p.nodeId === nodeId);
-  if (idx === -1) podTelemetry.push(report); else podTelemetry[idx] = report;
+  if (idx === -1) {
+    podTelemetry.push(report);
+  } else if (Date.parse(podTelemetry[idx].receivedAt) <= receivedAtMs) {
+    podTelemetry[idx] = report;
+  }
+  // else: a late buffered packet older than the one already stored; keep the newer.
   return report;
 }
 
