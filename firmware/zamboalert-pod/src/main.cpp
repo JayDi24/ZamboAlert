@@ -85,6 +85,19 @@
 #ifndef PROXIMITY_RSSI_THRESHOLD
 #define PROXIMITY_RSSI_THRESHOLD -65
 #endif
+// Most SOS phones one pod tracks and names at once.
+#ifndef MAX_SOS_VICTIMS
+#define MAX_SOS_VICTIMS 8
+#endif
+// Each SOS packet names one phone; the pod takes turns through all of them.
+// Each phone is named every SOS_REPEAT_MS, with SOS packets at least
+// SOS_MIN_SPACING_MS apart (LoRa airtime: ~270 ms per packet at SF9).
+#ifndef SOS_REPEAT_MS
+#define SOS_REPEAT_MS 5000
+#endif
+#ifndef SOS_MIN_SPACING_MS
+#define SOS_MIN_SPACING_MS 1500
+#endif
 // Starting hop count for packets this pod originates.
 #ifndef MESH_TTL
 #define MESH_TTL 4
@@ -114,6 +127,18 @@ int nearestVictimRssi = -127;
 char nearestVictimId[9] = {0}; // 8 bytes + null terminator for local use
 uint8_t nearestVictimDisaster = ZA_DISASTER_UNKNOWN; // SOS button pressed on the nearest phone
 bool proximityActive = false;
+
+// Every SOS phone heard in the latest scan. lastSentAt survives between scans
+// so the pod names each phone in turn (oldest-named first).
+struct SosVictim {
+    char id[9];             // account name from the beacon, else address digits
+    uint8_t disaster;       // ZA_DISASTER_*
+    int rssi;
+    unsigned long lastSentAt; // millis() of the last SOS packet naming it; 0 = never
+};
+SosVictim sosVictims[MAX_SOS_VICTIMS];
+int sosVictimCount = 0;
+unsigned long lastSosTx = 0;
 
 // ---------- Non-blocking BLE scan state ----------
 // bleScanDone is the ONLY thing the BLE task touches (set in onScanComplete).
@@ -251,6 +276,8 @@ void processVictimScan() {
     nearestVictimRssi = -127;
     memset(nearestVictimId, 0, sizeof(nearestVictimId));
     nearestVictimDisaster = ZA_DISASTER_UNKNOWN;
+    SosVictim heard[MAX_SOS_VICTIMS];
+    int heardCount = 0;
 
     for (int i = 0; i < count; i++) {
         BLEAdvertisedDevice device = results.getDevice(i);
@@ -266,24 +293,42 @@ void processVictimScan() {
         victimCount++;
         SosBeaconInfo info;
         bool hasPayload = readSosPayload(device, info);
+
+        // Short ID for this phone. BLE privacy addresses can rotate, so the
+        // address digits are a fallback; the account name from the payload wins.
+        std::string address = device.getAddress().toString();
+        std::string suffix;
+        for (size_t j = 0; j < address.length() && suffix.length() < 8; j++) {
+            char c = address[j];
+            if ((c >= '0' && c <= '9') || (c >= 'A' && c <= 'F') || (c >= 'a' && c <= 'f')) {
+                suffix += c;
+            }
+        }
+        if (suffix.empty() && name.rfind(VICTIM_BLE_NAME_PREFIX, 0) == 0) {
+            suffix = name.substr(strlen(VICTIM_BLE_NAME_PREFIX));
+            if (!suffix.empty() && suffix[0] == '-') suffix = suffix.substr(1);
+        }
+        if (hasPayload && info.name[0] != 0) suffix = info.name;
+
+        // Same name twice in one scan (two adverts from one phone): keep the stronger.
+        int same = -1;
+        for (int k = 0; k < heardCount; k++) {
+            if (strncmp(heard[k].id, suffix.c_str(), 8) == 0) { same = k; break; }
+        }
+        if (same >= 0) {
+            if (rssi > heard[same].rssi) heard[same].rssi = rssi;
+        } else if (heardCount < MAX_SOS_VICTIMS) {
+            SosVictim& v = heard[heardCount++];
+            memset(v.id, 0, sizeof(v.id));
+            strncpy(v.id, suffix.c_str(), 8);
+            v.disaster = info.disaster;
+            v.rssi = rssi;
+            v.lastSentAt = 0;
+        }
+
         if (rssi > nearestVictimRssi) {
             nearestVictimRssi = rssi;
             nearestVictimDisaster = info.disaster;
-            // BLE privacy addresses can rotate; this short ID is for the current scan only.
-            std::string address = device.getAddress().toString();
-            std::string suffix;
-            for (size_t j = 0; j < address.length() && suffix.length() < 8; j++) {
-                char c = address[j];
-                if ((c >= '0' && c <= '9') || (c >= 'A' && c <= 'F') || (c >= 'a' && c <= 'f')) {
-                    suffix += c;
-                }
-            }
-            if (suffix.empty() && name.rfind(VICTIM_BLE_NAME_PREFIX, 0) == 0) {
-                suffix = name.substr(strlen(VICTIM_BLE_NAME_PREFIX));
-                if (!suffix.empty() && suffix[0] == '-') suffix = suffix.substr(1);
-            }
-            // The account name from the payload beats the (rotating) address.
-            if (hasPayload && info.name[0] != 0) suffix = info.name;
             memset(nearestVictimId, 0, sizeof(nearestVictimId));
             strncpy(nearestVictimId, suffix.c_str(), 8);
         }
@@ -308,20 +353,41 @@ void processVictimScan() {
     bleScan->clearResults();
     Serial.println("--------------------------------------");
 
-    // Track proximity and send an immediate SOS relay packet on new detection.
-    bool wasActive = proximityActive;
     proximityActive = (victimCount > 0 && nearestVictimRssi >= PROXIMITY_RSSI_THRESHOLD);
 
-    static unsigned long lastSosPacketTx = 0;
-    if (victimCount > 0) {
-        // Send an out-of-cycle SOS packet immediately on detection, and repeat every 5s while beacon is active
-        if (!wasActive || (millis() - lastSosPacketTx >= 5000)) {
-            lastSosPacketTx = millis();
-            Serial.println("[BLE SOS] Active SOS beacon detected! Transmitting SOS via LoRa...");
-            extern void sendPacket(uint8_t msgType);
-            sendPacket(ZA_MSG_SOS);
+    // Keep when each phone was last named, so the turns carry on across
+    // scans; a phone heard for the first time is named first (lastSentAt 0).
+    for (int k = 0; k < heardCount; k++) {
+        for (int j = 0; j < sosVictimCount; j++) {
+            if (strncmp(heard[k].id, sosVictims[j].id, 8) == 0) {
+                heard[k].lastSentAt = sosVictims[j].lastSentAt;
+                break;
+            }
+        }
+        if (heard[k].lastSentAt == 0) {
+            Serial.print("[BLE SOS] New SOS phone: ");
+            Serial.println(heard[k].id[0] ? heard[k].id : "(no name)");
         }
     }
+    memcpy(sosVictims, heard, sizeof(SosVictim) * heardCount);
+    sosVictimCount = heardCount;
+    // Packets also carry the total, which can exceed the phones tracked by name.
+    if (victimCount > 255) victimCount = 255;
+}
+
+// The phone to name in the next SOS packet: the one named longest ago, or
+// null when none is due yet (each is named once per SOS_REPEAT_MS).
+SosVictim* nextSosVictim(unsigned long now) {
+    if (sosVictimCount == 0) return nullptr;
+    unsigned long spacing = SOS_REPEAT_MS / (unsigned long)sosVictimCount;
+    if (spacing < SOS_MIN_SPACING_MS) spacing = SOS_MIN_SPACING_MS;
+    SosVictim* pick = nullptr;
+    for (int i = 0; i < sosVictimCount; i++) {
+        if (!pick || sosVictims[i].lastSentAt < pick->lastSentAt) pick = &sosVictims[i];
+    }
+    // A phone never named goes out at once; otherwise keep the spacing.
+    if (pick->lastSentAt != 0 && now - lastSosTx < spacing) return nullptr;
+    return pick;
 }
 
 // =====================================================================
@@ -606,8 +672,9 @@ bool transmitPacket(const MeshPacket& pkt) {
     return false;
 }
 
-// Builds and sends this pod's own telemetry/SOS packet.
-void sendPacket(uint8_t msgType) {
+// Builds and sends this pod's own telemetry/SOS packet. An SOS packet names
+// `victim` (one phone; the pod takes turns), else the nearest phone.
+void sendPacket(uint8_t msgType, const SosVictim* victim = nullptr) {
     MeshPacket pkt;
     pkt.magic = ZA_MAGIC;
     pkt.msgType = msgType;
@@ -630,13 +697,19 @@ void sendPacket(uint8_t msgType) {
 #endif
 
     pkt.bleVictims = (uint8_t)victimCount;
-    pkt.nearestRssi = (int8_t)nearestVictimRssi;
     memset(pkt.victimId, 0, sizeof(pkt.victimId));
-    memcpy(pkt.victimId, nearestVictimId, sizeof(pkt.victimId));
+    if (victim) {
+        pkt.nearestRssi = (int8_t)victim->rssi;
+        memcpy(pkt.victimId, victim->id, sizeof(pkt.victimId));
+        pkt.disasterType = victim->disaster;
+    } else {
+        pkt.nearestRssi = (int8_t)nearestVictimRssi;
+        memcpy(pkt.victimId, nearestVictimId, sizeof(pkt.victimId));
+        pkt.disasterType = victimCount > 0 ? nearestVictimDisaster : ZA_DISASTER_UNKNOWN;
+    }
     pkt.victimStatus = ZA_STATUS_UNCLASSIFIED; // set by rescuer app, not firmware
     pkt.hopCount = MESH_TTL;
     pkt.uptimeSec = millis() / 1000;
-    pkt.disasterType = victimCount > 0 ? nearestVictimDisaster : ZA_DISASTER_UNKNOWN;
     pkt.relayerId = ZA_RELAYER_NONE; // our own transmission: nobody has relayed it yet
 
     bool sent = transmitPacket(pkt);
@@ -656,7 +729,7 @@ void sendPacket(uint8_t msgType) {
     if (pkt.victimId[0] != 0) {
         char idBuf[9] = {0};
         memcpy(idBuf, pkt.victimId, 8);
-        Serial.print(" nearestId="); Serial.println(idBuf);
+        Serial.print(victim ? " victim=" : " nearestId="); Serial.println(idBuf);
     } else {
         Serial.println();
     }
@@ -878,8 +951,20 @@ void loop() {
         serviceRelayQueue();
     }
 
+    // SOS: one packet per phone in turn, each phone named every SOS_REPEAT_MS.
+    if (!txThisLoop && sosVictimCount > 0) {
+        SosVictim* victim = nextSosVictim(now);
+        if (victim) {
+            lastSosTx = now;
+            victim->lastSentAt = now;
+            sendPacket(ZA_MSG_SOS, victim);
+            lastTelemetryTx = now; // an SOS packet also carries this pod's position
+        }
+    }
+
     // Routine telemetry; if something else transmitted this iteration it is
     // simply sent on the next one (lastTelemetryTx is not updated here).
+    // While phones are heard, the SOS packets above stand in for it.
     if (!txThisLoop && (uint32_t)(now - lastTelemetryTx) >= telemetryInterval) {
         lastTelemetryTx = now;
         telemetryInterval = TELEMETRY_INTERVAL_MS + random(0, 1500); // jitter to avoid synchronized transmissions

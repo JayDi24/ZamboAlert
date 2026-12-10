@@ -44,8 +44,11 @@ struct MeshPacket {
     uint8_t  sats;          // satellites in view
     uint8_t  gpsFix;        // 0/1
     uint8_t  bleVictims;    // victim beacons currently in range
-    int8_t   nearestRssi;   // RSSI of nearest victim beacon (-127 = none)
-    char     victimId[8];   // short ID of the NEAREST victim beacon: the account name
+    int8_t   nearestRssi;   // RSSI of the beacon named in victimId (-127 = none)
+    char     victimId[8];   // short ID of ONE victim beacon. With several SOS phones in
+                             // range, a pod's SOS packets take turns naming each one
+                             // (receivers build the list per pod); a routine packet
+                             // names the nearest. The account name
                              // from its ZamboAlert payload, else its address or the
                              // part of its advertised name after VICTIM_BLE_NAME_PREFIX
                              // (zero-filled, not guaranteed null-terminated -
@@ -53,7 +56,7 @@ struct MeshPacket {
     uint8_t  victimStatus;  // ZA_STATUS_* (set by rescuer app via BLE/companion link; firmware defaults to UNCLASSIFIED)
     uint8_t  hopCount;      // relay TTL - decremented each hop, dropped at 0
     uint32_t uptimeSec;
-    uint8_t  disasterType;  // ZA_DISASTER_* of the NEAREST victim beacon (0 = unknown / none)
+    uint8_t  disasterType;  // ZA_DISASTER_* of the beacon named in victimId (0 = unknown / none)
     // ---- appended in v2 (41 bytes); everything above is the 37-byte v1 core ----
     uint32_t relayerId;     // nodeId of the pod that last re-broadcast this packet:
                             //   ZA_RELAYER_NONE    = origin pod's own transmission (no relay yet)
