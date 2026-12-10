@@ -30,6 +30,9 @@ import { Mono, PulsingDot } from "../components/SharedUI";
 import { styles } from "../theme/styles";
 import { RadarView } from "../components/RadarView";
 import { MapView } from "../components/MapView";
+import { isNavigableVictim } from "../services/navigation";
+import { NavigationTarget, useRescuerNavigation } from "../utils/useRescuerNavigation";
+import { assignmentKey } from "../services/assignmentQueue";
 import {
   fetchPodTelemetry,
   fetchCitizenSos,
@@ -81,14 +84,19 @@ export function MainTabNavigator() {
   const [citizenSosList, setCitizenSosList] = useState<CitizenSosReport[]>([]);
   const [gatewayStatus, setGatewayStatus] = useState<"connecting" | "online" | "offline">("connecting");
 
+  // GPS-map navigation target (Navigate on a pin or on the assignment card).
+  const [navTarget, setNavTarget] = useState<NavigationTarget | null>(null);
+  const navSessionRef = useRef(0);
+
   // Real rescuer GPS (for the Leaflet map + backend upload). The floor-plan
   // `userPos` above stays a percent position on the indoor schematic.
+  // Navigating asks for faster, more precise fixes and the compass.
   const isRescuerSession = Boolean(currentUser && currentSession && currentUser.role === "rescuer");
   const rescuerCoords = useRescuerGps(isRescuerSession, () => {
     toast.error("Location permission denied", {
       description: "Your position will not be shown on the map or shared.",
     });
-  });
+  }, navTarget !== null);
   // Sign out automatically when the backend says this account was deleted or
   // is no longer approved (session check every 30 s, or a rejected location upload).
   const signedOutRef = useRef(false);
@@ -463,6 +471,98 @@ export function MainTabNavigator() {
     }
   };
 
+  // ── Navigation ──────────────────────────────────────────────────────────
+  const allMapVictims = [...liveVictims, ...liveSosVictims];
+
+  // The target follows its pin when the SOS moves (GPS fixes only, never a
+  // spot pinned at this phone), else the assignment's latest coordinates.
+  const navLive = (() => {
+    if (!navTarget) return null;
+    const pin = navTarget.victimId ? allMapVictims.find((v) => v.id === navTarget.victimId) : null;
+    if (pin && isNavigableVictim(pin)) {
+      return { session: navTarget.session, lat: pin.lat as number, lng: pin.lng as number };
+    }
+    if (navTarget.assignmentKey && assignment && assignmentKey(assignment) === navTarget.assignmentKey) {
+      const t = assignment.target as { lat?: unknown; lng?: unknown } | null;
+      if (t && typeof t.lat === "number" && Number.isFinite(t.lat) && typeof t.lng === "number" && Number.isFinite(t.lng)) {
+        return { session: navTarget.session, lat: t.lat, lng: t.lng };
+      }
+    }
+    return null;
+  })();
+  useEffect(() => {
+    if (!navLive) return;
+    setNavTarget((prev) =>
+      prev && prev.session === navLive.session && (prev.lat !== navLive.lat || prev.lng !== navLive.lng)
+        ? { ...prev, lat: navLive.lat, lng: navLive.lng }
+        : prev,
+    );
+  }, [navLive?.session, navLive?.lat, navLive?.lng]);
+
+  const { view: navigationView, setFollow: setNavigationFollow } = useRescuerNavigation(rescuerCoords, navTarget);
+
+  const startNavigation = (target: Omit<NavigationTarget, "session">) => {
+    navSessionRef.current += 1;
+    setNavTarget({ ...target, session: navSessionRef.current });
+    setTab("map");
+  };
+
+  const stopNavigation = () => setNavTarget(null);
+
+  const handleNavigateToVictim = (id: string) => {
+    const victim = allMapVictims.find((v) => v.id === id);
+    if (!victim || !isNavigableVictim(victim)) return;
+    setSelectedVictim(victim.id);
+    startNavigation({
+      victimId: victim.id,
+      assignmentKey:
+        assignment && assignment.targetType === "alert" && assignment.targetId === victim.id
+          ? assignmentKey(assignment)
+          : null,
+      lat: victim.lat as number,
+      lng: victim.lng as number,
+      label: victim.matchName || victim.label,
+      situation: victim.situation ?? null,
+    });
+  };
+
+  const handleNavigateToAssignment = () => {
+    if (!assignment) return;
+    const t = assignment.target as { lat?: unknown; lng?: unknown } | null;
+    if (!t || typeof t.lat !== "number" || !Number.isFinite(t.lat) || typeof t.lng !== "number" || !Number.isFinite(t.lng)) {
+      return;
+    }
+    const pinId = assignment.targetType === "alert" ? assignment.targetId : null;
+    const pin = pinId ? allMapVictims.find((v) => v.id === pinId) : null;
+    if (pin) setSelectedVictim(pin.id);
+    startNavigation({
+      victimId: pinId,
+      assignmentKey: assignmentKey(assignment),
+      lat: t.lat,
+      lng: t.lng,
+      label: assignment.targetName || pin?.matchName || pin?.label || "Assignment",
+      situation: pin?.situation ?? null,
+    });
+  };
+
+  // Arrived on the navigation card: for the current assignment this is the
+  // same Arrived as on its card; otherwise it is only noted on this phone.
+  const handleNavigationArrived = () => {
+    const target = navTarget;
+    const isAssignmentTarget = Boolean(
+      target &&
+        assignment &&
+        ((target.assignmentKey !== null && target.assignmentKey === assignmentKey(assignment)) ||
+          (assignment.targetType === "alert" && target.victimId !== null && target.victimId === assignment.targetId)),
+    );
+    if (isAssignmentTarget) {
+      if (assignment && assignment.status !== "arrived") void runAssignmentAction("arrived");
+    } else {
+      toast.info("Marked arrived on this phone");
+    }
+    stopNavigation();
+  };
+
   const tabs = [
     { id: "radar", icon: Crosshair, label: "Radar" },
     { id: "map", icon: MapPin, label: "Map" },
@@ -585,6 +685,11 @@ export function MainTabNavigator() {
             onUpdateSituation={setUpdateModalVictimId}
             rescuerEmergency={rescuerEmergency}
             onUpdateRescuerEmergency={handleUpdateRescuerEmergency}
+            navigation={navigationView}
+            onStartNavigation={handleNavigateToVictim}
+            onStopNavigation={stopNavigation}
+            onNavigationArrived={handleNavigationArrived}
+            onNavigationFollowChange={setNavigationFollow}
           />
         </View>
       ) : (
@@ -621,6 +726,7 @@ export function MainTabNavigator() {
             assignmentPendingAction={assignmentPendingAction}
             assignmentQueuedAction={assignmentQueuedAction}
             onAssignmentAction={runAssignmentAction}
+            onNavigateAssignment={handleNavigateToAssignment}
           />
         )}
         {tab === "log" && (

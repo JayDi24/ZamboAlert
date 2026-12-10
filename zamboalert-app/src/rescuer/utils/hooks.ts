@@ -1,6 +1,8 @@
 import { useState, useRef, useEffect, useCallback } from 'react';
+import { Platform } from 'react-native';
 import * as Location from 'expo-location';
 import { checkRescuerSession, postRescuerLocation, RescuerCoords } from '../services/rescuerLocation';
+import { HEADING_MIN_MOVE_M, HeadingInput, distanceM, pickHeading } from '../services/navigation';
 import {
   Assignment,
   AssignmentRequestError,
@@ -44,19 +46,47 @@ export function useAnimatedValue(target: number, speed = 0.08) {
   return val;
 }
 
+// Compass readings arrive many times a second: pass on a change only when it
+// turned this much, and not more often than this.
+const COMPASS_MIN_CHANGE_DEG = 5;
+const COMPASS_MIN_INTERVAL_MS = 200;
+
+const finiteOrNull = (value: unknown): number | null =>
+  typeof value === 'number' && Number.isFinite(value) ? value : null;
+
+function angleDiff(a: number, b: number): number {
+  const d = Math.abs(a - b) % 360;
+  return d > 180 ? 360 - d : d;
+}
+
 /**
  * Watches the device's foreground GPS while `enabled` is true.
  * Returns the latest fix, or null until one arrives (or if permission is denied).
  * `onPermissionDenied` is called at most once per mount.
+ * While `navigating`, fixes come faster and more precise (BestForNavigation,
+ * every 2 m / 1 s) and the compass fills in the heading when the rescuer moves
+ * too slowly for the GPS heading. `heading` and `speed` are for the map only.
  */
-export function useRescuerGps(enabled: boolean, onPermissionDenied?: () => void) {
+export function useRescuerGps(enabled: boolean, onPermissionDenied?: () => void, navigating = false) {
   const [coords, setCoords] = useState<RescuerCoords | null>(null);
   const deniedRef = useRef(onPermissionDenied);
   deniedRef.current = onPermissionDenied;
   const deniedNotifiedRef = useRef(false);
+  // Latest fix, the fix the last movement bearing was measured from, the
+  // heading shown, and the latest compass reading (navigation only).
+  const coordsRef = useRef<RescuerCoords | null>(null);
+  const fixRef = useRef<HeadingInput['fix'] | null>(null);
+  const anchorRef = useRef<{ lat: number; lng: number } | null>(null);
+  const headingRef = useRef<number | null>(null);
+  const compassRef = useRef<number | null>(null);
+  const compassAppliedAtRef = useRef(0);
 
   useEffect(() => {
     if (!enabled) {
+      coordsRef.current = null;
+      fixRef.current = null;
+      anchorRef.current = null;
+      headingRef.current = null;
       setCoords(null);
       return;
     }
@@ -76,20 +106,48 @@ export function useRescuerGps(enabled: boolean, onPermissionDenied?: () => void)
           return;
         }
         const sub = await Location.watchPositionAsync(
-          {
-            accuracy: Location.Accuracy.High,
-            distanceInterval: 5,
-            timeInterval: 5000,
-          },
+          navigating
+            ? {
+                accuracy: Location.Accuracy.BestForNavigation,
+                distanceInterval: 2,
+                timeInterval: 1000,
+              }
+            : {
+                accuracy: Location.Accuracy.High,
+                distanceInterval: 5,
+                timeInterval: 5000,
+              },
           (pos) => {
             if (cancelled) return;
-            const { latitude, longitude, accuracy } = pos.coords;
+            const { latitude, longitude, accuracy, heading, speed } = pos.coords;
             if (!Number.isFinite(latitude) || !Number.isFinite(longitude)) return;
-            setCoords({
+            const fix = {
               lat: latitude,
               lng: longitude,
-              accuracy: typeof accuracy === 'number' && Number.isFinite(accuracy) ? accuracy : null,
+              heading: finiteOrNull(heading),
+              speed: finiteOrNull(speed),
+            };
+            fixRef.current = fix;
+            const anchor = anchorRef.current;
+            const nextHeading = pickHeading({
+              fix,
+              lastFix: anchor,
+              compass: navigating ? compassRef.current : null,
+              previous: headingRef.current,
             });
+            if (!anchor || distanceM(anchor, fix) >= HEADING_MIN_MOVE_M) {
+              anchorRef.current = { lat: latitude, lng: longitude };
+            }
+            headingRef.current = nextHeading;
+            const next: RescuerCoords = {
+              lat: latitude,
+              lng: longitude,
+              accuracy: finiteOrNull(accuracy),
+              heading: nextHeading,
+              speed: fix.speed,
+            };
+            coordsRef.current = next;
+            setCoords(next);
           },
         );
         if (cancelled) {
@@ -107,7 +165,56 @@ export function useRescuerGps(enabled: boolean, onPermissionDenied?: () => void)
       subscription?.remove();
       subscription = null;
     };
-  }, [enabled]);
+  }, [enabled, navigating]);
+
+  // Compass: only while navigating; used when the GPS speed gives no heading.
+  useEffect(() => {
+    compassRef.current = null;
+    if (!enabled || !navigating || Platform.OS === 'web') return;
+
+    let cancelled = false;
+    let subscription: Location.LocationSubscription | null = null;
+
+    (async () => {
+      try {
+        const sub = await Location.watchHeadingAsync((reading) => {
+          if (cancelled) return;
+          const raw = reading.trueHeading >= 0 ? reading.trueHeading : reading.magHeading;
+          if (typeof raw !== 'number' || !Number.isFinite(raw) || raw < 0) return;
+          compassRef.current = raw;
+          const current = coordsRef.current;
+          const fix = fixRef.current;
+          if (!current || !fix) return;
+          // Same rule as for a fix: a fast-enough GPS heading still wins.
+          const nextHeading = pickHeading({ fix, compass: raw, previous: headingRef.current });
+          const shown = headingRef.current;
+          if (nextHeading === null) return;
+          if (shown !== null && angleDiff(shown, nextHeading) < COMPASS_MIN_CHANGE_DEG) return;
+          const now = Date.now();
+          if (now - compassAppliedAtRef.current < COMPASS_MIN_INTERVAL_MS) return;
+          compassAppliedAtRef.current = now;
+          headingRef.current = nextHeading;
+          const next = { ...current, heading: nextHeading };
+          coordsRef.current = next;
+          setCoords(next);
+        });
+        if (cancelled) {
+          sub.remove();
+        } else {
+          subscription = sub;
+        }
+      } catch (error) {
+        console.warn('Compass watch failed', error);
+      }
+    })();
+
+    return () => {
+      cancelled = true;
+      subscription?.remove();
+      subscription = null;
+      compassRef.current = null;
+    };
+  }, [enabled, navigating]);
 
   return coords;
 }

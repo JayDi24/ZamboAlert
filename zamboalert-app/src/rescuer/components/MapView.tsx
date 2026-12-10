@@ -2,14 +2,23 @@ import React, { useState, useEffect, useRef } from 'react';
 import { View, Text, TouchableOpacity, ScrollView, StyleSheet, Platform, Animated, Image } from 'react-native';
 import { WebView } from 'react-native-webview';
 import Svg, { Line, Rect, G } from 'react-native-svg';
-import { Navigation, ShieldAlert, ChevronRight, MapPin, X, Layers, LifeBuoy, AlertTriangle } from 'lucide-react-native';
+import { Navigation, ShieldAlert, ChevronRight, MapPin, X, Layers, LifeBuoy, AlertTriangle, Crosshair } from 'lucide-react-native';
 import { Mono, PulsingDot } from './SharedUI';
 import { situationColors } from '../assets/displayConfig';
 import { styles } from '../theme/styles';
 import type { PodTelemetry } from '../services/telemetry';
 import type { RescuerCoords } from '../services/rescuerLocation';
+import type { RescuerNavigationView } from '../utils/useRescuerNavigation';
+import { bearingDeg, compassLabel, distanceM, formatDistance, formatEta, isNavigableVictim } from '../services/navigation';
 import { LEAFLET_CSS, LEAFLET_JS } from './leafletAssets';
 import { DISASTERS, disasterKey } from '../../theme/disasters';
+
+const NAV_BLUE = '#2563eb';
+
+function situationChipColors(situation: string | null | undefined) {
+  const key = String(situation || '').toLowerCase() as keyof typeof situationColors;
+  return situationColors[key] ?? { text: '#ffffff', bg: '#dc2626', dot: '#ef4444' };
+}
 
 // Disaster icon + color per type, for the map page (it cannot load app assets).
 const MAP_DISASTERS = JSON.stringify(
@@ -78,6 +87,21 @@ const LEAFLET_HTML = `
     }
     .rescuer-pulsing {
       animation: pulse 1.8s infinite;
+    }
+    /* Heading cone: a wedge whose tip sits on the centre of the blue dot
+       (the 18px pin plus its 2.5px border is 23px, centre at 11.5px). */
+    .rescuer-cone {
+      position: absolute;
+      left: -11.5px;
+      top: -30.5px;
+      width: 46px;
+      height: 42px;
+      transform-origin: 50% 100%;
+      background: linear-gradient(to top, rgba(37, 99, 235, 0.35), rgba(37, 99, 235, 0.08));
+      -webkit-clip-path: polygon(50% 100%, 0 0, 100% 0);
+      clip-path: polygon(50% 100%, 0 0, 100% 0);
+      pointer-events: none;
+      display: none;
     }
     @keyframes pulse-circle {
       0% {
@@ -224,7 +248,7 @@ const LEAFLET_HTML = `
       map.invalidateSize();
     });
 
-    L.control.zoom({
+    var zoomControl = L.control.zoom({
       position: 'bottomright'
     }).addTo(map);
 
@@ -235,6 +259,33 @@ const LEAFLET_HTML = `
     var rescuerAccuracyCircle = null;
     var centeredOnRescuer = false;
 
+    // Blue dot: the latest GPS fix, where the dot is drawn right now (it glides
+    // between fixes), and the running glide.
+    var rescuerFix = null;
+    var rescuerFixAt = 0;
+    var rescuerDrawn = null;
+    var rescuerDrawnRadius = 0;
+    var rescuerTargetRadius = 0;
+    var rescuerHeading = null;
+    var rescuerAnim = null;
+    var RESCUER_GLIDE_MAX_MS = 1200;
+    var RESCUER_TELEPORT_M = 500;
+
+    // Navigation (set by the app): target, route, follow mode.
+    var nav = null;
+    var navFollow = false;
+    var navAppFollow = null;
+    var navFitDone = false;
+    var navFollowHoldUntil = 0;
+    var navHoldTimer = null;
+    var NAV_OVERVIEW_MS = 3000;
+    var NAV_FOLLOW_ZOOM = 17;
+    var routeCasing = null;
+    var routeLine = null;
+    var routeSig = null;
+    var straightLine = null;
+    var targetRing = null;
+
     function escapeHtml(value) {
       return String(value == null ? '' : value)
         .replace(/&/g, '&amp;')
@@ -244,19 +295,84 @@ const LEAFLET_HTML = `
         .replace(/'/g, '&#39;');
     }
 
+    function stopRescuerGlide() {
+      if (rescuerAnim !== null) {
+        cancelAnimationFrame(rescuerAnim);
+        rescuerAnim = null;
+      }
+    }
+
+    // Draws the dot (and its accuracy circle) at a point; the straight
+    // navigation line stays attached to it.
+    function drawRescuerAt(latlng, radius) {
+      rescuerDrawn = latlng;
+      rescuerDrawnRadius = radius;
+      if (rescuerMarker) rescuerMarker.setLatLng(latlng);
+      if (rescuerAccuracyCircle) {
+        rescuerAccuracyCircle.setLatLng(latlng);
+        rescuerAccuracyCircle.setRadius(radius);
+      }
+      if (straightLine && nav) {
+        straightLine.setLatLngs([latlng, [nav.target.lat, nav.target.lng]]);
+      }
+    }
+
+    // Glide from where the dot is drawn now to the new fix, easing out, over
+    // the time since the last fix (at most 1.2 s). Big jumps snap.
+    function glideRescuerTo(latlng, sinceMs) {
+      stopRescuerGlide();
+      var from = rescuerDrawn;
+      var duration = Math.min(RESCUER_GLIDE_MAX_MS, sinceMs);
+      if (!from || !(duration > 0) || map.distance(from, latlng) > RESCUER_TELEPORT_M) {
+        drawRescuerAt(latlng, rescuerTargetRadius);
+        return;
+      }
+      var fromRadius = rescuerDrawnRadius;
+      var started = null;
+      function step(ts) {
+        if (started === null) started = ts;
+        var p = Math.min(1, (ts - started) / duration);
+        var e = 1 - Math.pow(1 - p, 3);
+        drawRescuerAt(
+          [from[0] + (latlng[0] - from[0]) * e, from[1] + (latlng[1] - from[1]) * e],
+          fromRadius + (rescuerTargetRadius - fromRadius) * e
+        );
+        rescuerAnim = p < 1 ? requestAnimationFrame(step) : null;
+      }
+      rescuerAnim = requestAnimationFrame(step);
+    }
+
+    function applyRescuerHeading() {
+      var el = rescuerMarker && rescuerMarker.getElement ? rescuerMarker.getElement() : null;
+      var cone = el ? el.querySelector('.rescuer-cone') : null;
+      if (!cone) return;
+      if (rescuerHeading === null) {
+        cone.style.display = 'none';
+      } else {
+        cone.style.display = 'block';
+        cone.style.transform = 'rotate(' + rescuerHeading + 'deg)';
+      }
+    }
+
     function updateRescuer(rescuer, hasSelectedVictim) {
       if (!rescuer) {
+        stopRescuerGlide();
         if (rescuerMarker) { map.removeLayer(rescuerMarker); rescuerMarker = null; }
         if (rescuerAccuracyCircle) { map.removeLayer(rescuerAccuracyCircle); rescuerAccuracyCircle = null; }
+        rescuerFix = null;
+        rescuerDrawn = null;
+        rescuerHeading = null;
+        if (straightLine) { map.removeLayer(straightLine); straightLine = null; }
         return;
       }
       var latlng = [rescuer.lat, rescuer.lng];
       var radius = (typeof rescuer.accuracy === 'number' && rescuer.accuracy > 0) ? rescuer.accuracy : 0;
+      rescuerTargetRadius = radius;
+      rescuerHeading = (typeof rescuer.heading === 'number' && isFinite(rescuer.heading) && rescuer.heading >= 0)
+        ? rescuer.heading
+        : null;
 
-      if (rescuerAccuracyCircle) {
-        rescuerAccuracyCircle.setLatLng(latlng);
-        rescuerAccuracyCircle.setRadius(radius);
-      } else {
+      if (!rescuerAccuracyCircle) {
         rescuerAccuracyCircle = L.circle(latlng, {
           radius: radius,
           color: '#2563eb',
@@ -268,26 +384,191 @@ const LEAFLET_HTML = `
         }).addTo(map);
       }
 
-      if (rescuerMarker) {
-        rescuerMarker.setLatLng(latlng);
-      } else {
+      if (!rescuerMarker) {
         var rescuerIcon = L.divIcon({
           className: 'rescuer-icon',
-          html: '<div class="rescuer-pin rescuer-pulsing"></div>',
+          html: '<div class="rescuer-cone"></div><div class="rescuer-pin rescuer-pulsing"></div>',
           iconSize: [18, 18],
           iconAnchor: [9, 9]
         });
         rescuerMarker = L.marker(latlng, { icon: rescuerIcon, zIndexOffset: 1000 }).addTo(map);
         rescuerMarker.bindPopup('<b>You are here</b>');
+        rescuerFix = latlng;
+        rescuerFixAt = Date.now();
+        drawRescuerAt(latlng, radius);
+      }
+      applyRescuerHeading();
+
+      var moved = !rescuerFix || rescuerFix[0] !== latlng[0] || rescuerFix[1] !== latlng[1];
+      if (moved) {
+        var now = Date.now();
+        var since = now - rescuerFixAt;
+        rescuerFix = latlng;
+        rescuerFixAt = now;
+        glideRescuerTo(latlng, since);
+        followRescuer(since);
+      } else if (rescuerAnim === null && radius !== rescuerDrawnRadius) {
+        drawRescuerAt(rescuerDrawn || latlng, radius);
       }
 
       if (!centeredOnRescuer) {
         centeredOnRescuer = true;
-        if (!hasSelectedVictim) {
+        if (!hasSelectedVictim && !nav) {
           map.setView(latlng, Math.max(map.getZoom(), 17));
         }
       }
     }
+
+    // ── Navigation ──────────────────────────────────────────────────────
+    function followReady() {
+      return Boolean(nav && navFollow && navFitDone && Date.now() >= navFollowHoldUntil);
+    }
+
+    // Keep the dot centred while following: pan along with its glide.
+    function followRescuer(sinceMs) {
+      if (!followReady() || !rescuerFix) return;
+      if (map.getZoom() < NAV_FOLLOW_ZOOM) {
+        map.setView(rescuerFix, NAV_FOLLOW_ZOOM, { animate: true });
+      } else {
+        var seconds = Math.min(RESCUER_GLIDE_MAX_MS, Math.max(250, sinceMs || 0)) / 1000;
+        map.panTo(rescuerFix, { duration: seconds, easeLinearity: 0.5 });
+      }
+    }
+
+    function centerOnRescuer() {
+      var dot = rescuerFix || rescuerDrawn;
+      if (!dot) return;
+      map.setView(dot, Math.max(map.getZoom(), NAV_FOLLOW_ZOOM), { animate: true });
+    }
+
+    function clearNavigation() {
+      nav = null;
+      navFollow = false;
+      navAppFollow = null;
+      navFitDone = false;
+      routeSig = null;
+      if (navHoldTimer) { clearTimeout(navHoldTimer); navHoldTimer = null; }
+      if (routeCasing) { map.removeLayer(routeCasing); routeCasing = null; }
+      if (routeLine) { map.removeLayer(routeLine); routeLine = null; }
+      if (straightLine) { map.removeLayer(straightLine); straightLine = null; }
+      if (targetRing) { map.removeLayer(targetRing); targetRing = null; }
+    }
+
+    function routeSignature(route) {
+      var mid = route[Math.floor(route.length / 2)];
+      var last = route[route.length - 1];
+      return route.length + ':' + route[0].join(',') + ':' + mid.join(',') + ':' + last.join(',');
+    }
+
+    function updateNavigation(n) {
+      if (!n || !n.target || !isFinite(n.target.lat) || !isFinite(n.target.lng)) {
+        if (nav) clearNavigation();
+        return;
+      }
+      var isNew = !nav || nav.id !== n.id;
+      if (isNew) {
+        clearNavigation();
+        navFollow = n.follow !== false;
+        navAppFollow = n.follow;
+      } else if (n.follow !== navAppFollow) {
+        // The app changed follow mode (Recenter turns it back on).
+        navAppFollow = n.follow;
+        navFollow = Boolean(n.follow);
+        if (navFollow && navFitDone) {
+          navFollowHoldUntil = 0;
+          centerOnRescuer();
+        }
+      }
+      nav = n;
+      var target = [n.target.lat, n.target.lng];
+
+      if (targetRing) {
+        targetRing.setLatLng(target);
+      } else {
+        targetRing = L.circleMarker(target, {
+          radius: 20,
+          color: '#2563eb',
+          weight: 3,
+          opacity: 0.9,
+          fillColor: '#2563eb',
+          fillOpacity: 0.12,
+          interactive: false
+        }).addTo(map);
+      }
+
+      var road = n.mode === 'road' && n.route && n.route.length > 1;
+      if (road) {
+        if (straightLine) { map.removeLayer(straightLine); straightLine = null; }
+        var sig = routeSignature(n.route);
+        if (sig !== routeSig) {
+          routeSig = sig;
+          if (routeCasing && routeLine) {
+            routeCasing.setLatLngs(n.route);
+            routeLine.setLatLngs(n.route);
+          } else {
+            routeCasing = L.polyline(n.route, {
+              color: '#ffffff', weight: 9, opacity: 1, lineCap: 'round', lineJoin: 'round', interactive: false
+            }).addTo(map);
+            routeLine = L.polyline(n.route, {
+              color: '#2563eb', weight: 5, opacity: 1, lineCap: 'round', lineJoin: 'round', interactive: false
+            }).addTo(map);
+          }
+        }
+      } else {
+        routeSig = null;
+        if (routeCasing) { map.removeLayer(routeCasing); routeCasing = null; }
+        if (routeLine) { map.removeLayer(routeLine); routeLine = null; }
+        var start = rescuerDrawn || rescuerFix;
+        if (start) {
+          if (straightLine) {
+            straightLine.setLatLngs([start, target]);
+          } else {
+            straightLine = L.polyline([start, target], {
+              color: '#2563eb', weight: 4, opacity: 0.9, dashArray: '8 10', interactive: false
+            }).addTo(map);
+          }
+        } else if (straightLine) {
+          map.removeLayer(straightLine);
+          straightLine = null;
+        }
+      }
+      targetRing.bringToFront();
+
+      // Once per navigation: show the dot and the target together, then
+      // (after a short look) follow the dot.
+      if (!navFitDone) {
+        var dot = rescuerDrawn || rescuerFix;
+        if (dot) {
+          navFitDone = true;
+          map.fitBounds(L.latLngBounds([dot, target]), {
+            paddingTopLeft: [40, 70],
+            paddingBottomRight: [40, 200],
+            maxZoom: 18
+          });
+          navFollowHoldUntil = Date.now() + NAV_OVERVIEW_MS;
+          navHoldTimer = setTimeout(function() {
+            navHoldTimer = null;
+            if (nav && navFollow) centerOnRescuer();
+          }, NAV_OVERVIEW_MS);
+        }
+      }
+    }
+
+    // A drag, pinch, wheel, double-tap or zoom button means the rescuer wants
+    // to look around: stop following and let the app offer "Recenter".
+    function userMovedMap() {
+      if (!nav || !navFollow) return;
+      navFollow = false;
+      if (navHoldTimer) { clearTimeout(navHoldTimer); navHoldTimer = null; }
+      postToApp({ type: 'followOff' });
+    }
+    map.on('dragstart', userMovedMap);
+    map.on('dblclick', userMovedMap);
+    map.getContainer().addEventListener('touchstart', function(e) {
+      if (e.touches && e.touches.length > 1) userMovedMap();
+    }, { passive: true });
+    map.getContainer().addEventListener('wheel', userMovedMap, { passive: true });
+    zoomControl.getContainer().addEventListener('click', userMovedMap);
 
     function podPopupHtml(p) {
       return '<b>Pod ' + escapeHtml(p.nodeId) + '</b>' +
@@ -380,7 +661,8 @@ const LEAFLET_HTML = `
       if (data.victims) {
         data.victims.forEach(function(v) {
           if (v.isLive && !centeredLiveVictims[v.id]) {
-            map.setView([v.lat, v.lng], 17);
+            // While navigating the camera belongs to the route: no jumping away.
+            if (!nav) map.setView([v.lat, v.lng], 17);
             centeredLiveVictims[v.id] = true;
           }
         });
@@ -431,6 +713,9 @@ const LEAFLET_HTML = `
           }
         });
       }
+      if ('navigation' in data) {
+        updateNavigation(data.navigation);
+      }
     }
 
     function handleWindowMessage(e) {
@@ -465,7 +750,18 @@ export function MapView({
   onUpdateSituation,
   rescuerEmergency,
   onUpdateRescuerEmergency,
+  navigation = null,
+  onStartNavigation,
+  onStopNavigation,
+  onNavigationArrived,
+  onNavigationFollowChange,
 }: {
+  /** Active navigation (GPS map only); null when not navigating. */
+  navigation?: RescuerNavigationView | null;
+  onStartNavigation?: (victimId: string) => void;
+  onStopNavigation?: () => void;
+  onNavigationArrived?: () => void;
+  onNavigationFollowChange?: (follow: boolean) => void;
   victims: any[];
   selectedVictim: string;
   onSelectVictim: (id: string) => void;
@@ -534,6 +830,15 @@ export function MapView({
     if (hasLiveAlert) setMapType('leaflet');
   }, [hasLiveAlert]);
 
+  // Navigation always runs on the GPS map.
+  const navigationId = navigation ? navigation.map.id : null;
+  useEffect(() => {
+    if (navigationId !== null) setMapType('leaflet');
+  }, [navigationId]);
+
+  const followChangeRef = useRef(onNavigationFollowChange);
+  followChangeRef.current = onNavigationFollowChange;
+
   const victimGpsList = victims
     .filter((v) => Number.isFinite(v.lat) && Number.isFinite(v.lng))
     .map((v, idx) => {
@@ -574,7 +879,12 @@ export function MapView({
 
   const rescuerGps =
     rescuerCoords && Number.isFinite(rescuerCoords.lat) && Number.isFinite(rescuerCoords.lng)
-      ? { lat: rescuerCoords.lat, lng: rescuerCoords.lng, accuracy: rescuerCoords.accuracy }
+      ? {
+          lat: rescuerCoords.lat,
+          lng: rescuerCoords.lng,
+          accuracy: rescuerCoords.accuracy,
+          heading: typeof rescuerCoords.heading === 'number' ? rescuerCoords.heading : null,
+        }
       : null;
 
   const sendMapUpdate = () => {
@@ -584,6 +894,7 @@ export function MapView({
       pods: podGpsList,
       rescuer: rescuerGps,
       hasSelectedVictim: victimGpsList.some((v) => v.isSelected),
+      navigation: navigation ? navigation.map : null,
     };
 
     const dataStr = JSON.stringify(data);
@@ -604,7 +915,7 @@ export function MapView({
     if (mapReady) {
       sendMapUpdate();
     }
-  }, [mapReady, victims, selectedVictim, rescuerCoords, pods]);
+  }, [mapReady, victims, selectedVictim, rescuerCoords, pods, navigation]);
 
   // Reset ready state when mapType changes to force a fresh hand-shake
   useEffect(() => {
@@ -628,6 +939,8 @@ export function MapView({
             onSelectVictim(data.id);
           } else if (data.type === 'baseMap') {
             applyBaseMapMessage(data.state);
+          } else if (data.type === 'followOff') {
+            followChangeRef.current?.(false);
           }
         } catch (err) {
           // Ignore non-JSON messages
@@ -647,6 +960,8 @@ export function MapView({
         onSelectVictim(data.id);
       } else if (data.type === 'baseMap') {
         applyBaseMapMessage(data.state);
+      } else if (data.type === 'followOff') {
+        followChangeRef.current?.(false);
       }
     } catch (err) {
       console.warn("Error parsing WebView message:", err);
@@ -685,7 +1000,24 @@ export function MapView({
     return () => clearInterval(interval);
   }, [isNavigating]);
 
-  const legendOverlay = selectedV ? null : (
+  // GPS map bottom card: the navigation card while navigating, else the
+  // selected pin (with Navigate when it has real coordinates).
+  const isLeaflet = mapType === 'leaflet';
+  const activeNavigation = isLeaflet ? navigation : null;
+  const selectedMapVictim =
+    isLeaflet && !activeNavigation
+      ? victims.find((v) => v.id === selectedVictim && Number.isFinite(v.lat) && Number.isFinite(v.lng))
+      : undefined;
+  const selectedFromMe =
+    selectedMapVictim && rescuerGps
+      ? {
+          distance: distanceM(rescuerGps, selectedMapVictim),
+          bearing: bearingDeg(rescuerGps, selectedMapVictim),
+        }
+      : null;
+  const bottomCardShown = isLeaflet ? Boolean(activeNavigation || selectedMapVictim) : Boolean(selectedV);
+
+  const legendOverlay = bottomCardShown ? null : (
     <View pointerEvents="none" style={[styles.legendContainer, localStyles.legendOverlay]}>
       <View style={styles.legendItem}>
         <View style={[styles.legendDot, { backgroundColor: '#334155', borderRadius: 3 }]} />
@@ -986,11 +1318,172 @@ export function MapView({
               </View>
             )}
 
+            {activeNavigation && !activeNavigation.follow && (
+              <TouchableOpacity
+                onPress={() => onNavigationFollowChange?.(true)}
+                style={localStyles.recenterBtn}
+                accessibilityRole="button"
+                accessibilityLabel="Recenter on my location"
+              >
+                <Crosshair size={20} color={NAV_BLUE} />
+              </TouchableOpacity>
+            )}
+
+            {activeNavigation?.arrivedBanner && (
+              <View pointerEvents="none" style={localStyles.arrivedBanner}>
+                <Text style={localStyles.arrivedBannerText} numberOfLines={2}>
+                  You have arrived near {activeNavigation.targetName}
+                </Text>
+              </View>
+            )}
+
             {legendOverlay}
           </View>
         )}
 
-        {selectedV && (
+        {activeNavigation && (
+          <View style={[styles.navPanel, localStyles.navPanelOverlay]}>
+            <View style={localStyles.navTitleRow}>
+              <Text style={localStyles.navTargetName} numberOfLines={1}>
+                {activeNavigation.targetName}
+              </Text>
+              {activeNavigation.situation ? (
+                <View
+                  style={[
+                    localStyles.navChip,
+                    { backgroundColor: situationChipColors(activeNavigation.situation).bg },
+                  ]}
+                >
+                  <Text
+                    style={[
+                      localStyles.navChipText,
+                      { color: situationChipColors(activeNavigation.situation).text },
+                    ]}
+                  >
+                    {activeNavigation.situation.toUpperCase()}
+                  </Text>
+                </View>
+              ) : null}
+            </View>
+            <View style={localStyles.navStatsRow}>
+              <Text style={localStyles.navDistance}>
+                {activeNavigation.remainingM !== null ? formatDistance(activeNavigation.remainingM) : '—'}
+              </Text>
+              <Text style={localStyles.navEta}>
+                ETA {activeNavigation.etaS !== null ? formatEta(activeNavigation.etaS) : '—'}
+              </Text>
+            </View>
+            <Mono style={localStyles.navModeText}>
+              {activeNavigation.mode === 'road' ? 'Road route' : 'Straight line · offline'}
+              {activeNavigation.mode === 'straight' && activeNavigation.headingHint
+                ? ` · Head ${activeNavigation.headingHint}`
+                : ''}
+            </Mono>
+            <View style={styles.navActionRow}>
+              <TouchableOpacity
+                onPress={() => onStopNavigation?.()}
+                style={localStyles.navStopBtn}
+                accessibilityRole="button"
+              >
+                <Text style={localStyles.navStopText}>Stop</Text>
+              </TouchableOpacity>
+              <TouchableOpacity
+                onPress={() => onNavigationArrived?.()}
+                style={[styles.navBtnPrimary, { backgroundColor: NAV_BLUE }]}
+                accessibilityRole="button"
+              >
+                <Text style={styles.navBtnText}>Arrived</Text>
+              </TouchableOpacity>
+            </View>
+          </View>
+        )}
+
+        {selectedMapVictim && (
+          <View style={[styles.navPanel, localStyles.navPanelOverlay]}>
+            <View style={styles.navPanelHeader}>
+              <View style={{ flex: 1, marginRight: 8 }}>
+                <View style={styles.row}>
+                  <View
+                    style={[
+                      styles.navStatusDot,
+                      {
+                        backgroundColor:
+                          selectedMapVictim.situation === 'trapped' ? '#ef4444' :
+                          selectedMapVictim.situation === 'injured' ? '#d97706' :
+                          selectedMapVictim.situation === 'safe' ? '#22c55e' :
+                          '#9ca3af',
+                      },
+                    ]}
+                  />
+                  <Text style={[styles.navVictimLabel, { flexShrink: 1 }]} numberOfLines={1}>
+                    {selectedMapVictim.label}
+                  </Text>
+                </View>
+                <Text style={styles.navStatusText}>
+                  Situation:{' '}
+                  <Text
+                    style={
+                      selectedMapVictim.situation === 'trapped' || selectedMapVictim.situation === 'injured'
+                        ? styles.textRedBold
+                        : styles.textBlackBold
+                    }
+                  >
+                    {String(selectedMapVictim.situation || '').toUpperCase()}
+                  </Text>
+                </Text>
+                {selectedMapVictim.disasterType ? (
+                  <Text style={[styles.navStatusText, { marginTop: 2 }]}>
+                    Disaster:{' '}
+                    <Text style={{ fontWeight: 'bold', color: '#dc2626' }}>
+                      {String(selectedMapVictim.disasterType).toUpperCase()}
+                    </Text>
+                  </Text>
+                ) : null}
+                {!isNavigableVictim(selectedMapVictim) && (
+                  <Text style={[styles.navStatusText, { marginTop: 2 }]}>
+                    Location: approximate — {selectedMapVictim.approxNote || 'pod has no GPS fix'}
+                  </Text>
+                )}
+              </View>
+              <View style={styles.alignRight}>
+                <Mono style={styles.navDistanceText}>
+                  {selectedFromMe ? formatDistance(selectedFromMe.distance) : '—'}
+                </Mono>
+                {selectedFromMe && (
+                  <Mono style={styles.navBearingText}>
+                    {Math.round(selectedFromMe.bearing)}° {compassLabel(selectedFromMe.bearing)}
+                  </Mono>
+                )}
+              </View>
+            </View>
+
+            {(isNavigableVictim(selectedMapVictim) || !selectedMapVictim.isLive) && (
+              <View style={styles.navActionRow}>
+                {isNavigableVictim(selectedMapVictim) && onStartNavigation && (
+                  <TouchableOpacity
+                    onPress={() => onStartNavigation(selectedMapVictim.id)}
+                    style={[styles.navBtnPrimary, { backgroundColor: NAV_BLUE }]}
+                    accessibilityRole="button"
+                    accessibilityLabel={`Navigate to ${selectedMapVictim.label}`}
+                  >
+                    <Navigation size={13} color="#ffffff" />
+                    <Text style={styles.navBtnText}>Navigate</Text>
+                  </TouchableOpacity>
+                )}
+                {!selectedMapVictim.isLive && (
+                  <TouchableOpacity
+                    onPress={() => onUpdateSituation(selectedMapVictim.id)}
+                    style={styles.navBtnUpdate}
+                  >
+                    <Text style={styles.navBtnUpdateText}>Update Status</Text>
+                  </TouchableOpacity>
+                )}
+              </View>
+            )}
+          </View>
+        )}
+
+        {!isLeaflet && selectedV && (
         <View style={[styles.navPanel, localStyles.navPanelOverlay]}>
           <View style={styles.navPanelHeader}>
             <View>
@@ -1188,6 +1681,99 @@ export function MapView({
 const localStyles = StyleSheet.create({
   fill: {
     flex: 1,
+  },
+  // Navigation (GPS map)
+  recenterBtn: {
+    position: 'absolute',
+    top: 52,
+    right: 12,
+    width: 44,
+    height: 44,
+    borderRadius: 22,
+    backgroundColor: '#ffffff',
+    alignItems: 'center',
+    justifyContent: 'center',
+    borderWidth: 1,
+    borderColor: 'rgba(0,0,0,0.1)',
+    shadowColor: '#000',
+    shadowOffset: { width: 0, height: 2 },
+    shadowOpacity: 0.15,
+    shadowRadius: 4,
+    elevation: 4,
+    zIndex: 40,
+  },
+  arrivedBanner: {
+    position: 'absolute',
+    top: 56,
+    left: 12,
+    right: 64,
+    paddingHorizontal: 12,
+    paddingVertical: 10,
+    borderRadius: 10,
+    backgroundColor: '#15803d',
+    zIndex: 40,
+    elevation: 5,
+  },
+  arrivedBannerText: {
+    color: '#ffffff',
+    fontSize: 13,
+    fontWeight: '700',
+  },
+  navTitleRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 8,
+  },
+  navTargetName: {
+    flexShrink: 1,
+    fontSize: 15,
+    fontWeight: 'bold',
+    color: '#000000',
+  },
+  navChip: {
+    paddingHorizontal: 8,
+    paddingVertical: 2,
+    borderRadius: 9999,
+  },
+  navChipText: {
+    fontSize: 10,
+    fontWeight: 'bold',
+    letterSpacing: 0.4,
+  },
+  navStatsRow: {
+    flexDirection: 'row',
+    alignItems: 'baseline',
+    gap: 10,
+  },
+  navDistance: {
+    fontSize: 28,
+    fontWeight: 'bold',
+    color: '#000000',
+  },
+  navEta: {
+    fontSize: 14,
+    fontWeight: '600',
+    color: NAV_BLUE,
+  },
+  navModeText: {
+    fontSize: 11,
+    color: '#6b7280',
+    marginTop: -6,
+  },
+  navStopBtn: {
+    flex: 1,
+    height: 40,
+    borderRadius: 10,
+    borderWidth: 1,
+    borderColor: '#d1d5db',
+    backgroundColor: '#ffffff',
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  navStopText: {
+    fontSize: 12,
+    fontWeight: '600',
+    color: '#374151',
   },
   // Full-bleed map: fills the tab area instead of sitting in a card.
   mapCardFull: {

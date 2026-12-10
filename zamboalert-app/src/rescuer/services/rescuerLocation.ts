@@ -4,6 +4,10 @@ export interface RescuerCoords {
   lat: number;
   lng: number;
   accuracy: number | null;
+  /** Direction of travel or phone facing, degrees from north; null when unknown. Map only, never uploaded. */
+  heading?: number | null;
+  /** GPS speed in m/s; null when unknown. Map only, never uploaded. */
+  speed?: number | null;
 }
 
 /**
