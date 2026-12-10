@@ -7,8 +7,7 @@
 // ---------- GPS (NEO-6M) ----------
 #define GPS_BAUD 9600
 // Moved off GPIO 16/17 (breadboard holes A52/A53), which were already taken.
-// UART2 can be routed to any free GPIO, so the GPS now sits on the two B-side
-// pins the buzzer and LED used to claim (those moved to 26/25 below).
+// UART2 can be routed to any free GPIO, so the GPS sits on GPIO 22/21.
 #define GPS_RX_PIN 22   // hole A44. ESP32 pin wired to GPS TX
 #define GPS_TX_PIN 21   // hole A47. ESP32 pin wired to GPS RX
 
@@ -32,15 +31,6 @@
 #define LORA_BW_HZ     125E3
 #define LORA_SYNC_WORD 0x12
 
-// ---------- Buzzer / LED ----------
-// Not wired yet. Moved off 22/21 so the GPS UART can use those B-side holes:
-// setup() calls pinMode() on these AFTER GPSserial.begin(), so sharing a pin
-// would silently take the UART back off it. 26 and 25 are J-side pins with no
-// free hole in the current layout - they need a jumper under the ESP32 (like
-// the one feeding LoRa RST) whenever the buzzer and LED are actually added.
-#define BUZZER_PIN 26
-#define LED_PIN    25
-
 // ---------- BLE SOS detection ----------
 // The Citizen app advertises this service UUID when an SOS is active.
 // The name prefix remains supported for older beacon implementations.
@@ -50,7 +40,7 @@
 // phone can read live telemetry & relayed LoRa SOS packets completely offline.
 #define POD_GATT_SERVICE_UUID "fef10002-7b82-4b93-b2c2-0f81ea3300a1"
 #define POD_GATT_CHAR_UUID    "fef10003-7b82-4b93-b2c2-0f81ea3300a1"
-// RSSI (dBm) at which the pod considers itself "close enough" to buzz/light.
+// RSSI (dBm) at which the pod considers itself "close" to a victim.
 // -85 is realistic for smartphones indoors or at normal room distances (was -65 which was too strict).
 #define PROXIMITY_RSSI_THRESHOLD -85
 // How many times a mesh packet can be relayed before it's dropped.

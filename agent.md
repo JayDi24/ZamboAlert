@@ -324,7 +324,7 @@ Root scripts: `npm start` (from repo root) → `cd backend && npm start`.
 ### 7.1 Projects
 | Project | Role |
 |---------|------|
-| `firmware/zamboalert-pod` | Portable rescuer node: GPS + BLE scan + LoRa TX/RX/relay + buzzer/LED |
+| `firmware/zamboalert-pod` | Portable rescuer node: GPS + BLE scan + LoRa TX/RX/relay (no buzzer/LED) |
 | `firmware/zamboalert-gateway` | Fixed bridge: LoRa RX → Serial JSON + HTTP (and optional MQTT) |
 
 Build: PlatformIO, board `esp32dev`, Arduino framework. Shared wire format in identical `include/mesh_packet.h` copies — **keep both in sync**.
@@ -371,7 +371,7 @@ Encode/decode via raw `memcpy`. Dedup: small hash ring (`SeenFilter`), not a tru
 | SOS retransmit while beacon active | every 5 s |
 | GPS status print | every 30 s |
 
-Proximity cue: LED/buzzer when victims nearby and RSSI above threshold; forces SOS LoRa TX.
+Victim detected: forces an SOS LoRa TX at once, then every 5 s while the beacon is in range. The pod has no buzzer or LED.
 
 ### 7.6 Gateway → backend JSON
 Posted to `SERVER_URL` (must be LAN IP of backend host — **never `localhost` on ESP32**) with header `X-Gateway-Key`. Body includes `gatewayId`, gateway coords, `nodeId`, `seq`, `msgType`, GPS, BLE fields, hopCount, uptime, `loraRssi`, `loraSnr`, `relayerId` (hex, only when a pod relayed it), `disasterType` (code; the backend turns it into `"earthquake"`/`"flood"`/`"landslide"` or `null`).
@@ -412,7 +412,7 @@ Also always prints `JSON:{...}` on Serial (115200) for USB debugging. Serial cmd
 3. Configure/flash pod (`config.h` BLE UUID must match app). Pod needs GPS fix (or indoor fallback) to appear correctly on maps.
 4. Install app: `npm --prefix zamboalert-app install`, then `npm --prefix zamboalert-app run android` (native build for BLE). Set `src/config.ts` `API_BASE_URL` to `http://<LAN-IP>:3000`.
 5. Optionally run web: `cd zamboalert-web/backend && npm start`, then `cd zamboalert-web && npm run dev`. Configure Mapbox token.
-6. Verify: citizen SOS → pod Serial/buzzer → gateway `JSON:` / HTTP 200 → `GET /api/telemetry` → web map + rescuer Pods tab.
+6. Verify: citizen SOS → pod Serial → gateway `JSON:` / HTTP 200 → `GET /api/telemetry` → web map + rescuer Pods tab.
 
 Do not expose the shared-key telemetry HTTP endpoint to the public Internet.
 

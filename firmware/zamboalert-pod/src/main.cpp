@@ -15,7 +15,7 @@
 
 // =====================================================================
 // ZamboAlert - Portable Rescuer Signal Pod
-// ESP32 + SX1278 (LoRa) + NEO-6M (GPS) + BLE scan + buzzer + LED
+// ESP32 + SX1278 (LoRa) + NEO-6M (GPS) + BLE scan
 // =====================================================================
 
 // ---------- Pin defaults (override in config.h) ----------
@@ -63,13 +63,6 @@
 #define LORA_SYNC_WORD 0x12
 #endif
 
-#ifndef BUZZER_PIN
-#define BUZZER_PIN 25
-#endif
-#ifndef LED_PIN
-#define LED_PIN 27
-#endif
-
 // How often this pod sends its own routine telemetry packet.
 #ifndef TELEMETRY_INTERVAL_MS
 #define TELEMETRY_INTERVAL_MS 10000
@@ -88,7 +81,7 @@
 #define VICTIM_BLE_NAME_PREFIX "ZA-SOS"
 #endif
 // RSSI threshold (dBm) at which the pod considers itself "close" to a
-// victim and sounds the buzzer/LED. Less negative = closer.
+// victim. Less negative = closer.
 #ifndef PROXIMITY_RSSI_THRESHOLD
 #define PROXIMITY_RSSI_THRESHOLD -65
 #endif
@@ -315,11 +308,9 @@ void processVictimScan() {
     bleScan->clearResults();
     Serial.println("--------------------------------------");
 
-    // Trigger proximity cue + immediate SOS relay packet on new detection.
+    // Track proximity and send an immediate SOS relay packet on new detection.
     bool wasActive = proximityActive;
     proximityActive = (victimCount > 0 && nearestVictimRssi >= PROXIMITY_RSSI_THRESHOLD);
-    digitalWrite(LED_PIN, proximityActive ? HIGH : LOW);
-    if (BUZZER_PIN >= 0) digitalWrite(BUZZER_PIN, proximityActive ? HIGH : LOW);
 
     static unsigned long lastSosPacketTx = 0;
     if (victimCount > 0) {
@@ -779,13 +770,6 @@ void setup() {
     GPSserial.begin(GPS_BAUD, SERIAL_8N1, GPS_RX_PIN, GPS_TX_PIN);
     Serial.println("GPS UART started.");
 
-    pinMode(LED_PIN, OUTPUT);
-    digitalWrite(LED_PIN, LOW);
-    if (BUZZER_PIN >= 0) {
-        pinMode(BUZZER_PIN, OUTPUT);
-        digitalWrite(BUZZER_PIN, LOW);
-    }
-
     seenFilter.init();
     // Keep retrying instead of halting, and print what the radio's version
     // register actually returns, so wiring can be fixed live on the bench.
@@ -823,8 +807,6 @@ void setup() {
     Serial.print(" NSS"); Serial.print(LORA_NSS_PIN);
     Serial.print(" RST"); Serial.print(LORA_RST_PIN);
     Serial.print(" DIO0 "); Serial.println(LORA_DIO0_PIN);
-    Serial.print("Buzzer -> GPIO"); Serial.println(BUZZER_PIN);
-    Serial.print("LED    -> GPIO"); Serial.println(LED_PIN);
     Serial.println("Interactive testing: Type 's' in Serial to trigger test SOS, 't' for telemetry.");
 }
 
