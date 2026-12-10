@@ -97,17 +97,27 @@
 #endif
 
 // ---------- HTTP forward timing ----------
-// Short timeouts so a slow/down backend can't stall the loop for long,
-// and a backoff window after a connection-level failure so we don't
-// spend ~1.5 s per packet retrying a dead server.
+// HTTP runs in its own task (httpWorker), so a slow server no longer stops
+// the radio: the timeouts can allow a TLS handshake to Render. After a
+// connection-level failure the worker backs off before trying again.
 #ifndef HTTP_CONNECT_TIMEOUT_MS
-#define HTTP_CONNECT_TIMEOUT_MS 1500
+#define HTTP_CONNECT_TIMEOUT_MS 5000
 #endif
 #ifndef HTTP_TIMEOUT_MS
-#define HTTP_TIMEOUT_MS 2000
+#define HTTP_TIMEOUT_MS 8000
 #endif
 #ifndef HTTP_BACKOFF_MS
 #define HTTP_BACKOFF_MS 10000
+#endif
+// Packets waiting to be posted: the latest one per pod (the backend keeps only
+// the latest per pod too), held while Wi-Fi or the server is down.
+#ifndef PENDING_POD_SLOTS
+#define PENDING_POD_SLOTS 16
+#endif
+// A waiting packet older than this is dropped. Keep it <= the backend's
+// TELEMETRY_MAX_AGE_MS (10 min), which rejects older ones.
+#ifndef PENDING_MAX_AGE_MS
+#define PENDING_MAX_AGE_MS 600000
 #endif
 // How often an online gateway asks the backend for Wi-Fi settings saved on
 // the dashboard. Each check is one short HTTP request.
@@ -145,7 +155,7 @@ static_assert(sizeof(PORTAL_AP_PASSWORD) - 1 >= 8 && sizeof(PORTAL_AP_PASSWORD) 
 String gatewayId;
 unsigned long rxCount = 0;
 unsigned long lastWifiAttempt = 0;
-unsigned long lastConfigSync = 0;
+volatile unsigned long lastConfigSync = 0; // read by httpWorker, reset by loop()
 
 // Runtime WiFi & Server config (loaded from ESP32 NVS, falling back to secrets.h)
 Preferences prefs;
@@ -175,9 +185,37 @@ String serialLineBuf;
 // different relay pods. Only the first copy is printed/forwarded.
 SeenFilter seenFilter;
 
-// HTTP backoff state (set after a failure with code <= 0).
-bool httpBackoffActive = false;
+// HTTP backoff state (set by httpWorker after a failure).
+volatile bool httpBackoffActive = false;
 unsigned long httpBackoffStart = 0;
+
+// Guards everything loop() and httpWorker share: pendingPosts, pendingConfig,
+// and cfgServerUrl/cfgVersion while loop() changes them.
+SemaphoreHandle_t httpLock = nullptr;
+
+struct HttpLockGuard {
+    HttpLockGuard() { if (httpLock) xSemaphoreTake(httpLock, portMAX_DELAY); }
+    ~HttpLockGuard() { if (httpLock) xSemaphoreGive(httpLock); }
+};
+
+// One waiting post per pod: a newer packet from the same pod replaces it.
+struct PendingPost {
+    bool used;
+    uint32_t nodeId;
+    unsigned long heardAt; // millis() when the radio received it
+    char json[448];
+};
+PendingPost pendingPosts[PENDING_POD_SLOTS];
+
+// Dashboard config fetched by httpWorker, applied by loop() (Wi-Fi and NVS
+// changes stay on the loop task).
+struct PendingConfig {
+    bool checked;  // a 200 answer was parsed
+    bool changed;  // ...and it carries a newer config
+    String ssid, pass, url;
+    uint64_t ver;
+};
+PendingConfig pendingConfig = {false, false, "", "", "", 0};
 
 // Ends the backoff once its time is up. Checked on every HTTP use, so a quiet
 // mesh (no packets) no longer leaves the config check paused for good.
@@ -259,8 +297,11 @@ void applyGatewayConfig(const String& ssid, const String& pass, const String& ur
 
     cfgWifiSsid = ssid;
     cfgWifiPassword = pass;
-    cfgServerUrl = url;
-    cfgVersion = ver;
+    {
+        HttpLockGuard lock;
+        cfgServerUrl = url;
+        cfgVersion = ver;
+    }
     httpBackoffActive = false;
 
     Serial.printf("[Config] Applied config v%llu (SSID='%s', URL='%s')\n",
@@ -284,7 +325,10 @@ void setLocalWifiOverride(bool on) {
 
 // Records the dashboard's config version without switching Wi-Fi to it.
 void adoptConfigVersion(uint64_t ver) {
-    cfgVersion = ver;
+    {
+        HttpLockGuard lock;
+        cfgVersion = ver;
+    }
     prefs.begin("zambo_gw", false);
     prefs.putULong64("ver", ver);
     prefs.end();
@@ -329,6 +373,8 @@ String buildConfigUrl(const String& serverUrl, uint64_t ver) {
            "&gatewayId=" + urlEncode(gatewayId) + "&ssid=" + urlEncode(WiFi.SSID());
 }
 
+// Runs on httpWorker: asks the backend for Wi-Fi settings saved on the
+// dashboard. Only reads; loop() applies the answer (applyPendingConfig).
 void pollGatewayConfig() {
 #if FORWARD_VIA_HTTP
     if (WiFi.status() != WL_CONNECTED || !httpBackoffOver()) return;
@@ -336,7 +382,14 @@ void pollGatewayConfig() {
     if (now - lastConfigSync < CONFIG_SYNC_INTERVAL_MS) return;
     lastConfigSync = now;
 
-    String configUrl = buildConfigUrl(cfgServerUrl, cfgVersion);
+    String serverUrl;
+    uint64_t version;
+    {
+        HttpLockGuard lock;
+        serverUrl = cfgServerUrl;
+        version = cfgVersion;
+    }
+    String configUrl = buildConfigUrl(serverUrl, version);
     WiFiClientSecure secureClient;
     HTTPClient http;
     if (!beginHttpClient(http, secureClient, configUrl)) return;
@@ -346,30 +399,170 @@ void pollGatewayConfig() {
         String body = http.getString();
         JsonDocument doc;
         DeserializationError err = deserializeJson(doc, body);
-        if (!err && !doc["upToDate"].as<bool>()) {
-            const char* ssid = doc["ssid"] | "";
-            const char* pass = doc["password"] | "";
-            const char* url = doc["serverUrl"] | "";
-            uint64_t ver = doc["version"] | 0ULL;
-            if (strlen(ssid) > 0 && ver > cfgVersion) {
-                if (localWifiOverride) {
-                    // Saved on the dashboard before Wi-Fi was set here: older
-                    // than what the person at the gateway just chose.
-                    Serial.printf("[Config] Kept Wi-Fi '%s' set on the gateway; dashboard config v%llu ('%s') is older.\n",
-                                  cfgWifiSsid.c_str(), (unsigned long long)ver, ssid);
-                    adoptConfigVersion(ver);
-                } else {
-                    String nextUrl = strlen(url) > 0 ? String(url) : cfgServerUrl;
-                    applyGatewayConfig(String(ssid), String(pass), nextUrl, ver);
+        if (!err) {
+            HttpLockGuard lock;
+            pendingConfig.checked = true;
+            if (!doc["upToDate"].as<bool>()) {
+                const char* ssid = doc["ssid"] | "";
+                uint64_t ver = doc["version"] | 0ULL;
+                if (strlen(ssid) > 0 && ver > version) {
+                    pendingConfig.changed = true;
+                    pendingConfig.ssid = ssid;
+                    pendingConfig.pass = (const char*)(doc["password"] | "");
+                    pendingConfig.url = (const char*)(doc["serverUrl"] | "");
+                    pendingConfig.ver = ver;
                 }
             }
         }
-        // From here on, a dashboard save is newer than the local choice.
-        if (!err && localWifiOverride) setLocalWifiOverride(false);
     }
     http.end();
 #endif
 }
+
+// Runs on loop(): applies a config answer httpWorker fetched.
+void applyPendingConfig() {
+#if FORWARD_VIA_HTTP
+    PendingConfig cfg;
+    {
+        HttpLockGuard lock;
+        if (!pendingConfig.checked) return;
+        cfg = pendingConfig;
+        pendingConfig.checked = false;
+        pendingConfig.changed = false;
+    }
+    if (cfg.changed && cfg.ver > cfgVersion) {
+        if (localWifiOverride) {
+            // Saved on the dashboard before Wi-Fi was set here: older
+            // than what the person at the gateway just chose.
+            Serial.printf("[Config] Kept Wi-Fi '%s' set on the gateway; dashboard config v%llu ('%s') is older.\n",
+                          cfgWifiSsid.c_str(), (unsigned long long)cfg.ver, cfg.ssid.c_str());
+            adoptConfigVersion(cfg.ver);
+        } else {
+            String nextUrl = cfg.url.length() > 0 ? cfg.url : cfgServerUrl;
+            applyGatewayConfig(cfg.ssid, cfg.pass, nextUrl, cfg.ver);
+        }
+    }
+    // From here on, a dashboard save is newer than the local choice.
+    if (localWifiOverride) setLocalWifiOverride(false);
+#endif
+}
+
+// ---------- Waiting posts (loop() adds, httpWorker sends) ----------
+
+// Keeps this packet as its pod's waiting post, replacing an older one. When
+// every slot is taken by other pods, the oldest waiting post is dropped.
+void queuePendingPost(uint32_t nodeId, const char* json) {
+#if FORWARD_VIA_HTTP
+    HttpLockGuard lock;
+    int slot = -1;
+    int freeSlot = -1;
+    int oldest = 0;
+    for (int i = 0; i < PENDING_POD_SLOTS; i++) {
+        if (pendingPosts[i].used && pendingPosts[i].nodeId == nodeId) { slot = i; break; }
+        if (!pendingPosts[i].used && freeSlot < 0) freeSlot = i;
+        if (pendingPosts[i].used && pendingPosts[oldest].used &&
+            pendingPosts[i].heardAt < pendingPosts[oldest].heardAt) oldest = i;
+    }
+    if (slot < 0) slot = freeSlot;
+    if (slot < 0) {
+        slot = oldest;
+        Serial.printf("HTTP forward: queue full, dropped waiting packet from %08X\n", pendingPosts[slot].nodeId);
+    }
+    pendingPosts[slot].used = true;
+    pendingPosts[slot].nodeId = nodeId;
+    pendingPosts[slot].heardAt = millis();
+    strncpy(pendingPosts[slot].json, json, sizeof(pendingPosts[slot].json) - 1);
+    pendingPosts[slot].json[sizeof(pendingPosts[slot].json) - 1] = 0;
+#endif
+}
+
+int pendingPostCount() {
+    HttpLockGuard lock;
+    int n = 0;
+    for (int i = 0; i < PENDING_POD_SLOTS; i++) if (pendingPosts[i].used) n++;
+    return n;
+}
+
+// Runs on httpWorker: posts the oldest waiting packet, if any. Its body gets
+// "ageMs" so the backend dates it to when the radio heard it.
+void sendOnePendingPost() {
+#if FORWARD_VIA_HTTP
+    if (WiFi.status() != WL_CONNECTED || !httpBackoffOver()) return;
+
+    int slot = -1;
+    uint32_t nodeId = 0;
+    unsigned long heardAt = 0;
+    char body[480];
+    String serverUrl;
+    {
+        HttpLockGuard lock;
+        unsigned long now = millis();
+        for (int i = 0; i < PENDING_POD_SLOTS; i++) {
+            if (!pendingPosts[i].used) continue;
+            if (now - pendingPosts[i].heardAt > PENDING_MAX_AGE_MS) {
+                Serial.printf("HTTP forward: dropped packet from %08X (waited over %d min)\n",
+                              pendingPosts[i].nodeId, PENDING_MAX_AGE_MS / 60000);
+                pendingPosts[i].used = false;
+                continue;
+            }
+            if (slot < 0 || pendingPosts[i].heardAt < pendingPosts[slot].heardAt) slot = i;
+        }
+        if (slot < 0) return;
+        nodeId = pendingPosts[slot].nodeId;
+        heardAt = pendingPosts[slot].heardAt;
+        // The stored JSON ends with '}': add ageMs before it.
+        size_t len = strlen(pendingPosts[slot].json);
+        if (len < 2) { pendingPosts[slot].used = false; return; }
+        snprintf(body, sizeof(body), "%.*s,\"ageMs\":%lu}", (int)(len - 1), pendingPosts[slot].json,
+                 (unsigned long)(now - heardAt));
+        serverUrl = cfgServerUrl;
+    }
+
+    WiFiClientSecure secureClient;
+    HTTPClient http;
+    int code = -1;
+    if (beginHttpClient(http, secureClient, serverUrl)) {
+        http.addHeader("Content-Type", "application/json");
+        http.addHeader("X-Gateway-Key", GATEWAY_API_KEY);
+        code = http.POST((uint8_t*)body, strlen(body));
+        http.end();
+    }
+
+    bool delivered = code >= 200 && code < 300;
+    // The server refused this packet for good (bad packet, bad key): retrying
+    // the same bytes cannot help.
+    bool refused = code >= 400 && code < 500 && code != 408 && code != 429;
+    {
+        HttpLockGuard lock;
+        // Only clear the slot if no newer packet from this pod replaced it.
+        if ((delivered || refused) && pendingPosts[slot].used &&
+            pendingPosts[slot].nodeId == nodeId && pendingPosts[slot].heardAt == heardAt) {
+            pendingPosts[slot].used = false;
+        }
+    }
+    Serial.printf("HTTP forward %08X: %s (code %d)\n", nodeId,
+                  delivered ? "OK" : refused ? "REFUSED, dropped" : "FAILED, will retry", code);
+    if (!delivered && !refused) {
+        // Server down/unreachable/timeout or 5xx (e.g. Render waking up):
+        // keep the packet and wait before the next try.
+        httpBackoffActive = true;
+        httpBackoffStart = millis();
+        Serial.printf("HTTP forward: backing off for %d s\n", HTTP_BACKOFF_MS / 1000);
+    }
+#endif
+}
+
+#if FORWARD_VIA_HTTP
+// All HTTP lives here, on core 0, so loop() (core 1) keeps the LoRa radio
+// serviced while a request waits on the network.
+void httpWorker(void*) {
+    for (;;) {
+        pollGatewayConfig();
+        sendOnePendingPost();
+        vTaskDelay(pdMS_TO_TICKS(50));
+    }
+}
+#endif
 
 void connectWifi() {
     Serial.print("Connecting to WiFi '");
@@ -717,30 +910,10 @@ void processPacket(const uint8_t* data, int len, int rssi, float snr) {
     Serial.println(json);
 
 #if FORWARD_VIA_HTTP
-    if (WiFi.status() != WL_CONNECTED) {
-        Serial.println("HTTP forward: skipped (WiFi not connected)");
-    } else if (!httpBackoffOver()) {
-        Serial.println("HTTP forward: skipped (backoff)");
-    } else {
-        WiFiClientSecure secureClient;
-        HTTPClient http;
-        beginHttpClient(http, secureClient, cfgServerUrl);
-        http.addHeader("Content-Type", "application/json");
-        http.addHeader("X-Gateway-Key", GATEWAY_API_KEY);
-        int code = http.POST((uint8_t*)json, strlen(json));
-        http.end();
-        Serial.print("HTTP forward: ");
-        Serial.println((code > 0 && code < 300) ? "OK" : ("FAILED code=" + String(code)));
-        if (code <= 0) {
-            // Connection-level failure (server down/unreachable/timeout):
-            // pause HTTP for a while so the gateway stays responsive.
-            httpBackoffActive = true;
-            httpBackoffStart = millis();
-            Serial.print("HTTP forward: backing off for ");
-            Serial.print(HTTP_BACKOFF_MS / 1000);
-            Serial.println(" s");
-        }
-    }
+    // httpWorker posts it; until then it waits (Wi-Fi down, server down).
+    queuePendingPost(pkt.nodeId, json);
+    Serial.printf("HTTP forward: queued (%d waiting)%s\n", pendingPostCount(),
+                  WiFi.status() == WL_CONNECTED ? "" : " - WiFi not connected");
 #endif
 
 #if FORWARD_VIA_MQTT
@@ -765,9 +938,8 @@ void handleLoraRx() {
         while (LoRa.available()) LoRa.read();
         int rssi = LoRa.packetRssi();
         float snr = LoRa.packetSnr();
-        // Bytes/RSSI/SNR are copied out, so re-arm the radio BEFORE the
-        // slow part (Serial print + HTTP POST) - otherwise the gateway is
-        // deaf to other pods for as long as the backend takes to answer.
+        // Bytes/RSSI/SNR are copied out, so re-arm the radio before printing.
+        // (HTTP no longer runs here: httpWorker posts in the background.)
         LoRa.receive(); // re-enable continuous reception
         processPacket(data, len, rssi, snr);
     }
@@ -776,6 +948,7 @@ void handleLoraRx() {
 void setup() {
     Serial.begin(115200);
     delay(1000);
+    httpLock = xSemaphoreCreateMutex();
 
     gatewayId = "GW-" + String((uint32_t)(ESP.getEfuseMac() >> 16), HEX);
 
@@ -817,6 +990,8 @@ void setup() {
 #endif
 #if FORWARD_VIA_HTTP
     Serial.print("HTTP forwarding to: "); Serial.println(cfgServerUrl);
+    // 12 KB stack: a TLS (https) request needs far more than the 2 KB default.
+    xTaskCreatePinnedToCore(httpWorker, "httpWorker", 12288, nullptr, 1, nullptr, 0);
 #endif
 #if FORWARD_VIA_MQTT
     Serial.print("MQTT forwarding to: "); Serial.print(MQTT_BROKER_HOST);
@@ -923,7 +1098,7 @@ void loop() {
     }
 
     maintainWifi();
-    pollGatewayConfig();
+    applyPendingConfig();
 #endif
 #if FORWARD_VIA_MQTT
     maintainMqtt();
@@ -966,6 +1141,8 @@ void loop() {
 #if FORWARD_VIA_HTTP
         Serial.print(" | WiFi: ");
         Serial.print(WiFi.status() == WL_CONNECTED ? "Connected (" + WiFi.localIP().toString() + ")" : "Disconnected");
+        Serial.print(" | Waiting to post: ");
+        Serial.print(pendingPostCount());
 #endif
         Serial.println(" | Tip: Send 't' or 's' in Serial to test HTTP");
     }
