@@ -283,7 +283,32 @@ async function sendMail(to, subject, text, html, code = null) {
     } catch (e) { console.warn('[Brevo] Failed:', e.message); }
   }
 
-  // 3. Nodemailer SMTP fallback
+  // 3. Mailjet API (HTTPS). Render's free plan blocks outgoing SMTP ports,
+  // so SMTP below times out there.
+  if (process.env.MAILJET_API_KEY && process.env.MAILJET_SECRET_KEY) {
+    const from = process.env.MAILJET_FROM_EMAIL || process.env.GMAIL_USER;
+    try {
+      const auth = Buffer.from(`${process.env.MAILJET_API_KEY}:${process.env.MAILJET_SECRET_KEY}`).toString('base64');
+      const resp = await fetch('https://api.mailjet.com/v3.1/send', {
+        method: 'POST',
+        headers: { Authorization: `Basic ${auth}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          Messages: [{
+            From: { Email: from, Name: process.env.SMTP_FROM_NAME || 'ZamboAlert Security' },
+            To: [{ Email: to }],
+            Subject: subject, TextPart: text, HTMLPart: html,
+          }],
+        }),
+      });
+      const body = await resp.text();
+      let status = null;
+      try { status = JSON.parse(body).Messages[0].Status; } catch { /* not the expected JSON */ }
+      if (resp.ok && status === 'success') { console.log(`[Mailjet] Email sent to ${to} from ${from}`); return true; }
+      console.warn(`[Mailjet] Error from ${from}:`, body);
+    } catch (e) { console.warn('[Mailjet] Failed:', e.message); }
+  }
+
+  // 4. Nodemailer SMTP fallback
   const transporter = getTransporter();
   const fromEmail = process.env.GMAIL_USER || process.env.SMTP_FROM_EMAIL || process.env.SMTP_USER || 'no-reply@zamboalert.com';
   const fromName = process.env.SMTP_FROM_NAME || 'ZamboAlert Security';
