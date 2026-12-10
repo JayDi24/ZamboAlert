@@ -1533,15 +1533,27 @@ export function TacticalMap({
       range.textContent = `LoRa range ${podRangeLabel} (${radioSummary()})`;
       range.style.color = "#64748b";
       popupContent.append(title, details);
-      // Who is calling and which SOS button they pressed (from the phone's beacon).
-      const who = [pod.nearestVictimId, pod.disasterType ? String(pod.disasterType).toUpperCase() : ""]
-        .filter(Boolean)
-        .join(" · ");
-      if (activeSos && who) {
-        const nearest = document.createElement("div");
-        nearest.textContent = `Nearest SOS: ${who}`;
-        nearest.style.cssText = "color:#b91c1c;font-weight:600";
-        popupContent.append(nearest);
+      // Who is calling and which SOS button they pressed (from each phone's
+      // beacon). The pod names one phone per packet, in turn; the backend
+      // collects them in pod.victims. Older backends send only the nearest.
+      const describeCaller = (name, type) =>
+        [name, type ? String(type).toUpperCase() : ""].filter(Boolean).join(" · ");
+      const callers = Array.isArray(pod.victims) && pod.victims.length
+        ? pod.victims.map((v) => describeCaller(v.name, v.disasterType)).filter(Boolean)
+        : [describeCaller(pod.nearestVictimId, pod.disasterType)].filter(Boolean);
+      if (activeSos && callers.length) {
+        const heading = document.createElement("div");
+        heading.textContent = callers.length === 1 ? `SOS: ${callers[0]}` : `SOS from ${callers.length} phones:`;
+        heading.style.cssText = "color:#b91c1c;font-weight:600";
+        popupContent.append(heading);
+        if (callers.length > 1) {
+          callers.forEach((caller) => {
+            const line = document.createElement("div");
+            line.textContent = `• ${caller}`;
+            line.style.cssText = "color:#b91c1c;padding-left:6px";
+            popupContent.append(line);
+          });
+        }
       }
       popupContent.append(signal, range);
       if (Number.isFinite(pod.gpsJitterM)) {

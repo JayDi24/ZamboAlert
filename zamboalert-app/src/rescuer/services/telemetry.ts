@@ -1,5 +1,6 @@
 import { API_BASE_URL } from '../../config';
 import { fetchWithTimeout } from '../../services/fetchWithTimeout';
+import type { PodVictim } from './podVictims';
 
 /** A read that takes longer gives up, so a dead link fails fast and the next poll runs. */
 export const TELEMETRY_TIMEOUT_MS = 10_000;
@@ -25,6 +26,8 @@ export interface PodTelemetry {
   /** SOS button pressed on the nearest phone (from its BLE beacon); null if unknown. */
   disasterType?: string | null;
   receivedAt: string;
+  /** Every SOS phone the pod hears, by name (pods name one per packet, in turn). */
+  victims?: PodVictim[];
 }
 
 export type CitizenSosStatus = 'active' | 'assigned' | 'accepted' | 'arrived' | 'resolved' | 'cancelled';

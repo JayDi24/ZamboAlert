@@ -31,6 +31,7 @@ import { styles } from "../theme/styles";
 import { RadarView } from "../components/RadarView";
 import { MapView } from "../components/MapView";
 import { isNavigableVictim } from "../services/navigation";
+import { liveVictims as podVictimsInRange } from "../services/podVictims";
 import { NavigationTarget, useRescuerNavigation } from "../utils/useRescuerNavigation";
 import { assignmentKey } from "../services/assignmentQueue";
 import {
@@ -326,10 +327,13 @@ export function MainTabNavigator() {
     return Array.from(byNode.values());
   })();
 
-  // 1. Live SOS reports from hardware LoRa pods (online gateway or offline BLE pod bridge)
+  // 1. Live SOS reports from hardware LoRa pods (online gateway or offline BLE pod bridge).
+  // One entry per SOS phone the pod names (it takes turns, one per packet);
+  // a pod on older firmware names only the nearest, so it gives one entry.
+  const podNow = Date.now();
   const podSosVictims = effectiveTelemetry
     .filter((report) => (report.msgType === 1 || report.bleVictims > 0) && report.gatewayId !== "CITIZEN-APP-GATEWAY")
-    .map((report) => {
+    .flatMap((report) => {
       const hasGpsFix = report.fix && report.sats > 0 && report.lat !== null && report.lng !== null;
       // A pod with no GPS fix that this phone is connected to over Bluetooth
       // is within Bluetooth range of the rescuer, and the citizen is within
@@ -343,33 +347,38 @@ export function MainTabNavigator() {
         3: "trapped",
         4: "lost or unable to move",
       };
-      return {
-        id: `LIVE-${report.nodeId}`,
+      const named = podVictimsInRange(report.victims, podNow);
+      const callers: Array<{ name: string; disasterType: string | null; rssi: number }> = named.length
+        ? named
+        : [{ name: report.nearestVictimId, disasterType: report.disasterType ?? null, rssi: report.nearestRssi }];
+      return callers.map((caller, i) => ({
+        // One pin per phone; the name keeps the id steady while the pod takes turns.
+        id: caller.name ? `LIVE-${report.nodeId}-${caller.name}` : `LIVE-${report.nodeId}${i ? `-${i}` : ""}`,
         // Shown as the citizen's SOS; the pod is only how it got here.
-        label: `${report.nearestVictimId || "Citizen"} (${
-          report.disasterType ? report.disasterType.toUpperCase() : "EMERGENCY"
+        label: `${caller.name || "Citizen"} (${
+          caller.disasterType ? caller.disasterType.toUpperCase() : "EMERGENCY"
         })`,
-        matchName: report.nearestVictimId,
-        matchType: report.disasterType,
+        matchName: caller.name,
+        matchType: caller.disasterType,
         distance: null,
         bearing: null,
         floor: null,
-        // Bluetooth signal between the pod and its nearest SOS phone. The pod
+        // Bluetooth signal between the pod and this SOS phone. The pod
         // sends -127 when its latest scan found none.
-        signalStrength: report.bleVictims > 0 && report.nearestRssi > -127 ? report.nearestRssi : null,
+        signalStrength: report.bleVictims > 0 && caller.rssi > -127 ? caller.rssi : null,
         // Pod-to-citizen signal: it does not change as the rescuer walks.
         signalSource: "pod" as const,
         situation: situationByStatus[report.victimStatus] || "SOS",
         lastPing: `via Pod ${report.nodeId}${
           report.gatewayId === "BLE-POD-LOCAL" || report.gatewayId === "BLE-POD-LORA" ? "" : serverDataAge
         }`,
-        disasterType: report.disasterType || "",
+        disasterType: caller.disasterType || "",
         lat: hasGpsFix ? report.lat : nearRescuer?.lat ?? null,
         lng: hasGpsFix ? report.lng : nearRescuer?.lng ?? null,
         hasLocation: hasGpsFix || nearRescuer !== null,
         hasGpsFix,
         isLive: true,
-      };
+      }));
     });
 
   // 2. Direct SOS reports from Citizen App
@@ -729,6 +738,10 @@ export function MainTabNavigator() {
               bleVictims: report.bleVictims,
               nearestVictimId: report.nearestVictimId,
               disasterType: report.disasterType ?? null,
+              callers: podVictimsInRange(report.victims, podNow).map((v) => ({
+                name: v.name,
+                disasterType: v.disasterType,
+              })),
               gatewayId: report.gatewayId,
             }))}
             citizenSosList={citizenSosList}

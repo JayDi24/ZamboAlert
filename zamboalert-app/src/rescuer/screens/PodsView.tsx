@@ -20,6 +20,8 @@ export interface PodNode {
   nearestVictimId?: string;
   /** SOS button pressed on the nearest phone; null/undefined if unknown. */
   disasterType?: string | null;
+  /** Every SOS phone the pod names (it takes turns); empty on older pod firmware. */
+  callers?: Array<{ name: string; disasterType: string | null }>;
   gatewayId?: string;
 }
 
@@ -319,7 +321,9 @@ export function PodsView({
                     <Text style={styles.podAlertText}>
                       SOS Beacon Active · {node.bleVictims || 1} victim(s) in range
                       {(() => {
-                        const who = describeSosBeacon(node.nearestVictimId, node.disasterType);
+                        const who = node.callers && node.callers.length
+                          ? node.callers.map((c) => describeSosBeacon(c.name, c.disasterType)).filter(Boolean).join(', ')
+                          : describeSosBeacon(node.nearestVictimId, node.disasterType);
                         return who ? ` (${who})` : '';
                       })()}
                     </Text>

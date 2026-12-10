@@ -9,6 +9,7 @@ import {
   decodeBleTelemetryFrame,
 } from './bleFrameDecoder';
 import { parseSosBeaconPayload } from '../../services/sosBeacon';
+import { mergePodVictims } from './podVictims';
 import { addRssiSample, rssiTrend, smoothRssi, type RssiSample, type SignalTrend } from './signalTrend';
 
 export type BleOfflineStatus =
@@ -223,6 +224,9 @@ export function useRescuerBleOffline(enabled: boolean) {
       if (!base64Value) return;
       const parsed = decodeBleTelemetryFrame(base64Value);
       if (!parsed) return;
+      // Each frame names one SOS phone; keep every name the pod has sent lately.
+      const prev = podMapRef.current.get(parsed.nodeId);
+      parsed.victims = mergePodVictims(prev?.victims, parsed, Date.now());
       podMapRef.current.set(parsed.nodeId, parsed);
       flushPods();
     };
