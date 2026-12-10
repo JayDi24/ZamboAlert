@@ -991,6 +991,45 @@ function returnRescuerSosToQueue(rescuerId) {
   );
 }
 
+/**
+ * Close an open SOS as resolved and free its rescuer. `sos` needs id and
+ * assigned_rescuer_id. Returns true if this call closed it (false when it was
+ * already resolved or cancelled).
+ */
+async function resolveOpenSos(sos, resolvedBy) {
+  const r = await dbRun(
+    `UPDATE citizen_sos SET status='resolved', resolved_at=?, resolved_by=? WHERE id=? AND status IN ${OPEN_SOS_SQL}`,
+    [new Date().toISOString(), resolvedBy || null, sos.id]
+  );
+  if (!r.changes) return false;
+  await releaseRescuerFromSos(sos);
+  return true;
+}
+
+// Longest SOS name a beacon carries (SOS_NAME_MAX in the app's sosBeacon.ts).
+const SOS_BEACON_NAME_MAX = 8;
+
+/** A name as a beacon carries it: no accents, letters/digits only, cut short, lowercase. */
+function sosBeaconName(name) {
+  if (typeof name !== 'string' || !name) return '';
+  return name.normalize('NFD').replace(/[\u0300-\u036f]/g, '').replace(/[^A-Za-z0-9]/g, '')
+    .slice(0, SOS_BEACON_NAME_MAX).toLowerCase();
+}
+
+/**
+ * Same rule as sameSosCitizen() in the app: one beacon name starts the other,
+ * and the SOS types agree when both are known.
+ */
+function sameSosCitizen(nameA, typeA, nameB, typeB) {
+  const a = sosBeaconName(nameA);
+  const b = sosBeaconName(nameB);
+  if (!a || !b) return false;
+  if (!a.startsWith(b) && !b.startsWith(a)) return false;
+  const ta = (typeA || '').toLowerCase();
+  const tb = (typeB || '').toLowerCase();
+  return !ta || !tb || ta === tb;
+}
+
 function getSosWithRescuer(id) {
   return dbGet(`${SOS_WITH_RESCUER_SQL} WHERE s.id=?`, [id]);
 }
@@ -1197,12 +1236,7 @@ app.post('/api/sos/:id/resolve', requireOfficial, async (req, res) => {
     const row = await dbGet('SELECT id, status, assigned_rescuer_id FROM citizen_sos WHERE id=?', [id]);
     if (!row) return res.status(404).json({ message: 'SOS not found.' });
     if (OPEN_SOS_STATUSES.has(row.status)) {
-      const r = await dbRun(
-        `UPDATE citizen_sos SET status='resolved', resolved_at=?, resolved_by=? WHERE id=? AND status IN ${OPEN_SOS_SQL}`,
-        [new Date().toISOString(), req.official.email || req.official.sub || null, id]
-      );
-      if (r.changes) {
-        await releaseRescuerFromSos(row);
+      if (await resolveOpenSos(row, req.official.email || req.official.sub || null)) {
         return res.json({ id, status: 'resolved' });
       }
       // Closed by someone else in the meantime: answer for the status it has now.
@@ -2876,9 +2910,48 @@ app.post('/api/logs/casualties', requireOfficial, (req, res) => {
 });
 
 // Rescuer app submits a field log (casualty count or victim status update).
-// Shown to officials in Reports & Analytics.
+// Shown to officials in Reports & Analytics. A victim_update with status 'safe'
+// also resolves the citizen's SOS (see resolveSosFromLog).
 const RESCUER_LOG_TYPES = new Set(['casualty_count', 'victim_update']);
-app.post('/api/logs/rescuer', requireRescuer, (req, res) => {
+
+/**
+ * A victim logged SAFE closes that citizen's SOS: the one named by sos_id, or
+ * else the single open SOS (in the GET /api/sos window) whose name and type
+ * match sos_match_name / sos_match_type (an SOS heard only from a pod or a
+ * Bluetooth beacon). Several matches close none. Already closed or unknown:
+ * nothing. Returns { resolved: [ids], sosId: id to store on the log or null }.
+ */
+async function resolveSosFromLog(b, resolvedBy) {
+  const str = (v, max) => (typeof v === 'string' && v.trim() ? v.trim().slice(0, max) : null);
+  const sosId = str(b.sos_id, 64);
+  const matchName = str(b.sos_match_name, 100);
+  const matchType = str(b.sos_match_type, 50);
+  const safe = b.log_type === 'victim_update'
+    && typeof b.victim_status === 'string' && b.victim_status.trim().toLowerCase() === 'safe';
+  if (b.log_type !== 'victim_update') return { resolved: [], sosId: null };
+  if (!safe) return { resolved: [], sosId };
+
+  if (sosId) {
+    const row = await dbGet('SELECT id, status, assigned_rescuer_id FROM citizen_sos WHERE id=?', [sosId]);
+    const closed = row && OPEN_SOS_STATUSES.has(row.status) && await resolveOpenSos(row, resolvedBy);
+    return { resolved: closed ? [row.id] : [], sosId };
+  }
+  if (matchName) {
+    const openCutoff = new Date(Date.now() - CITIZEN_SOS_LIST_MS).toISOString();
+    const rows = await dbAll(
+      `SELECT id, name, disaster_type, assigned_rescuer_id FROM citizen_sos
+       WHERE status IN ${OPEN_SOS_SQL} AND last_seen_at >= ?`,
+      [openCutoff]
+    );
+    const hits = rows.filter(r => sameSosCitizen(matchName, matchType, r.name, r.disaster_type));
+    if (hits.length === 1 && await resolveOpenSos(hits[0], resolvedBy)) {
+      return { resolved: [hits[0].id], sosId: hits[0].id };
+    }
+  }
+  return { resolved: [], sosId: null };
+}
+
+app.post('/api/logs/rescuer', requireRescuer, async (req, res) => {
   const b = req.body || {};
   if (!RESCUER_LOG_TYPES.has(b.log_type)) {
     return res.status(400).json({ message: 'log_type must be casualty_count or victim_update.' });
@@ -2896,14 +2969,24 @@ app.post('/api/logs/rescuer', requireRescuer, (req, res) => {
   const clientId = typeof b.client_id === 'string' && /^[A-Za-z0-9_-]{8,64}$/.test(b.client_id) ? b.client_id : null;
   const createdAt = rescuerLogTime(b.recorded_at);
 
+  // Runs for a re-sent log too (its first answer may have been lost); closing
+  // an SOS twice does nothing.
+  let sosLink;
+  try {
+    sosLink = await resolveSosFromLog(b, email || null);
+  } catch (e) {
+    return res.status(500).json({ message: 'Failed to save rescuer log', error: e.message });
+  }
+  const sosResolved = sosLink.resolved;
+
   const insert = () => db.get(
     'SELECT first_name, last_name FROM rescuers WHERE LOWER(TRIM(email))=LOWER(TRIM(?))',
     [email],
     (lookupErr, r) => {
       const name = r ? `${r.first_name || ''} ${r.last_name || ''}`.trim() : String(b.rescuer_name || '').slice(0, 100);
       db.run(
-        `INSERT INTO rescuer_reports (rescuer_email, rescuer_name, log_type, disaster_type, casualty_count, victim_label, victim_status, notes, message, latitude, longitude, client_id, created_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, COALESCE(?, CURRENT_TIMESTAMP))`,
+        `INSERT INTO rescuer_reports (rescuer_email, rescuer_name, log_type, disaster_type, casualty_count, victim_label, victim_status, notes, message, latitude, longitude, client_id, sos_id, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, COALESCE(?, CURRENT_TIMESTAMP))`,
         [email, name || null, b.log_type, b.disaster_type ? String(b.disaster_type).slice(0, 50) : null, count,
          b.victim_label ? String(b.victim_label).slice(0, 100) : null,
          b.victim_status ? String(b.victim_status).slice(0, 50) : null,
@@ -2911,11 +2994,11 @@ app.post('/api/logs/rescuer', requireRescuer, (req, res) => {
          b.message ? String(b.message).slice(0, 500) : null,
          validNumber(b.latitude, -90, 90) && validNumber(b.longitude, -180, 180) ? b.latitude : null,
          validNumber(b.latitude, -90, 90) && validNumber(b.longitude, -180, 180) ? b.longitude : null,
-         clientId, createdAt],
+         clientId, sosLink.sosId, createdAt],
         function (err) {
           if (err && clientId && /UNIQUE/i.test(err.message)) return sendExisting();
           if (err) return res.status(500).json({ message: 'Failed to save rescuer log', error: err.message });
-          res.status(201).json({ message: 'Rescuer log recorded.', id: this.lastID });
+          res.status(201).json({ message: 'Rescuer log recorded.', id: this.lastID, sos_resolved: sosResolved });
         }
       );
     }
@@ -2928,7 +3011,7 @@ app.post('/api/logs/rescuer', requireRescuer, (req, res) => {
     (err, row) => {
       if (err) return res.status(500).json({ message: 'Failed to save rescuer log', error: err.message });
       if (!row) return insert();
-      res.status(200).json({ message: 'Rescuer log already recorded.', id: row.id, duplicate: true });
+      res.status(200).json({ message: 'Rescuer log already recorded.', id: row.id, duplicate: true, sos_resolved: sosResolved });
     }
   );
 

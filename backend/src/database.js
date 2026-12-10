@@ -234,6 +234,8 @@ function createTables() {
     db.run('ALTER TABLE rescuer_reports ADD COLUMN longitude REAL', () => {});
     // Phone-made id of a log, so a log re-sent after an offline retry is stored once.
     db.run('ALTER TABLE rescuer_reports ADD COLUMN client_id TEXT', () => {});
+    // citizen_sos.id this log closed (a victim logged SAFE), or the id it named.
+    db.run('ALTER TABLE rescuer_reports ADD COLUMN sos_id TEXT', () => {});
     db.run(
       'CREATE UNIQUE INDEX IF NOT EXISTS idx_rescuer_reports_client ON rescuer_reports(rescuer_email, client_id) WHERE client_id IS NOT NULL',
       () => {}
