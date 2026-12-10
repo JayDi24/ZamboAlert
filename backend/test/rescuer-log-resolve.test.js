@@ -131,3 +131,15 @@ test('an already cancelled SOS stays cancelled; unknown ids and bad types are ig
   assert.deepEqual(bad.body.sos_resolved, []);
   assert.equal((await sosRow(g.id)).status, 'active');
 });
+
+test('a re-sent name-matched log does not close a namesake that opened since', async () => {
+  const first = await openSos('Hana');
+  const r = await log({ victim_status: 'safe', sos_match_name: 'Hana', sos_match_type: 'flood', client_id: 'logres_name_3' });
+  assert.equal(r.status, 201, r.text);
+  assert.deepEqual(r.body.sos_resolved, [first.id]);
+  const namesake = await openSos('Hana');
+  const again = await log({ victim_status: 'safe', sos_match_name: 'Hana', sos_match_type: 'flood', client_id: 'logres_name_3' });
+  assert.equal(again.status, 200, again.text);
+  assert.deepEqual(again.body.sos_resolved, []);
+  assert.equal((await sosRow(namesake.id)).status, 'active');
+});

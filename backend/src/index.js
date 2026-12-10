@@ -1993,11 +1993,15 @@ app.post('/api/rescuers/me/assignment/arrived', requireRescuer, async (req, res)
     if (!rescuer || !rescuer.assigned_target_type) return res.status(409).json({ message: NO_ASSIGNMENT_MSG });
     if (rescuer.assignment_status !== 'arrived') {
       const now = new Date().toISOString();
-      await dbRun(
+      // Only while the same assignment is still on the row: a Safe log can close
+      // the SOS and free this rescuer between the read above and this write.
+      const r = await dbRun(
         `UPDATE rescuers SET assignment_status='arrived', assignment_accepted_at=COALESCE(assignment_accepted_at, ?),
-           assignment_arrived_at=?, status='on-scene' WHERE id=?`,
-        [now, now, rescuer.id]
+           assignment_arrived_at=?, status='on-scene'
+         WHERE id=? AND assigned_target_type=? AND assigned_target_id=?`,
+        [now, now, rescuer.id, rescuer.assigned_target_type, rescuer.assigned_target_id]
       );
+      if (!r.changes) return res.status(409).json({ message: NO_ASSIGNMENT_MSG });
       if (rescuer.assigned_target_type === 'alert') {
         await dbRun(
           `UPDATE citizen_sos SET status='arrived', accepted_at=COALESCE(accepted_at, ?), arrived_at=?
@@ -2971,9 +2975,15 @@ app.post('/api/logs/rescuer', requireRescuer, async (req, res) => {
 
   // Runs for a re-sent log too (its first answer may have been lost); closing
   // an SOS twice does nothing.
+  // A re-sent copy whose first copy is already linked to an SOS closes that
+  // one again, never a namesake that opened since.
   let sosLink;
   try {
-    sosLink = await resolveSosFromLog(b, email || null);
+    const stored = clientId
+      ? await dbGet('SELECT sos_id FROM rescuer_reports WHERE rescuer_email=? AND client_id=?', [email, clientId])
+      : null;
+    const linked = stored && stored.sos_id ? { ...b, sos_id: stored.sos_id, sos_match_name: undefined } : b;
+    sosLink = await resolveSosFromLog(linked, email || null);
   } catch (e) {
     return res.status(500).json({ message: 'Failed to save rescuer log', error: e.message });
   }
