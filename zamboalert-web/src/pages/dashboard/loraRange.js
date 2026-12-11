@@ -12,11 +12,11 @@ export const POD_RADIO = {
 // Pod range: about 80 m between pods (stock antennas near the ground).
 export const POD_RANGE_M = 80;
 
-// Gateway range: about 3-4 km. The ring is drawn at the middle of that band.
-export const GATEWAY_RANGE_MIN_M = 3000;
-export const GATEWAY_RANGE_MAX_M = 4000;
-export const GATEWAY_RANGE_M = (GATEWAY_RANGE_MIN_M + GATEWAY_RANGE_MAX_M) / 2;
-export const GATEWAY_RANGE_LABEL = `${GATEWAY_RANGE_MIN_M / 1000}–${GATEWAY_RANGE_MAX_M / 1000} km`;
+// Gateway range: about 80 m, the same as a pod (same radios and stock antennas).
+// The ring is drawn at this radius; a pod farther away is "Beyond range".
+export const GATEWAY_RANGE_M = 80;
+export const GATEWAY_RANGE_MAX_M = GATEWAY_RANGE_M;
+export const GATEWAY_RANGE_LABEL = `${GATEWAY_RANGE_M} m`;
 
 // Great-circle distance in meters.
 export function distanceM(lat1, lng1, lat2, lng2) {
