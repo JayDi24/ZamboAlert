@@ -1108,7 +1108,8 @@ export function TacticalMap({
     let targetCoords = null;
 
     if (selected) {
-      const a = alerts.find((x) => x.id === selected);
+      // A resolved SOS has no pin, so there is nothing to fly to.
+      const a = alerts.find((x) => x.id === selected && x.status !== "resolved");
       if (a) {
         const lat = parseCoordinate(a.lat || a.latitude);
         const lng = parseCoordinate(a.lng || a.longitude);
@@ -1303,19 +1304,17 @@ export function TacticalMap({
       markersRef.current.push(marker);
     });
 
-    // 2. SOS Distress Alerts
+    // 2. SOS Distress Alerts. A resolved SOS (citizen safe / rescued) leaves
+    // the map; it stays in the alert list.
     alerts.forEach((a) => {
+      if (a.status === "resolved") return;
       const lat = parseCoordinate(a.lat || a.latitude);
       const lng = parseCoordinate(a.lng || a.longitude);
       if (lat && lng) {
         const isSel = selected === a.id;
         const isUnassigned = a.status === "unassigned";
         let sosClass;
-        if (a.status === "resolved") {
-          sosClass = isSel
-            ? "scale-125 border-white bg-emerald-800 text-white shadow-xl ring-2 ring-emerald-400"
-            : "bg-emerald-600 border-white text-white";
-        } else if (a.status === "assigned") {
+        if (a.status === "assigned") {
           sosClass = isSel
             ? "scale-125 border-white bg-amber-600 text-white shadow-xl ring-2 ring-amber-400"
             : "bg-amber-500 border-white text-white";
