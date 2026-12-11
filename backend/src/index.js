@@ -3044,7 +3044,7 @@ function rescuerLogTime(value) {
 }
 
 app.get('/api/logs/rescuer', requireOfficial, (req, res) => {
-  db.all('SELECT * FROM rescuer_reports ORDER BY created_at DESC LIMIT 500', [], (err, rows) => {
+  db.all('SELECT * FROM rescuer_reports WHERE cleared_at IS NULL ORDER BY created_at DESC LIMIT 500', [], (err, rows) => {
     if (err) return res.status(500).json({ message: 'Database query error', error: err.message });
     res.json(rows);
   });
@@ -3055,6 +3055,27 @@ app.post('/api/logs/casualties/clear', requireOfficial, (req, res) => {
     if (err) return res.status(500).json({ message: 'Failed to clear casualty logs', error: err.message });
     res.json({ message: 'All casualty logs cleared.' });
   });
+});
+
+// POST /api/logs/victims/clear — the dashboard Victims tab "Clear" button.
+// Victim updates from rescuer phones are hidden (cleared_at), not deleted, so
+// a log a phone re-sends later is still recognised by its client_id and stays
+// hidden. Casualty records are deleted. Casualty-count logs are kept.
+app.post('/api/logs/victims/clear', requireOfficial, async (req, res) => {
+  try {
+    const now = new Date().toISOString();
+    const updates = await dbRun(
+      "UPDATE rescuer_reports SET cleared_at=? WHERE log_type='victim_update' AND cleared_at IS NULL", [now]);
+    const casualties = await dbRun('DELETE FROM casualty_logs');
+    res.json({
+      message: 'Victim logs cleared.',
+      victimUpdatesCleared: updates.changes,
+      casualtiesCleared: casualties.changes,
+    });
+  } catch (err) {
+    console.error('[logs] victims clear failed:', err.message);
+    res.status(500).json({ message: 'Failed to clear victim logs.' });
+  }
 });
 
 // ══════════════════════════════════════════════════════════════════════════════

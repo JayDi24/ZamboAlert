@@ -12,9 +12,11 @@ import {
   RefreshCw,
   ShieldAlert,
   ShieldCheck,
+  Trash2,
 } from "lucide-react";
 import RescuerReviewModal from "../../components/RescuerReviewModal";
 import ConfirmDeleteRescuerModal from "../../components/ConfirmDeleteRescuerModal";
+import ConfirmClearVictimsModal from "../../components/ConfirmClearVictimsModal";
 import SettingsPage from "../settings/SettingsPage";
 import { fmtTime, formatAlertLocation, formatPing } from "./dashboardData";
 import { TacticalMap, PingDot, StatusBadge, RescuerBadge, FieldVictimStatusChip } from "./DashboardMap";
@@ -489,6 +491,26 @@ export default function DashboardContent({
   // Victim updates logged in the rescuer app (POST /api/logs/rescuer), newest first.
   const victimUpdates = rescuerReports.filter((log) => log.log_type === "victim_update");
 
+  // "Clear" on the Victims tab, after an "Are you sure?" popup.
+  const [showClearVictims, setShowClearVictims] = useState(false);
+  const hasVictimLogs = victimUpdates.length > 0 || casualtyLogs.length > 0;
+
+  const confirmClearVictims = async () => {
+    let response;
+    try {
+      response = await apiFetch("/api/logs/victims/clear", { method: "POST" });
+    } catch {
+      throw new Error("Failed to connect to backend server.");
+    }
+    if (!response.ok) {
+      const data = await response.json().catch(() => ({}));
+      throw new Error(data.message || "Failed to clear victim logs.");
+    }
+    setShowClearVictims(false);
+    fetchRescuerReports();
+    fetchCasualtyLogs();
+  };
+
   const renderVictimsTab = () => (
     <div className="flex-1 bg-white rounded-2xl border border-slate-200 shadow-sm p-6 overflow-y-auto custom-scrollbar">
       <div className="flex items-center justify-between mb-6">
@@ -498,6 +520,7 @@ export default function DashboardContent({
             Victim updates sent live from rescuer phones · {victimUpdates.length} total
           </p>
         </div>
+        <div className="flex items-center gap-2">
         <button
           onClick={() => {
             fetchRescuerReports();
@@ -509,6 +532,16 @@ export default function DashboardContent({
           <RefreshCw size={13} className={isFetchingCasualties ? "animate-spin" : ""} />
           <span>Sync Victims</span>
         </button>
+        <button
+          onClick={() => setShowClearVictims(true)}
+          disabled={!hasVictimLogs}
+          title={hasVictimLogs ? "Clear victim logs once rescue is done" : "No victim logs to clear"}
+          className="px-4 py-2 bg-red-50 hover:bg-red-100 border border-red-200 text-red-700 text-xs font-bold rounded-xl transition-all cursor-pointer flex items-center gap-2 disabled:opacity-40 disabled:cursor-not-allowed"
+        >
+          <Trash2 size={13} />
+          <span>Clear</span>
+        </button>
+        </div>
       </div>
 
       <div className="border border-slate-200 rounded-xl overflow-hidden">
@@ -675,6 +708,14 @@ export default function DashboardContent({
           rescuer={deleteTarget}
           onCancel={() => setDeleteTarget(null)}
           onConfirm={confirmDeleteRescuer}
+        />
+      )}
+      {showClearVictims && (
+        <ConfirmClearVictimsModal
+          victimUpdateCount={victimUpdates.length}
+          casualtyCount={casualtyLogs.length}
+          onCancel={() => setShowClearVictims(false)}
+          onConfirm={confirmClearVictims}
         />
       )}
       <header className="h-16 px-4 md:px-6 bg-white border-b border-slate-200 flex items-center justify-between flex-shrink-0 z-40 shadow-xs">

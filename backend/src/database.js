@@ -236,6 +236,9 @@ function createTables() {
     db.run('ALTER TABLE rescuer_reports ADD COLUMN client_id TEXT', () => {});
     // citizen_sos.id this log closed (a victim logged SAFE), or the id it named.
     db.run('ALTER TABLE rescuer_reports ADD COLUMN sos_id TEXT', () => {});
+    // Set when an official clears the Victims tab: the row is hidden from
+    // GET /api/logs/rescuer but kept, so a re-sent log is still a duplicate.
+    db.run('ALTER TABLE rescuer_reports ADD COLUMN cleared_at TEXT', () => {});
     db.run(
       'CREATE UNIQUE INDEX IF NOT EXISTS idx_rescuer_reports_client ON rescuer_reports(rescuer_email, client_id) WHERE client_id IS NOT NULL',
       () => {}
