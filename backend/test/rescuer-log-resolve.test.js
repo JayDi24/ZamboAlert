@@ -143,3 +143,19 @@ test('a re-sent name-matched log does not close a namesake that opened since', a
   assert.deepEqual(again.body.sos_resolved, []);
   assert.equal((await sosRow(namesake.id)).status, 'active');
 });
+
+test('a re-sent log that first matched several SOS never closes a namesake later', async () => {
+  const a = await openSos('Bettina');
+  const b = await openSos('Bettina');
+  const body = { victim_status: 'safe', sos_match_name: 'Bettina', sos_match_type: 'flood', client_id: 'resend-ambig-01' };
+  const first = await log(body);
+  assert.equal(first.status, 201, first.text);
+  assert.deepEqual(first.body.sos_resolved, []);
+  const r = await h.api('POST', `/api/sos/${a.id}/resolve`, {}, officialAuth);
+  assert.equal(r.status, 200, r.text);
+  const again = await log(body);
+  assert.equal(again.status, 200, again.text);
+  assert.equal(again.body.duplicate, true);
+  assert.deepEqual(again.body.sos_resolved, []);
+  assert.notEqual((await sosRow(b.id)).status, 'resolved');
+});

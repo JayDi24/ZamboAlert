@@ -2976,13 +2976,15 @@ app.post('/api/logs/rescuer', requireRescuer, async (req, res) => {
   // Runs for a re-sent log too (its first answer may have been lost); closing
   // an SOS twice does nothing.
   // A re-sent copy whose first copy is already linked to an SOS closes that
-  // one again, never a namesake that opened since.
+  // one again, never a namesake that opened since. Name matching runs only on
+  // the first copy: a re-sent copy closes only an SOS named by id, so one that
+  // first matched several SOS cannot close a namesake left open later.
   let sosLink;
   try {
     const stored = clientId
       ? await dbGet('SELECT sos_id FROM rescuer_reports WHERE rescuer_email=? AND client_id=?', [email, clientId])
       : null;
-    const linked = stored && stored.sos_id ? { ...b, sos_id: stored.sos_id, sos_match_name: undefined } : b;
+    const linked = stored ? { ...b, sos_id: stored.sos_id || b.sos_id, sos_match_name: undefined } : b;
     sosLink = await resolveSosFromLog(linked, email || null);
   } catch (e) {
     return res.status(500).json({ message: 'Failed to save rescuer log', error: e.message });
