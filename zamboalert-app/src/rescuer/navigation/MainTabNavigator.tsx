@@ -42,6 +42,7 @@ import {
   SosStatusMark,
   UNCHECKED_SOS,
   addResolved,
+  applySosAnswer,
   buildVictimStatusPayload,
   clearSosStatus,
   findSosStatus,
@@ -177,7 +178,22 @@ export function MainTabNavigator() {
       toast.success(count === 1 ? "Offline log sent" : `${count} offline logs sent`, {
         description: "Saved field logs reached the dashboard.",
       }),
+    // The server's answer to a Safe log: keep the SOS hidden only if it closed one.
+    (entry, sosResolved) => {
+      const ref = entry.sosMark;
+      if (!ref) return;
+      setResolvedSos((prev) => applySosAnswer(prev, ref, sosResolved));
+      if (sosResolved && sosResolved.length === 0) {
+        notClosedRef.current.add(`${ref.entryId}@${ref.at}`);
+        toast.error(entry.payload.victim_label ? `SOS for ${entry.payload.victim_label} was not closed` : "SOS was not closed", {
+          description:
+            "The server found no single matching SOS, or it was already closed. If it still shows, close it from the dashboard.",
+        });
+      }
+    },
   );
+  // Safe logs the server answered without closing an SOS (no "closed" toast for them).
+  const notClosedRef = useRef<Set<string>>(new Set());
 
   // Keep the activity log on the phone, so closing the app does not wipe it.
   const activityKey = rescuerUserId ? storeKeyFor("zamboalert_rescuer_activity", rescuerUserId) : null;
@@ -671,6 +687,9 @@ export function MainTabNavigator() {
     const now = Date.now();
     const payload = buildVictimStatusPayload(victim, status, rescuerCoords, extra);
 
+    // A Safe log about a live SOS carries its mark, so the server's answer can
+    // confirm the close or take the mark back.
+    const sosMark = victim.isLive && status === "safe" ? { entryId: victim.id, at: now } : undefined;
     if (victim.isLive) {
       if (status === "safe") {
         setResolvedSos((prev) => addResolved(prev, victim, now));
@@ -683,24 +702,34 @@ export function MainTabNavigator() {
     }
     if (status === "safe" && selectedVictim === victim.id) clearSelection();
 
-    // Reaching the assignment's SOS also counts as arriving there. Awaited: a
-    // Safe log sent alongside would close the SOS and free this rescuer first.
-    if (
+    // Reaching the assignment's SOS also counts as arriving there. It runs
+    // after the log is saved on the phone (a slow link cannot lose the log)
+    // and before the log is sent: a Safe log would close the SOS and free
+    // this rescuer first.
+    const arrives =
       victim.isLive &&
       assignment &&
       assignment.status !== "arrived" &&
       assignment.targetType === "alert" &&
-      (assignment.targetId === victim.serverSosId || assignment.targetId === victim.id)
-    ) {
-      await runAssignmentAction("arrived");
-    }
+      (assignment.targetId === victim.serverSosId || assignment.targetId === victim.id);
 
     addLog("victim", payload.message || `Victim status update for ${name}`, false);
-    const result = await submitRescuerLog(payload);
+    const result = await submitRescuerLog(payload, {
+      sosMark,
+      before: arrives ? () => runAssignmentAction("arrived") : undefined,
+    });
     const queued =
       result === "queued" ? { description: "Will reach the dashboard when the phone reconnects." } : undefined;
-    if (status === "safe" && victim.isLive) {
-      toast.success(`${name} marked safe — SOS closed`, queued);
+    if (sosMark) {
+      const key = `${sosMark.entryId}@${sosMark.at}`;
+      if (notClosedRef.current.delete(key)) return; // the server said no; already told
+      if (result === "queued") {
+        toast.success(`${name} marked safe`, {
+          description: "The SOS closes when the log reaches the dashboard.",
+        });
+      } else {
+        toast.success(`${name} marked safe — SOS closed`);
+      }
     } else {
       toast.success(`Status set: ${status.toUpperCase()}`, queued);
     }

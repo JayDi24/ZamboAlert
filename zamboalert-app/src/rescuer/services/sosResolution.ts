@@ -101,6 +101,30 @@ export function addResolved(list: ResolvedSos[], sos: SosRef, now: number): Reso
   return pruneMarks([...list, markFor(sos, now)], now, SOS_RESOLVED_TTL_MS);
 }
 
+/** Which "safe" mark a log was about: its entry id and when it was made. */
+export interface MarkRef {
+  entryId: string;
+  at: number;
+}
+
+/**
+ * Applies the server's answer to a Safe log (`sos_resolved`) to the mark the
+ * log made. Ids closed: the mark now names the first one, so it hides that SOS
+ * and no namesake. None closed (no single match, or already closed): the mark
+ * goes, so an SOS still open shows again. No answer (an older server): no change.
+ */
+export function applySosAnswer(
+  list: ResolvedSos[],
+  ref: MarkRef,
+  resolvedIds: string[] | null,
+): ResolvedSos[] {
+  if (!resolvedIds) return list;
+  const isRef = (m: ResolvedSos) => m.entryId === ref.entryId && m.at === ref.at;
+  if (!list.some(isRef)) return list;
+  if (resolvedIds.length === 0) return list.filter((m) => !isRef(m));
+  return list.map((m) => (isRef(m) ? { ...m, sosId: resolvedIds[0] } : m));
+}
+
 /** Sets the status of an SOS, replacing an earlier one for the same entry. */
 export function setSosStatus(list: SosStatusMark[], sos: SosRef, status: string, now: number): SosStatusMark[] {
   const mark = markFor(sos, now);

@@ -5,6 +5,7 @@ import {
   SOS_RESOLVED_TTL_MS,
   SOS_STATUS_TTL_MS,
   addResolved,
+  applySosAnswer,
   buildVictimStatusPayload,
   clearSosStatus,
   findSosStatus,
@@ -163,4 +164,30 @@ test('payload: a victim logged on this phone carries no SOS fields', () => {
   assert.equal(payload.sos_match_name, undefined);
   assert.equal(payload.disaster_type, undefined);
   assert.equal(payload.latitude, 6.9);
+});
+
+test('server answer: a confirmed close pins the mark to the closed SOS id', () => {
+  const marks = addResolved([], podSos, NOW);
+  const next = applySosAnswer(marks, { entryId: podSos.id, at: NOW }, ['sos-1']);
+  assert.equal(next.length, 1);
+  assert.equal(next[0].sosId, 'sos-1');
+  // A namesake server SOS is no longer hidden by name.
+  const namesake = { id: 'sos-9', serverSosId: 'sos-9', matchName: 'Jacobo', matchType: 'flood', createdAt: iso(NOW - HOUR) };
+  assert.equal(isSosResolved(namesake, marks, NOW + 1000), true);
+  assert.equal(isSosResolved(namesake, next, NOW + 1000), false);
+  assert.equal(isSosResolved(serverSos, next, NOW + 1000), true);
+});
+
+test('server answer: nothing closed removes the mark, so the SOS shows again', () => {
+  const marks = addResolved(addResolved([], otherSos, NOW - 1000), podSos, NOW);
+  const next = applySosAnswer(marks, { entryId: podSos.id, at: NOW }, []);
+  assert.equal(next.length, 1);
+  assert.equal(next[0].entryId, otherSos.id);
+  assert.equal(isSosResolved(podSos, next, NOW + 1000), false);
+});
+
+test('server answer: none (older server) or an unknown mark changes nothing', () => {
+  const marks = addResolved([], podSos, NOW);
+  assert.deepEqual(applySosAnswer(marks, { entryId: podSos.id, at: NOW }, null), marks);
+  assert.deepEqual(applySosAnswer(marks, { entryId: podSos.id, at: NOW - 5 }, []), marks);
 });

@@ -32,11 +32,29 @@ export interface RescuerLogPayload {
 export type RescuerLogResult = 'ok' | 'network' | 'unauthorized' | 'rejected';
 
 /**
+ * One upload's outcome, plus the SOS ids the server closed for it
+ * (`sos_resolved`). sosResolved is null unless the outcome is ok and the
+ * server sent the list (older servers do not).
+ */
+export interface RescuerLogReply {
+  result: RescuerLogResult;
+  sosResolved: string[] | null;
+}
+
+/** The `sos_resolved` list of a server answer, or null when it has none. */
+export function readSosResolved(body: unknown): string[] | null {
+  const list = body && typeof body === 'object' ? (body as { sos_resolved?: unknown }).sos_resolved : undefined;
+  if (!Array.isArray(list)) return null;
+  return list.filter((id): id is string => typeof id === 'string' && id.length > 0);
+}
+
+/**
  * POST a rescuer field log so it appears in the web dashboard's Reports & Analytics.
  * Never throws.
  */
-export async function postRescuerLog(token: string, payload: RescuerLogPayload): Promise<RescuerLogResult> {
-  if (!token || token.startsWith('offline-')) return 'unauthorized';
+export async function postRescuerLog(token: string, payload: RescuerLogPayload): Promise<RescuerLogReply> {
+  const reply = (result: RescuerLogResult, sosResolved: string[] | null = null) => ({ result, sosResolved });
+  if (!token || token.startsWith('offline-')) return reply('unauthorized');
   try {
     const response = await fetchWithTimeout(`${API_BASE_URL}/api/logs/rescuer`, {
       method: 'POST',
@@ -47,15 +65,18 @@ export async function postRescuerLog(token: string, payload: RescuerLogPayload):
       },
       body: JSON.stringify(payload),
     });
-    if (response.ok) return 'ok';
-    console.warn(`Rescuer log upload failed (${response.status}).`);
-    if (response.status === 401) return 'unauthorized';
-    if (response.status >= 400 && response.status < 500 && response.status !== 408 && response.status !== 429) {
-      return 'rejected';
+    if (response.ok) {
+      const body = await response.json().catch(() => null);
+      return reply('ok', readSosResolved(body));
     }
-    return 'network';
+    console.warn(`Rescuer log upload failed (${response.status}).`);
+    if (response.status === 401) return reply('unauthorized');
+    if (response.status >= 400 && response.status < 500 && response.status !== 408 && response.status !== 429) {
+      return reply('rejected');
+    }
+    return reply('network');
   } catch (error) {
     console.warn('Rescuer log upload failed', error);
-    return 'network';
+    return reply('network');
   }
 }

@@ -12,6 +12,11 @@ export interface OutboxEntry {
   /** When the rescuer made the log (ISO); the dashboard shows this time. */
   recordedAt: string;
   payload: RescuerLogPayload;
+  /**
+   * A Safe log about a live SOS: the "safe" mark it made on this phone, so the
+   * server's answer can confirm the mark or take it back. Never sent.
+   */
+  sosMark?: { entryId: string; at: number };
 }
 
 /** SecureStore keys allow letters, digits, ".", "-" and "_" only. */
