@@ -189,6 +189,11 @@ function createTables() {
       )
     `);
     db.run('CREATE INDEX IF NOT EXISTS idx_citizen_sos_status ON citizen_sos(status)');
+    // The pod that last heard this citizen's Bluetooth beacon, and when. Lets
+    // the server tell an SOS was turned off on a phone with no internet.
+    for (const col of ['beacon_pod', 'beacon_heard_at']) {
+      db.run(`ALTER TABLE citizen_sos ADD COLUMN ${col} TEXT`, () => {});
+    }
     db.run('CREATE INDEX IF NOT EXISTS idx_citizen_sos_user ON citizen_sos(user_id)');
 
     // One optional photo per SOS. Kept out of citizen_sos so the `SELECT s.*`

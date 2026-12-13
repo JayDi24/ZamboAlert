@@ -92,10 +92,10 @@ function startSerialGatewayReader(onPacket, options = {}) {
         }
         const packet = parseGatewaySerialLine(line);
         if (!packet) return;
-        const ok = onPacket(packet);
-        if (ok) {
-          console.log(`[USB Gateway] Packet from node ${packet.nodeId || '?'} (msgType=${packet.msgType})`);
-        }
+        // onPacket may answer true/false or a promise of it.
+        Promise.resolve(onPacket(packet)).then((ok) => {
+          if (ok) console.log(`[USB Gateway] Packet from node ${packet.nodeId || '?'} (msgType=${packet.msgType})`);
+        }, (error) => console.error('[USB Gateway] Packet handling failed', error));
       });
 
       port.on('close', () => {

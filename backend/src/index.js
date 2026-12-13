@@ -61,6 +61,9 @@ const TELEMETRY_MAX_AGE_MS    = 10 * 60 * 1000;    // 10 min
 // A pod takes turns naming each SOS phone it hears (one per packet, each
 // repeated every few seconds). A name not repeated for this long is gone.
 const POD_VICTIM_TTL_MS       = 30 * 1000;         // 30 s
+// The phone sends an SOS heartbeat every 60 s. Silent for this long, its SOS is
+// judged by the pods that hear its beacon instead (see beaconTurnedOff).
+const SOS_PHONE_SILENT_MS     = 3 * 60 * 1000;     // 3 min
 // A gateway asks GET /api/gateway/config every 15 s; three missed checks = offline.
 const GATEWAY_ONLINE_WINDOW_MS = 45 * 1000;
 const DISASTER_TYPES = new Set(['earthquake', 'flood', 'landslide']);
@@ -693,6 +696,79 @@ function mergePodVictims(prev, report, atMs) {
     .slice(0, report.bleVictims);
 }
 
+// Hearing updates run one at a time, in the order the packets arrived, so a
+// burst of packets (USB serial lines come back to back) never saves an older
+// hearing over a newer one.
+let beaconHearingQueue = Promise.resolve();
+
+/**
+ * Records on each open citizen SOS the pod that last named it and when, from a
+ * stored pod report. Never rejects: a DB error only loses this hint.
+ */
+function noteBeaconHearing(report) {
+  // Checked now: a late buffered packet that was not stored says nothing new.
+  if (!podTelemetry.includes(report) || !(report.victims || []).length) return beaconHearingQueue;
+  beaconHearingQueue = beaconHearingQueue.then(() => recordBeaconHearing(report));
+  return beaconHearingQueue;
+}
+
+async function recordBeaconHearing(report) {
+  try {
+    const cutoff = new Date(Date.now() - CITIZEN_SOS_LIST_MS).toISOString();
+    const rows = await dbAll(
+      `SELECT id, name, disaster_type, beacon_heard_at FROM citizen_sos
+       WHERE status IN ${OPEN_SOS_SQL} AND last_seen_at >= ?`, [cutoff]);
+    for (const row of rows) {
+      for (const v of report.victims) {
+        if (!sameSosCitizen(row.name, row.disaster_type, v.name, v.disasterType)) continue;
+        if (row.beacon_heard_at && Date.parse(row.beacon_heard_at) >= Date.parse(v.lastSeenAt)) continue;
+        await dbRun('UPDATE citizen_sos SET beacon_pod=?, beacon_heard_at=? WHERE id=?',
+          [report.nodeId, v.lastSeenAt, row.id]);
+        row.beacon_heard_at = v.lastSeenAt;
+      }
+    }
+  } catch (e) {
+    console.error('Could not record which pod heard an SOS beacon', e);
+  }
+}
+
+/**
+ * True when this open SOS was turned off on a phone with no internet: the
+ * phone sent no heartbeat for SOS_PHONE_SILENT_MS, and the pod that last heard
+ * its beacon still reports but has not named it for POD_VICTIM_TTL_MS, and no
+ * pod hears it now. Hides the SOS only; the row stays open, so it comes back
+ * if a pod hears the beacon again or the phone reconnects. A pod that went
+ * quiet proves nothing.
+ */
+function beaconTurnedOff(row, now) {
+  const seen = Date.parse(row.last_seen_at);
+  if (Number.isFinite(seen) && now - seen < SOS_PHONE_SILENT_MS) return false;
+  const heardAt = Date.parse(row.beacon_heard_at || '');
+  if (!row.beacon_pod || !Number.isFinite(heardAt)) return false;
+  let podReport = null;
+  for (const p of podTelemetry) {
+    if (!(now - Date.parse(p.receivedAt) <= POD_TTL_MS)) continue;
+    const hearsNow = (p.victims || []).some(v =>
+      now - Date.parse(v.lastSeenAt) <= POD_VICTIM_TTL_MS &&
+      sameSosCitizen(row.name, row.disaster_type, v.name, v.disasterType));
+    if (hearsNow) return false;
+    if (p.nodeId === row.beacon_pod) podReport = p;
+  }
+  return !!podReport && Date.parse(podReport.receivedAt) - heardAt >= POD_VICTIM_TTL_MS;
+}
+
+/**
+ * One pod report from a gateway plugged in by USB: the offline setup, with the
+ * backend on a PC and no internet. Resolves true when the packet was valid.
+ */
+async function ingestSerialPacket(packet) {
+  const report = ingestTelemetryPacket(packet);
+  if (!report) return false;
+  noteGatewaySeen({ gatewayId: report.gatewayId, via: 'usb' });
+  await noteBeaconHearing(report);
+  return true;
+}
+
 function requireGatewayKey(req, res, next) {
   const expectedKey = process.env.GATEWAY_API_KEY || '';
   const suppliedKey = req.get('X-Gateway-Key') || '';
@@ -704,10 +780,11 @@ function requireGatewayKey(req, res, next) {
   return next();
 }
 
-app.post('/api/telemetry', requireGatewayKey, (req, res) => {
+app.post('/api/telemetry', requireGatewayKey, async (req, res) => {
   const report = ingestTelemetryPacket(req.body);
   if (!report) return res.status(400).json({ message: 'Invalid telemetry packet.' });
   noteGatewaySeen({ gatewayId: report.gatewayId, via: 'wifi' });
+  await noteBeaconHearing(report);
   return res.status(202).json({ message: 'Telemetry received.', nodeId: report.nodeId });
 });
 
@@ -1007,11 +1084,12 @@ function sosListItem(row, now) {
 async function citizenVirtualPods() {
   const cutoff = new Date(Date.now() - CITIZEN_SOS_TTL_MS).toISOString();
   const rows = await dbAll(
-    `SELECT client_id, lat, lng, disaster_type, last_seen_at FROM citizen_sos
+    `SELECT client_id, name, lat, lng, disaster_type, last_seen_at, beacon_pod, beacon_heard_at FROM citizen_sos
      WHERE status IN ${OPEN_SOS_SQL} AND lat IS NOT NULL AND lng IS NOT NULL AND last_seen_at >= ?`,
     [cutoff]
   );
-  return rows.map(r => ({
+  const now = Date.now();
+  return rows.filter(r => !beaconTurnedOff(r, now)).map(r => ({
     nodeId: virtualPodNodeId(r.client_id || ''), gatewayId: 'CITIZEN-APP-GATEWAY',
     seq: 1, msgType: 1, fix: true, lat: r.lat, lng: r.lng,
     gatewayLat: r.lat, gatewayLng: r.lng, sats: 12, bleVictims: 1,
@@ -1291,7 +1369,8 @@ app.get('/api/sos', requireReader, async (req, res) => {
        ORDER BY s.created_at DESC, s.rowid DESC`,
       [openCutoff, resolvedCutoff]
     );
-    return res.json(rows.map(r => sosListItem(r, now)));
+    const shown = rows.filter(r => !(OPEN_SOS_STATUSES.has(r.status) && beaconTurnedOff(r, now)));
+    return res.json(shown.map(r => sosListItem(r, now)));
   } catch (e) {
     return res.status(500).json({ message: 'Database query error' });
   }
@@ -3471,9 +3550,7 @@ if (require.main === module) {
     console.log(`   SQLite DB: ${require('./database').db ? 'connected' : 'initializing...'}\n`);
     startKeepAwake();
     serialGatewayHandle = startSerialGatewayReader((packet) => {
-      const report = ingestTelemetryPacket(packet);
-      if (report) noteGatewaySeen({ gatewayId: report.gatewayId, via: 'usb' });
-      return Boolean(report);
+      return ingestSerialPacket(packet);
     });
   });
 }
@@ -3483,6 +3560,7 @@ module.exports.sentMail = sentMail;  // NODE_ENV=test mail capture
 module.exports.dbReady = dbReady;    // resolves when schema migrations are done
 module.exports.db = db;
 module.exports.podTelemetry = podTelemetry;
+module.exports.ingestSerialPacket = ingestSerialPacket; // USB gateway path, for tests
 
 // ── Keep-awake (Render free tier) ─────────────────────────────────────────────
 // Free Render web services sleep after 15 min without inbound traffic, and a
