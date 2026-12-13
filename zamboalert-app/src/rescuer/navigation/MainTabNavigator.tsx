@@ -60,7 +60,9 @@ import {
 } from "../services/telemetry";
 import { useRescuerBleOffline } from "../services/bleOffline";
 import { useMyPod } from "../services/useMyPod";
-import { connectedPodId, mergePodReports, myPodLink, podVictimAnchor } from "../services/podOwnership";
+import { connectedPodId, hardwarePods, mergePodReports, myPodLink, podVictimAnchor } from "../services/podOwnership";
+import { sosSignal } from "../services/sosSignal";
+import { podStoppedHearing, recordPodHearing, type PodHearing } from "../services/podHearing";
 import { useRescuerLogOutbox } from "../services/useRescuerLogOutbox";
 import { sameSosCitizen } from "../../services/sosBeacon";
 import { storeKeyFor } from "../services/logOutbox";
@@ -405,6 +407,7 @@ export function MainTabNavigator() {
   // offline BLE pod/mesh telemetry; the newer report per pod wins (keeping the
   // pod's registered owner from the server).
   const effectiveTelemetry = mergePodReports(gatewayTelemetry, blePods);
+  const podList = hardwarePods(effectiveTelemetry);
   const podOwnership = { myPodId: myPod.podId, ownPosition: rescuerCoords };
 
   // 1. Live SOS reports from hardware LoRa pods (online gateway or offline BLE pod bridge).
@@ -460,11 +463,32 @@ export function MainTabNavigator() {
       }));
     });
 
+  // Ages of last-heard times must keep counting while nothing else changes.
+  const [, setAgeTick] = useState(0);
+  useEffect(() => {
+    const timer = setInterval(() => setAgeTick((n) => n + 1), 30_000);
+    return () => clearInterval(timer);
+  }, []);
+  const signalFor = (sos: CitizenSosReport) =>
+    sosSignal(sos.lastSeenAt, gatewayStatus === "offline", Date.now());
+
+  // A server SOS whose phone has no internet ends when the pod that heard its
+  // beacon still reports but no longer hears it: the citizen turned it off.
+  // Works offline, over the pod's Bluetooth or LoRa link.
+  const podHearingRef = useRef<PodHearing[]>([]);
+  podHearingRef.current = recordPodHearing(podHearingRef.current, podList, podNow);
+  const openCitizenSos = citizenSosList.filter(
+    (sos) => signalFor(sos).live || !podStoppedHearing(sos, podHearingRef.current, podList, podNow),
+  );
+
   // 2. Direct SOS reports from Citizen App
-  const citizenSosVictims = citizenSosList.map((sos) => {
+  const citizenSosVictims = openCitizenSos.map((sos) => {
     const hasCoords = typeof sos.lat === "number" && typeof sos.lng === "number";
+    const signal = signalFor(sos);
     return {
       id: sos.id,
+      // Not heard lately; cleared when a pod or this phone hears them.
+      silent: !signal.live,
       // The server SOS id; kept when pod or Bluetooth reports merge into it.
       serverSosId: sos.id,
       createdAt: sos.createdAt,
@@ -477,7 +501,7 @@ export function MainTabNavigator() {
       signalStrength: null,
       // Just an SOS until a rescuer checks the citizen.
       situation: UNCHECKED_SOS,
-      lastPing: `live beacon${serverDataAge}`,
+      lastPing: signal.text,
       disasterType: sos.disasterType || "Emergency",
       lat: hasCoords ? sos.lat : null,
       lng: hasCoords ? sos.lng : null,
@@ -530,6 +554,7 @@ export function MainTabNavigator() {
       Object.assign(same, { lat: pod.lat, lng: pod.lng, hasLocation: true, hasGpsFix: pod.hasGpsFix });
     }
     same.lastPing = `${same.lastPing} · ${pod.lastPing}`;
+    same.silent = false;
   }
   for (const direct of bleDirectSosVictims) {
     const same = findSameCitizen(direct);
@@ -546,6 +571,7 @@ export function MainTabNavigator() {
       signalStrength: direct.signalStrength,
       signalSource: direct.signalSource,
       signalTrend: direct.signalTrend,
+      silent: false,
       lastPing: `${same.lastPing} · ${direct.lastPing}`,
     });
   }
@@ -560,7 +586,7 @@ export function MainTabNavigator() {
       const status = findSosStatus(v, sosStatusMarks, marksNow);
       return status ? { ...v, situation: status, statusSetByRescuer: true } : v;
     });
-  const visibleCitizenSosList = citizenSosList.filter(
+  const visibleCitizenSosList = openCitizenSos.filter(
     (sos) =>
       !isSosResolved(
         { id: sos.id, serverSosId: sos.id, matchName: sos.name, matchType: sos.disasterType, createdAt: sos.createdAt },
@@ -776,7 +802,7 @@ export function MainTabNavigator() {
           <View style={[styles.row, { marginTop: 4 }]}>
             <PulsingDot color={liveSosVictims.length > 0 ? "#ef4444" : "#22c55e"} />
             <Mono style={styles.headerSubtitle}>
-              {liveSosVictims.length} live SOS · {effectiveTelemetry.length} pods ·{" "}
+              {liveSosVictims.length} live SOS · {podList.length} pods ·{" "}
               {bleStatus === "error"
                 ? "BLE scan failed"
                 : bleStatus === "off"
@@ -822,7 +848,7 @@ export function MainTabNavigator() {
           <View style={[styles.row, { flexShrink: 1 }]}>
             <AlertTriangle size={14} color="#ffffff" style={{ marginRight: 6 }} />
             <Mono style={styles.criticalAlertText}>
-              LIVE SOS — {liveSosVictims[0].label}
+              {liveSosVictims[0].silent ? "SOS (NO SIGNAL)" : "LIVE SOS"} — {liveSosVictims[0].label}
               {liveSosVictims[0].hasGpsFix
                 ? ""
                 : liveSosVictims[0].hasLocation
@@ -863,7 +889,7 @@ export function MainTabNavigator() {
             userPos={userPos}
             setUserPos={setUserPos}
             rescuerCoords={rescuerCoords}
-            pods={effectiveTelemetry.filter((report) => report.gatewayId !== "CITIZEN-APP-GATEWAY")}
+            pods={podList}
             myPodId={myPod.podId}
             isNavigating={isNavigating}
             setIsNavigating={setIsNavigating}
@@ -895,7 +921,7 @@ export function MainTabNavigator() {
         )}
         {tab === "pods" && (
           <PodsView
-            nodes={effectiveTelemetry.map((report) => ({
+            nodes={podList.map((report) => ({
               id: report.nodeId,
               rssi: report.loraRssi,
               snr: report.loraSnr,
@@ -918,7 +944,7 @@ export function MainTabNavigator() {
             connectedPodId={bleConnectedPodId}
             onRegisterPod={myPod.register}
             onRemovePod={myPod.remove}
-            citizenSosList={visibleCitizenSosList}
+            citizenSosList={visibleCitizenSosList.map((sos) => ({ ...sos, signal: signalFor(sos) }))}
             onSelectSos={handleSelectVictim}
             assignment={assignment}
             assignmentPendingAction={assignmentPendingAction}

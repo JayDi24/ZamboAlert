@@ -235,3 +235,13 @@ test('merging keeps the server owner when a newer Bluetooth report wins', () => 
   assert.equal(mergePodReports([gw], [older])[0].gatewayId, 'GW-1');
   assert.equal(mergePodReports([], [ble]).length, 1);
 });
+
+test('hardwarePods leaves out the virtual pods made from phone SOS', async () => {
+  const { hardwarePods } = await import('../src/rescuer/services/podOwnership.ts');
+  const list = [
+    { nodeId: 'A1B2C3D4', gatewayId: 'GW-1' },
+    { nodeId: 'FFFF0001', gatewayId: 'CITIZEN-APP-GATEWAY' },
+    { nodeId: 'A1B2C3D5', gatewayId: 'BLE-POD-LOCAL' },
+  ];
+  assert.deepEqual(hardwarePods(list).map((p) => p.nodeId), ['A1B2C3D4', 'A1B2C3D5']);
+});

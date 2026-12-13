@@ -6,6 +6,7 @@ import { useRescuerStyles } from '../theme/styles';
 import { useFontScale } from '../../context/FontScaleContext';
 import { scaleFont } from '../../theme/fontScale';
 import { CitizenSosReport } from '../services/telemetry';
+import type { SosSignal } from '../services/sosSignal';
 import { Assignment, AssignmentStatus } from '../services/assignment';
 import { AssignmentAction } from '../utils/hooks';
 import { describeSosBeacon } from '../../services/sosBeacon';
@@ -41,7 +42,7 @@ interface PodsViewProps {
   connectedPodId?: string | null;
   onRegisterPod?: (podId: string) => Promise<MyPodResult>;
   onRemovePod?: () => Promise<MyPodResult>;
-  citizenSosList?: CitizenSosReport[];
+  citizenSosList?: Array<CitizenSosReport & { signal?: SosSignal }>;
   onSelectSos?: (id: string) => void;
   assignment?: Assignment | null;
   assignmentPendingAction?: AssignmentAction | null;
@@ -529,7 +530,7 @@ export function PodsView({
             >
               <View style={styles.podCardHeader}>
                 <View style={styles.podCardLeft}>
-                  <PulsingDot color="#ef4444" />
+                  <PulsingDot color={sos.signal && !sos.signal.live ? "#9ca3af" : "#ef4444"} />
                   <View style={styles.podCardMeta}>
                     <Mono style={[styles.podCardTitle, { color: '#b91c1c' }]}>
                       CITIZEN SOS: {sos.name || 'Citizen'}
@@ -540,6 +541,9 @@ export function PodsView({
                         ? `GPS ${(sos.lat as number).toFixed(5)}, ${(sos.lng as number).toFixed(5)}`
                         : 'Location unavailable'}
                     </Mono>
+                    {sos.signal && !sos.signal.live ? (
+                      <Mono style={[styles.podCardSubText, { color: '#b45309' }]}>{sos.signal.text}</Mono>
+                    ) : null}
                   </View>
                 </View>
                 <View style={{ backgroundColor: '#dc2626', paddingHorizontal: 8, paddingVertical: 2, borderRadius: 9999 }}>

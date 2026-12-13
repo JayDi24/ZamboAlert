@@ -10,6 +10,7 @@ import { useAuth } from './AuthContext';
 import { isCitizenSessionRejected } from '../services/citizenSession';
 import { putSosPhoto, PhotoUploadOutcome, SosPhoto } from '../services/sosPhotoUpload';
 import { fetchWithTimeout } from '../services/fetchWithTimeout';
+import { createSosCancelQueue, PENDING_CANCELS_KEY } from '../services/sosCancelQueue';
 import { loadJson, removeJson, saveJson } from '../services/localStore';
 import { parseSavedSos, SAVED_SOS_KEY, SavedSos } from '../services/savedSos';
 import { GpsStatus, LAST_KNOWN_MAX_AGE_MS, quickFix } from '../services/phoneLocation';
@@ -31,7 +32,6 @@ const SOS_RETRY_MS = 15_000;
 // A cancel that could not reach the server is retried this often, for this long
 // (after 10 min the server hides an SOS with no heartbeat anyway).
 const SOS_CANCEL_RETRY_MS = 30_000;
-const SOS_CANCEL_RETRY_WINDOW_MS = 10 * 60_000;
 // How often to ask the server whether a rescuer was assigned / the SOS resolved.
 const SOS_STATUS_POLL_MS = 15_000;
 // While a rescuer is assigned/on the way, poll faster so their map position stays live.
@@ -210,6 +210,12 @@ export function AppStateProvider({ children }: { children: ReactNode }) {
   const sosIdRef             = useRef<string | null>(null);
   const sosOwnerKeyRef       = useRef<string | null>(null);
   const postInFlightRef      = useRef(false);
+  const cancelQueueRef       = useRef(createSosCancelQueue({
+    load: () => loadJson<unknown>(PENDING_CANCELS_KEY),
+    save: (list) => saveJson(PENDING_CANCELS_KEY, list),
+    baseUrl: API_BASE_URL,
+    fetchFn: (url, init) => fetch(url, init),
+  }));
   const pollTimerRef         = useRef<ReturnType<typeof setInterval> | null>(null);
   const pollInFlightRef      = useRef(false);
   const lastStatusAtRef      = useRef(0);
@@ -588,43 +594,45 @@ export function AppStateProvider({ children }: { children: ReactNode }) {
 
   // ─── Server calls ─────────────────────────────────────────────────────────
 
+  /** Sends the saved cancels (DELETE /api/sos/:id); what fails stays for later. */
+  async function flushSosCancels(announce: boolean) {
+    const sent = await cancelQueueRef.current.flush();
+    if (sent.length && announce) addLog('info', 'Server told that your SOS is off — cleared from the map');
+  }
+
   /**
-   * DELETE /api/sos/:id — citizen cancels the SOS on the server. A failed cancel
-   * (offline, server error) is retried every 30 s for up to 10 min.
+   * Saves the cancel on the phone, then sends it. Offline, it is retried every
+   * 30 s, when the app comes back to the foreground, and after a restart.
    */
-  async function deleteServerSos(
-    id: string,
-    key: string,
-    quiet = false,
-    firstTryAt = Date.now(),
-  ) {
-    const isRetry = Date.now() - firstTryAt > 1000;
+  async function cancelServerSos(id: string, key: string, quiet = false) {
     try {
-      const response = await fetchWithTimeout(`${API_BASE_URL}/api/sos/${encodeURIComponent(id)}`, {
-        method: 'DELETE',
-        headers: { 'X-SOS-Key': key },
-      });
-      // 404: the server already forgot it, which is the outcome we want.
-      if (!response.ok && response.status !== 404) {
-        throw new Error(`HTTP ${response.status}`);
-      }
-      if (!quiet) addLog('info', 'Phone GPS SOS cleared from map');
+      await cancelQueueRef.current.add(id, key);
+      const sent = await cancelQueueRef.current.flush();
+      if (quiet) return;
+      addLog(
+        'info',
+        sent.includes(id)
+          ? 'Phone GPS SOS cleared from map'
+          : 'No connection: rescuers may still see your SOS. The server will be told when this phone reconnects',
+      );
     } catch (error) {
       console.error('Failed to clear citizen SOS', error);
-      const canRetry = Date.now() - firstTryAt + SOS_CANCEL_RETRY_MS < SOS_CANCEL_RETRY_WINDOW_MS;
-      if (!quiet && !isRetry) {
-        addLog(
-          'info',
-          canRetry
-            ? 'Could not clear SOS pin on server — will retry when connected (beacon stopped locally)'
-            : 'Could not clear SOS pin on server (beacon stopped locally)',
-        );
-      }
-      if (canRetry) {
-        setTimeout(() => void deleteServerSos(id, key, quiet, firstTryAt), SOS_CANCEL_RETRY_MS);
-      }
     }
   }
+
+  // Cancels still waiting from before, including from an earlier run of the app.
+  useEffect(() => {
+    const retry = () => void flushSosCancels(true).catch(() => {});
+    retry();
+    const timer = setInterval(retry, SOS_CANCEL_RETRY_MS);
+    const appStateSub = AppState.addEventListener('change', (state) => {
+      if (state === 'active') retry();
+    });
+    return () => {
+      clearInterval(timer);
+      appStateSub.remove();
+    };
+  }, []);
 
   /** Report a failed server send; only the first failure of a streak is logged. */
   function reportSendFailure(mode: 'initial' | 'heartbeat', message: string) {
@@ -717,7 +725,7 @@ export function AppStateProvider({ children }: { children: ReactNode }) {
       if (sosGenerationRef.current !== generation) {
         // Stopped (or restarted) while the POST was in flight: don't leave an
         // orphan SOS open on the server.
-        void deleteServerSos(id, ownerKey, true);
+        void cancelServerSos(id, ownerKey, true);
         return;
       }
 
@@ -994,14 +1002,15 @@ export function AppStateProvider({ children }: { children: ReactNode }) {
   async function stopBeacon() {
     const id = sosIdRef.current;
     const key = sosOwnerKeyRef.current;
-    clearSosCredentials();
     setSosServerStatus(null);
     setSosRescuerName(null);
-    setSosRescuerPosition(null);
 
+    // Stop first: clearing the credentials while the SOS still counts as on
+    // would save it again, and a restart could bring it back.
     const localStop = stopLocalBeacon();
+    clearSosCredentials();
     // A POST still in flight is cleaned up by its generation check.
-    if (id && key) void deleteServerSos(id, key);
+    if (id && key) void cancelServerSos(id, key);
     const bleStopped = await localStop;
     addLog('info', bleStopped ? 'SOS beacon stopped' : 'SOS stopped (BLE stop confirmation unavailable)');
   }

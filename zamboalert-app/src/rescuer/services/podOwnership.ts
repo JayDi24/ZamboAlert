@@ -192,6 +192,11 @@ export function mapPodPayload(
 
 // ── Pods tab ────────────────────────────────────────────────────────────────
 
+/** Real pods only: the backend also lists each phone SOS as a virtual pod. */
+export function hardwarePods<T extends { gatewayId?: string }>(pods: T[]): T[] {
+  return pods.filter((p) => p.gatewayId !== CITIZEN_GATEWAY);
+}
+
 /** How the rescuer's own pod is heard right now. */
 export type MyPodLink = 'gateway' | 'bluetooth' | 'none';
 
