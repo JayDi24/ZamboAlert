@@ -18,6 +18,8 @@ type PrimaryButtonProps = {
   disabled?: boolean;
   fullWidth?: boolean;
   loading?: boolean;
+  /** Screen-reader label; defaults to the visible label. */
+  accessibilityLabel?: string;
 };
 
 type SecondaryButtonProps = {
@@ -32,12 +34,15 @@ type SOSButtonProps = {
   onPress: () => void;
 };
 
-export function PrimaryButton({ label, icon, onPress, disabled, fullWidth = true, loading = false }: PrimaryButtonProps) {
+export function PrimaryButton({ label, icon, onPress, disabled, fullWidth = true, loading = false, accessibilityLabel }: PrimaryButtonProps) {
   const styles = useStyles();
   return (
     <Pressable
       onPress={onPress}
       disabled={disabled || loading}
+      accessibilityRole="button"
+      accessibilityLabel={accessibilityLabel ?? label}
+      accessibilityState={{ disabled: Boolean(disabled || loading), busy: loading }}
       style={({ pressed }) => [
         styles.primary,
         fullWidth && styles.fullWidth,

@@ -15,6 +15,8 @@ import Header from '../../components/Header';
 import AlertBanner from '../../components/AlertBanner';
 import Card from '../../components/Card';
 import SosStatusBanner from '../../components/SosStatusBanner';
+import { helpStage, stageSummary } from '../../services/helpProgress';
+import DeviceWarningBanner from '../../components/DeviceWarningBanner';
 import { useAppState, SosPhotoStatus } from '../../context/AppStateContext';
 import { prepareSosPhoto } from '../../services/sosPhotoResize';
 import { gpsStatusLabel } from '../../services/phoneLocation';
@@ -67,14 +69,20 @@ export default function SOSScreen({ navigation }: any) {
     sosActive, disasterType,
     bluetoothOn, gpsLocked, gpsStatus,
     startBeacon, stopBeacon, attachSosPhoto,
-    sosServerStatus, sosRescuerName, dismissSosStatus,
-    sosPhotoStatus, sosPhotoUri,
+    sosServerStatus, sosRescuerName, sosRescuerPosition, dismissSosStatus,
+    sosPhotoStatus, sosPhotoUri, coords,
   } = useAppState();
   const [pendingDisaster, setPendingDisaster] = React.useState<Disaster | null>(null);
   const { scale } = useFontScale();
   const styles = React.useMemo(() => createStyles(scale), [scale]);
 
   const activeDisaster = DISASTERS.find((d) => d.id === disasterType);
+
+  // A rescuer is assigned/coming: the banner shows their progress and links to the map.
+  // Stage sentence only, no distance: the banner is a live region, and a distance
+  // that changes on every poll would make screen readers repeat it.
+  const help = helpStage(sosServerStatus, coords, sosRescuerPosition);
+  const helpDetail = help.stage ? stageSummary(help.stage, null) : undefined;
 
   const statusLine = sosActive
     ? 'SOS beacon broadcasting over Bluetooth'
@@ -158,6 +166,8 @@ export default function SOSScreen({ navigation }: any) {
         contentContainerStyle={styles.content}
         showsVerticalScrollIndicator={false}
       >
+        <DeviceWarningBanner />
+
         {/* ── Heading ──────────────────────────────────────────────────── */}
         <View style={styles.heading}>
           <Text style={styles.headingTitle}>
@@ -195,6 +205,8 @@ export default function SOSScreen({ navigation }: any) {
           status={sosServerStatus}
           rescuerName={sosRescuerName}
           onDismiss={dismissSosStatus}
+          detailOverride={helpDetail}
+          onShowMap={help.stage ? () => navigation.navigate('Status') : undefined}
         />
 
         <Modal

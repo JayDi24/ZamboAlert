@@ -10,8 +10,11 @@ import Header from '../../components/Header';
 import Card from '../../components/Card';
 import StatusDot from '../../components/StatusDot';
 import SosStatusBanner from '../../components/SosStatusBanner';
+import DeviceWarningBanner from '../../components/DeviceWarningBanner';
+import HelpOnTheWayCard from '../../components/HelpOnTheWayCard';
 import { useAppState } from '../../context/AppStateContext';
 import { gpsStatusLabel } from '../../services/phoneLocation';
+import { helpStage } from '../../services/helpProgress';
 
 const STALE_AFTER_MS = 2 * 60 * 1000;
 
@@ -27,7 +30,7 @@ function ageLabel(ms: number): string {
 export default function StatusScreen({ navigation }: any) {
   const {
     sosActive, coords, gpsLocked, gpsStatus,
-    sosServerStatus, sosRescuerName, dismissSosStatus,
+    sosServerStatus, sosRescuerName, sosRescuerPosition, dismissSosStatus,
   } = useAppState();
   const { scale } = useFontScale();
   const styles = useMemo(() => createStyles(scale), [scale]);
@@ -41,6 +44,8 @@ export default function StatusScreen({ navigation }: any) {
 
   const age = coords?.fixedAt ? now - coords.fixedAt : null;
   const stale = age !== null && age > STALE_AFTER_MS;
+  // A rescuer is assigned/coming: the progress card and map replace the banner.
+  const helpShown = helpStage(sosServerStatus, coords, sosRescuerPosition).stage !== null;
   const accuracy =
     typeof coords?.accuracy === 'number' ? `±${Math.round(coords.accuracy)} m` : 'accuracy unknown';
 
@@ -52,12 +57,22 @@ export default function StatusScreen({ navigation }: any) {
       />
 
       <ScrollView contentContainerStyle={styles.content}>
-        <SosStatusBanner
-          status={sosServerStatus}
-          rescuerName={sosRescuerName}
-          onDismiss={dismissSosStatus}
-          announce={false}
-        />
+        <DeviceWarningBanner />
+        {helpShown ? (
+          <HelpOnTheWayCard
+            status={sosServerStatus}
+            rescuerName={sosRescuerName}
+            rescuer={sosRescuerPosition}
+            citizen={coords}
+          />
+        ) : (
+          <SosStatusBanner
+            status={sosServerStatus}
+            rescuerName={sosRescuerName}
+            onDismiss={dismissSosStatus}
+            announce={false}
+          />
+        )}
 
         <Card>
           <View style={styles.cardHeaderRow}>

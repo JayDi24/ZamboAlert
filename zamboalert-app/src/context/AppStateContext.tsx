@@ -2,6 +2,7 @@
 import React, { createContext, useContext, useEffect, useRef, useState, ReactNode } from 'react';
 import { Alert, AppState, PermissionsAndroid, Platform } from 'react-native';
 import * as Location from 'expo-location';
+import { onPermissionsChanged } from '../services/devicePermissions';
 const BLEAdvertiser = require('react-native-ble-advertiser') as typeof import('react-native-ble-advertiser');
 
 import { API_BASE_URL } from '../config';
@@ -12,6 +13,7 @@ import { fetchWithTimeout } from '../services/fetchWithTimeout';
 import { loadJson, removeJson, saveJson } from '../services/localStore';
 import { parseSavedSos, SAVED_SOS_KEY, SavedSos } from '../services/savedSos';
 import { GpsStatus, LAST_KNOWN_MAX_AGE_MS, quickFix } from '../services/phoneLocation';
+import { parseRescuerPosition, RescuerPosition } from '../services/helpProgress';
 import {
   SOS_COMPANY_ID,
   beaconNameForUser,
@@ -32,6 +34,8 @@ const SOS_CANCEL_RETRY_MS = 30_000;
 const SOS_CANCEL_RETRY_WINDOW_MS = 10 * 60_000;
 // How often to ask the server whether a rescuer was assigned / the SOS resolved.
 const SOS_STATUS_POLL_MS = 15_000;
+// While a rescuer is assigned/on the way, poll faster so their map position stays live.
+const SOS_STATUS_POLL_FAST_MS = 5_000;
 
 // A beacon start that neither succeeds nor fails within this time counts as failed.
 const BLE_START_TIMEOUT_MS = 5_000;
@@ -101,7 +105,14 @@ export type SosPhotoStatus = 'none' | 'sending' | 'sent' | 'retrying' | 'failed'
 type SosStatusPayload = {
   status: SosServerStatus;
   rescuerName: string | null;
+  /** The assigned rescuer's live position, when the server has a recent one. */
+  rescuer: RescuerPosition | null;
 };
+
+/** Statuses during which the server may send the rescuer's position. */
+function hasRescuerOnTheWay(status: SosServerStatus | null): boolean {
+  return status === 'assigned' || status === 'accepted' || status === 'arrived';
+}
 
 type AppStateContextType = {
   sosActive: boolean;
@@ -116,6 +127,8 @@ type AppStateContextType = {
   sosServerStatus: SosServerStatus | null;
   /** Name of the rescuer assigned to the SOS, when the server reports one. */
   sosRescuerName: string | null;
+  /** Live position of the assigned rescuer (assigned/accepted/arrived only). */
+  sosRescuerPosition: RescuerPosition | null;
   /** Whether the SOS photo has reached the server. */
   sosPhotoStatus: SosPhotoStatus;
   /** Local URI of the photo attached to the active SOS, for preview. */
@@ -136,14 +149,18 @@ function createClientId() {
 
 function parseStatusPayload(data: unknown): SosStatusPayload | null {
   if (!data || typeof data !== 'object') return null;
-  const raw = data as { status?: unknown; rescuerName?: unknown };
+  const raw = data as { status?: unknown; rescuerName?: unknown; rescuer?: unknown };
   if (typeof raw.status !== 'string' || !SOS_STATUSES.includes(raw.status as SosServerStatus)) {
     return null;
   }
   const name = typeof raw.rescuerName === 'string' && raw.rescuerName.trim()
     ? raw.rescuerName.trim()
     : null;
-  return { status: raw.status as SosServerStatus, rescuerName: name };
+  return {
+    status: raw.status as SosServerStatus,
+    rescuerName: name,
+    rescuer: parseRescuerPosition(raw.rescuer),
+  };
 }
 
 async function readJson(response: Response): Promise<unknown> {
@@ -166,6 +183,7 @@ export function AppStateProvider({ children }: { children: ReactNode }) {
   const [coords, setCoords]             = useState<Coords | null>(null);
   const [sosServerStatus, setSosServerStatus] = useState<SosServerStatus | null>(null);
   const [sosRescuerName, setSosRescuerName]   = useState<string | null>(null);
+  const [sosRescuerPosition, setSosRescuerPosition] = useState<RescuerPosition | null>(null);
   const [sosPhotoStatus, setSosPhotoStatus]   = useState<SosPhotoStatus>('none');
   const [sosPhotoUri, setSosPhotoUri]         = useState<string | null>(null);
   const [log, setLog]                  = useState<LogEntry[]>([
@@ -195,6 +213,8 @@ export function AppStateProvider({ children }: { children: ReactNode }) {
   const pollTimerRef         = useRef<ReturnType<typeof setInterval> | null>(null);
   const pollInFlightRef      = useRef(false);
   const lastStatusAtRef      = useRef(0);
+  const lastPollAtRef        = useRef(0);
+  const sosServerStatusRef   = useRef<SosServerStatus | null>(null);
   // SOS photo: the image, the SOS id it reached, the upload in flight (one at a
   // time) and whether the server refused it for good.
   const sosPhotoRef          = useRef<SosPhoto | null>(null);
@@ -205,6 +225,10 @@ export function AppStateProvider({ children }: { children: ReactNode }) {
   useEffect(() => {
     coordsRef.current = coords;
   }, [coords]);
+
+  useEffect(() => {
+    sosServerStatusRef.current = sosServerStatus;
+  }, [sosServerStatus]);
 
   useEffect(() => {
     sessionTokenRef.current = session?.token ?? null;
@@ -238,6 +262,8 @@ export function AppStateProvider({ children }: { children: ReactNode }) {
   // so the Status screen never shows a position from app start. Starts again
   // when the app returns to the foreground, so turning Location on or granting
   // the permission in Settings takes effect without a restart.
+  // Only checks the permission, never asks: the first-run setup screen
+  // (after login) asks, and a grant there starts the watch at once.
   useEffect(() => {
     let watcher: Location.LocationSubscription | null = null;
     let giveUpTimer: ReturnType<typeof setTimeout> | null = null;
@@ -248,7 +274,7 @@ export function AppStateProvider({ children }: { children: ReactNode }) {
       if (watcher || starting || cancelled) return;
       starting = true;
       try {
-        const { status } = await Location.requestForegroundPermissionsAsync();
+        const { status } = await Location.getForegroundPermissionsAsync();
         if (cancelled) return;
         if (status !== 'granted') {
           setGpsStatus('denied');
@@ -293,9 +319,11 @@ export function AppStateProvider({ children }: { children: ReactNode }) {
     const appStateSub = AppState.addEventListener('change', (state) => {
       if (state === 'active') void start();
     });
+    const stopPermissionSub = onPermissionsChanged(() => void start());
     return () => {
       cancelled = true;
       appStateSub.remove();
+      stopPermissionSub();
       if (giveUpTimer) clearTimeout(giveUpTimer);
       watcher?.remove();
     };
@@ -385,9 +413,14 @@ export function AppStateProvider({ children }: { children: ReactNode }) {
     };
   }, [user?.id, user?.role]);
 
-  /** Poll GET /api/sos/:id/status every 15 s while this SOS is open. */
+  /**
+   * Poll GET /api/sos/:id/status while this SOS is open: every 15 s, or every
+   * 5 s while a rescuer is assigned/coming (the timer ticks every 5 s and skips
+   * until the interval for the current status has passed).
+   */
   function startStatusPolling(generation: number) {
     stopStatusPolling();
+    lastPollAtRef.current = Date.now();
     const timer = setInterval(async () => {
       if (sosGenerationRef.current !== generation) {
         // Only ever clear this timer, never a newer SOS's one.
@@ -400,11 +433,15 @@ export function AppStateProvider({ children }: { children: ReactNode }) {
       if (!id || !key) return;
       // Never overlap with another status request or a heartbeat.
       if (pollInFlightRef.current || heartbeatInFlightRef.current) return;
-      // A heartbeat already brought a fresh status within this interval
+      const fast = sosServerStatusRef.current === 'assigned' || sosServerStatusRef.current === 'accepted';
+      const interval = fast ? SOS_STATUS_POLL_FAST_MS : SOS_STATUS_POLL_MS;
+      // Polled, or a heartbeat already brought a fresh status, within this interval
       // (1 s slack so timer jitter doesn't skip every other poll).
-      if (Date.now() - lastStatusAtRef.current < SOS_STATUS_POLL_MS - 1000) return;
+      if (Date.now() - lastPollAtRef.current < interval - 1000) return;
+      if (Date.now() - lastStatusAtRef.current < interval - 1000) return;
 
       pollInFlightRef.current = true;
+      lastPollAtRef.current = Date.now();
       try {
         const response = await fetchWithTimeout(
           `${API_BASE_URL}/api/sos/${encodeURIComponent(id)}/status`,
@@ -425,7 +462,7 @@ export function AppStateProvider({ children }: { children: ReactNode }) {
       } finally {
         pollInFlightRef.current = false;
       }
-    }, SOS_STATUS_POLL_MS);
+    }, SOS_STATUS_POLL_FAST_MS);
     pollTimerRef.current = timer;
   }
 
@@ -438,6 +475,7 @@ export function AppStateProvider({ children }: { children: ReactNode }) {
       clearSosCredentials();
       setSosServerStatus('resolved');
       setSosRescuerName(payload.rescuerName);
+      setSosRescuerPosition(null);
       void stopLocalBeacon();
       addLog('info', 'Your SOS was marked resolved: a rescuer or the barangay closed it');
       return;
@@ -452,12 +490,14 @@ export function AppStateProvider({ children }: { children: ReactNode }) {
       if (sosPhotoSentToRef.current === null) failSosPhoto(generation, 'SOS closed on the server');
       setSosServerStatus(null);
       setSosRescuerName(null);
+      setSosRescuerPosition(null);
       addLog('info', 'SOS was closed on the server (Bluetooth still active)');
       return;
     }
 
     setSosServerStatus(payload.status);
     setSosRescuerName(payload.rescuerName);
+    setSosRescuerPosition(hasRescuerOnTheWay(payload.status) ? payload.rescuer : null);
   }
 
   // ─── SOS photo ────────────────────────────────────────────────────────────
@@ -686,7 +726,7 @@ export function AppStateProvider({ children }: { children: ReactNode }) {
       persistSos();
       reportSendSuccess(mode, position);
       applyServerStatus(
-        parseStatusPayload(data) ?? { status: 'active', rescuerName: null },
+        parseStatusPayload(data) ?? { status: 'active', rescuerName: null, rescuer: null },
         generation,
       );
       startStatusPolling(generation);
@@ -726,7 +766,7 @@ export function AppStateProvider({ children }: { children: ReactNode }) {
       if (response.status === 409) {
         // Resolved or cancelled on the server; it never reopens.
         const payload = parseStatusPayload(await readJson(response));
-        applyServerStatus(payload ?? { status: 'cancelled', rescuerName: null }, generation);
+        applyServerStatus(payload ?? { status: 'cancelled', rescuerName: null, rescuer: null }, generation);
         return;
       }
       if (response.status === 403 || response.status === 404) {
@@ -813,6 +853,7 @@ export function AppStateProvider({ children }: { children: ReactNode }) {
     lastStatusAtRef.current = 0;
     setSosServerStatus(null);
     setSosRescuerName(null);
+    setSosRescuerPosition(null);
     clearSosPhoto();
     setDisasterType(type as DisasterType);
     sosTypeRef.current = type;
@@ -934,6 +975,7 @@ export function AppStateProvider({ children }: { children: ReactNode }) {
     void removeJson(SAVED_SOS_KEY);
     stopHeartbeat();
     clearSosPhoto();
+    setSosRescuerPosition(null);
     setDisasterType(null);
     setBluetoothOn(false);
 
@@ -955,6 +997,7 @@ export function AppStateProvider({ children }: { children: ReactNode }) {
     clearSosCredentials();
     setSosServerStatus(null);
     setSosRescuerName(null);
+    setSosRescuerPosition(null);
 
     const localStop = stopLocalBeacon();
     // A POST still in flight is cleaned up by its generation check.
@@ -967,13 +1010,14 @@ export function AppStateProvider({ children }: { children: ReactNode }) {
     if (sosServerStatus !== 'resolved' && sosServerStatus !== 'cancelled') return;
     setSosServerStatus(null);
     setSosRescuerName(null);
+    setSosRescuerPosition(null);
   }
 
   return (
     <AppStateContext.Provider
       value={{
         sosActive, disasterType, bluetoothOn, gpsLocked, gpsStatus, coords, log,
-        sosServerStatus, sosRescuerName, sosPhotoStatus, sosPhotoUri,
+        sosServerStatus, sosRescuerName, sosRescuerPosition, sosPhotoStatus, sosPhotoUri,
         startBeacon, stopBeacon, attachSosPhoto, dismissSosStatus,
       }}
     >

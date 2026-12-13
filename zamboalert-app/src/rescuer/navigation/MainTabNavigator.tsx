@@ -65,6 +65,7 @@ import { useRescuerLogOutbox } from "../services/useRescuerLogOutbox";
 import { sameSosCitizen } from "../../services/sosBeacon";
 import { storeKeyFor } from "../services/logOutbox";
 import { loadJson, saveJson } from "../../services/localStore";
+import DeviceWarningBanner from "../../components/DeviceWarningBanner";
 import {
   useRescuerAssignment,
   useRescuerGps,
@@ -801,6 +802,8 @@ export function MainTabNavigator() {
           </TouchableOpacity>
         </View>
       </View>
+
+      <DeviceWarningBanner style={{ paddingHorizontal: 16, paddingTop: 8 }} />
 
       {rescuerEmergency && (
         <View style={styles.emergencyBanner}>

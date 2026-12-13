@@ -1,6 +1,7 @@
 import { useState, useRef, useEffect, useCallback } from 'react';
 import { AppState, Platform } from 'react-native';
 import * as Location from 'expo-location';
+import { onPermissionsChanged } from '../../services/devicePermissions';
 import {
   GpsMode,
   GpsPosition,
@@ -194,8 +195,11 @@ export function useRescuerGps(enabled: boolean, onPermissionDenied?: () => void,
           const permission = await Location.getForegroundPermissionsAsync();
           return { granted: permission.status === 'granted', canAskAgain: permission.canAskAgain };
         },
+        // Never shows the system prompt: the first-run setup and the warning
+        // banner ask. A rescuer who skipped is not asked again here; a later
+        // grant is picked up by the retry timer or the change notice below.
         requestPermission: async () => ({
-          granted: (await Location.requestForegroundPermissionsAsync()).status === 'granted',
+          granted: (await Location.getForegroundPermissionsAsync()).status === 'granted',
         }),
         servicesEnabled: () => Location.hasServicesEnabledAsync(),
         lastKnown: async () => {
@@ -234,10 +238,12 @@ export function useRescuerGps(enabled: boolean, onPermissionDenied?: () => void,
     const appStateSub = AppState.addEventListener('change', (state) => {
       if (state === 'active') void watch.start();
     });
+    const stopPermissionSub = onPermissionsChanged(() => void watch.start());
 
     return () => {
       clearInterval(timer);
       appStateSub.remove();
+      stopPermissionSub();
       watch.stop();
       if (watchRef.current === watch) watchRef.current = null;
     };

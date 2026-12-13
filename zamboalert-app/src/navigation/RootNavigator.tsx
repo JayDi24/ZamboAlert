@@ -1,4 +1,4 @@
-import React from 'react';
+import React, { useEffect, useState } from 'react';
 import { View, Text, StyleSheet, ActivityIndicator } from 'react-native';
 import { NavigationContainer } from '@react-navigation/native';
 import { createBottomTabNavigator } from '@react-navigation/bottom-tabs';
@@ -10,12 +10,19 @@ import { colors } from '../theme/colors';
 import { scaleFont } from '../theme/fontScale';
 import { useAuth } from '../context/AuthContext';
 import { useFontScale, useScaledTypography } from '../context/FontScaleContext';
+import { useAppState } from '../context/AppStateContext';
+import {
+  hasResumableSos,
+  loadPermissionsOnboarded,
+  savePermissionsOnboarded,
+} from '../services/permissionOnboarding';
 
 import WelcomeScreen  from '../screens/auth/WelcomeScreen';
 import LoginScreen    from '../screens/auth/LoginScreen';
 import SignUpScreen   from '../screens/auth/SignUpScreen';
 import TermsScreen    from '../screens/auth/TermsScreen';
 import RescuerVerificationScreen from '../screens/auth/RescuerVerificationScreen';
+import PermissionsOnboardingScreen from '../screens/shared/PermissionsOnboardingScreen';
 
 import SOSScreen      from '../screens/Citizen/SOSScreen';
 import StatusScreen   from '../screens/Citizen/StatusScreen';
@@ -100,15 +107,79 @@ function AuthStack() {
   );
 }
 
+/**
+ * Whether the signed-in user must first go through the Bluetooth + Location
+ * setup (once per install). A citizen whose SOS is on, or is about to be
+ * resumed from the phone, goes straight to the tabs: the setup never stands in
+ * front of an SOS.
+ */
+function usePermissionOnboardingGate(userId: string | null, role: string | null) {
+  const { sosActive } = useAppState();
+  // null while the saved flag is read.
+  const [onboarded, setOnboarded] = useState<boolean | null>(null);
+  // Citizen (user id) that skips the setup this session because of an SOS.
+  const [sosBypassFor, setSosBypassFor] = useState<string | null>(null);
+  // Citizen whose saved SOS was already looked for.
+  const [sosCheckedFor, setSosCheckedFor] = useState<string | null>(null);
+
+  useEffect(() => {
+    let alive = true;
+    void loadPermissionsOnboarded().then((done) => {
+      // A finish while loading wins.
+      if (alive) setOnboarded((prev) => prev || done);
+    });
+    return () => {
+      alive = false;
+    };
+  }, []);
+
+  const isCitizen = Boolean(userId) && role !== 'rescuer';
+
+  useEffect(() => {
+    if (!userId || !isCitizen || onboarded !== false) return;
+    let alive = true;
+    void hasResumableSos(userId)
+      .catch(() => false)
+      .then((resumable) => {
+        if (!alive) return;
+        if (resumable) setSosBypassFor(userId);
+        setSosCheckedFor(userId);
+      });
+    return () => {
+      alive = false;
+    };
+  }, [userId, isCitizen, onboarded]);
+
+  // An SOS that comes on keeps the tabs for the rest of this session.
+  useEffect(() => {
+    if (sosActive && userId && isCitizen) setSosBypassFor(userId);
+  }, [sosActive, userId, isCitizen]);
+
+  const finish = () => {
+    setOnboarded(true);
+    void savePermissionsOnboarded();
+  };
+
+  if (!userId || onboarded === true) return { state: 'tabs' as const, finish };
+  if (isCitizen && (sosActive || sosBypassFor === userId)) return { state: 'tabs' as const, finish };
+  if (onboarded === null || (isCitizen && sosCheckedFor !== userId)) return { state: 'loading' as const, finish };
+  return { state: 'onboarding' as const, finish };
+}
+
 export default function RootNavigator() {
   const { user, restoring } = useAuth();
-  // Don't flash the Welcome screen while the saved login is still being read.
-  if (restoring) {
+  const gate = usePermissionOnboardingGate(user?.id ?? null, user?.role ?? null);
+  // Don't flash the Welcome screen while the saved login (or the setup flag)
+  // is still being read.
+  if (restoring || (user && gate.state === 'loading')) {
     return (
       <View style={styles.restoring}>
         <ActivityIndicator color={colors.primary} size="large" />
       </View>
     );
+  }
+  if (user && gate.state === 'onboarding') {
+    return <PermissionsOnboardingScreen onDone={gate.finish} />;
   }
   return (
     <ToastProvider>

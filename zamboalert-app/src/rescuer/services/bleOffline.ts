@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
-import { PermissionsAndroid, Platform } from 'react-native';
+import { AppState, PermissionsAndroid, Platform } from 'react-native';
+import { onPermissionsChanged } from '../../services/devicePermissions';
 import type { PodTelemetry } from './telemetry';
 import {
   POD_GATT_CHAR_UUID,
@@ -11,6 +12,7 @@ import {
 import { parseSosBeaconPayload } from '../../services/sosBeacon';
 import { mergePodVictims } from './podVictims';
 import { addRssiSample, rssiTrend, smoothRssi, type RssiSample, type SignalTrend } from './signalTrend';
+import { bleManagerAvailable, getBleManager } from '../../services/bleManager';
 
 export type BleOfflineStatus =
   | 'unavailable'
@@ -62,43 +64,25 @@ interface HeardVictim {
   samples: RssiSample[];
 }
 
-let BleManagerClass: any = null;
-try {
-  // eslint-disable-next-line @typescript-eslint/no-var-requires
-  BleManagerClass = require('react-native-ble-plx')?.BleManager ?? null;
-} catch {
-  BleManagerClass = null;
-}
-
-// One manager for the app's lifetime. ble-plx returns a shared instance from
-// `new BleManager()` and clears it only after destroy() resolves, so a screen
-// that unmounts and mounts again could get the instance being destroyed and
-// wait forever for Bluetooth state. Never destroying it avoids that.
-let sharedManager: any = null;
-function getBleManager(): any {
-  if (!sharedManager && BleManagerClass) sharedManager = new BleManagerClass();
-  return sharedManager;
-}
-
-async function requestBleScanPermissions(): Promise<boolean> {
+/**
+ * Whether the scan may run. Only checks, never shows the system prompt: the
+ * first-run setup and the warning banner ask, so a rescuer who skipped
+ * Bluetooth is not asked again when the main screen opens.
+ */
+async function hasBleScanPermissions(): Promise<boolean> {
   if (Platform.OS !== 'android') return true;
-
-  if (Number(Platform.Version) >= 31) {
-    const result = await PermissionsAndroid.requestMultiple([
-      PermissionsAndroid.PERMISSIONS.BLUETOOTH_SCAN,
-      PermissionsAndroid.PERMISSIONS.BLUETOOTH_CONNECT,
-      PermissionsAndroid.PERMISSIONS.ACCESS_FINE_LOCATION,
-    ]);
-    return (
-      result[PermissionsAndroid.PERMISSIONS.BLUETOOTH_SCAN] === PermissionsAndroid.RESULTS.GRANTED &&
-      result[PermissionsAndroid.PERMISSIONS.BLUETOOTH_CONNECT] === PermissionsAndroid.RESULTS.GRANTED
-    );
+  try {
+    if (Number(Platform.Version) >= 31) {
+      const [scan, connect] = await Promise.all([
+        PermissionsAndroid.check(PermissionsAndroid.PERMISSIONS.BLUETOOTH_SCAN),
+        PermissionsAndroid.check(PermissionsAndroid.PERMISSIONS.BLUETOOTH_CONNECT),
+      ]);
+      return scan && connect;
+    }
+    return await PermissionsAndroid.check(PermissionsAndroid.PERMISSIONS.ACCESS_FINE_LOCATION);
+  } catch {
+    return false;
   }
-
-  const fine = await PermissionsAndroid.request(
-    PermissionsAndroid.PERMISSIONS.ACCESS_FINE_LOCATION,
-  );
-  return fine === PermissionsAndroid.RESULTS.GRANTED;
 }
 
 function hasServiceUuid(device: any, targetUuid: string): boolean {
@@ -115,7 +99,7 @@ function hasServiceUuid(device: any, targetUuid: string): boolean {
  */
 export function useRescuerBleOffline(enabled: boolean) {
   const [bleStatus, setBleStatus] = useState<BleOfflineStatus>(
-    BleManagerClass && Platform.OS !== 'web' ? 'scanning' : 'unavailable',
+    bleManagerAvailable && Platform.OS !== 'web' ? 'scanning' : 'unavailable',
   );
   const [connectedPodName, setConnectedPodName] = useState<string | null>(null);
   const [blePods, setBlePods] = useState<PodTelemetry[]>([]);
@@ -128,7 +112,7 @@ export function useRescuerBleOffline(enabled: boolean) {
   const victimMapRef = useRef<Map<string, HeardVictim>>(new Map());
 
   useEffect(() => {
-    if (!enabled || !BleManagerClass || Platform.OS === 'web') {
+    if (!enabled || !bleManagerAvailable || Platform.OS === 'web') {
       setBleStatus('unavailable');
       return;
     }
@@ -382,15 +366,19 @@ export function useRescuerBleOffline(enabled: boolean) {
       }
     }, 3000);
 
-    (async () => {
-      setBleDetail('asking Bluetooth permission');
-      const granted = await requestBleScanPermissions();
-      if (!active) return;
+    // Runs again when a permission is granted later (banner, phone settings).
+    let began = false;
+    const begin = async () => {
+      if (began || !active) return;
+      setBleDetail('checking Bluetooth permission');
+      const granted = await hasBleScanPermissions();
+      if (!active || began) return;
       if (!granted) {
         setBleDetail('Bluetooth permission denied');
         setBleStatus('denied');
         return;
       }
+      began = true;
 
       setBleDetail('waiting for Bluetooth state');
       stateSub = manager.onStateChange((state: string) => {
@@ -404,10 +392,17 @@ export function useRescuerBleOffline(enabled: boolean) {
           setBleStatus(state === 'Unauthorized' ? 'denied' : 'off');
         }
       }, true);
-    })();
+    };
+    void begin();
+    const stopPermissionSub = onPermissionsChanged(() => void begin());
+    const appStateSub = AppState.addEventListener('change', (state) => {
+      if (state === 'active') void begin();
+    });
 
     return () => {
       active = false;
+      stopPermissionSub();
+      appStateSub.remove();
       clearInterval(pruneTimer);
       if (victimPublishTimer) clearTimeout(victimPublishTimer);
       if (scanRetryTimer) clearTimeout(scanRetryTimer);

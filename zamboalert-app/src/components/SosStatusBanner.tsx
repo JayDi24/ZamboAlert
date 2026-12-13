@@ -20,6 +20,10 @@ type SosStatusBannerProps = {
    * of the banner (e.g. a second tab) so a change is announced once.
    */
   announce?: boolean;
+  /** Replaces the detail line (e.g. the rescuer's progress and distance). */
+  detailOverride?: string;
+  /** When given, shows a "See map" button (rescuer on the way). */
+  onShowMap?: () => void;
 };
 
 type BannerContent = {
@@ -80,11 +84,12 @@ function bannerContent(status: SosServerStatus, rescuerName: string | null): Ban
 }
 
 export default function SosStatusBanner({
-  status, rescuerName, onDismiss, announce = true,
+  status, rescuerName, onDismiss, announce = true, detailOverride, onShowMap,
 }: SosStatusBannerProps) {
   const { scale } = useFontScale();
   const styles = React.useMemo(() => createStyles(scale), [scale]);
-  const content = status ? bannerContent(status, rescuerName) : null;
+  const base = status ? bannerContent(status, rescuerName) : null;
+  const content = base && detailOverride ? { ...base, detail: detailOverride } : base;
   const announcement = content ? `${content.title}. ${content.detail}` : '';
 
   // iOS has no live regions; announce explicitly. Android uses
@@ -117,6 +122,17 @@ export default function SosStatusBanner({
           style={({ pressed }) => [styles.dismiss, pressed && styles.dismissPressed]}
         >
           <Text style={styles.dismissText}>Dismiss</Text>
+        </Pressable>
+      )}
+      {onShowMap && status !== 'resolved' && (
+        <Pressable
+          onPress={onShowMap}
+          accessibilityRole="button"
+          accessibilityLabel="See the rescuer on the map"
+          hitSlop={12}
+          style={({ pressed }) => [styles.dismiss, pressed && styles.dismissPressed]}
+        >
+          <Text style={styles.dismissText}>See map</Text>
         </Pressable>
       )}
     </View>
