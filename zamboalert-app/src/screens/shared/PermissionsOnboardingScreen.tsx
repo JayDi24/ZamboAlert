@@ -1,10 +1,11 @@
 // src/screens/shared/PermissionsOnboardingScreen.tsx
 //
-// First-run setup after login (citizen and rescuer): Bluetooth, then
-// Location. Each step asks for the permission and turns the radio on; it can
-// be skipped after a warning. Shown once per install (see RootNavigator).
+// First-run setup after login (citizen and rescuer): one page for Bluetooth
+// and Location. One button asks for both permissions, then turns each radio
+// on; it can be skipped after a warning. Shown once per install (see
+// RootNavigator).
 import React, { useEffect, useMemo, useRef, useState } from 'react';
-import { Alert, BackHandler, Pressable, ScrollView, StyleSheet, Text, View } from 'react-native';
+import { Alert, Pressable, ScrollView, StyleSheet, Text, View } from 'react-native';
 import { Ionicons } from '@expo/vector-icons';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { colors } from '../../theme/colors';
@@ -13,7 +14,14 @@ import { scaleFont, scaleTypography } from '../../theme/fontScale';
 import { useFontScale } from '../../context/FontScaleContext';
 import { useAuth } from '../../context/AuthContext';
 import { PrimaryButton } from '../../components/Button';
-import { setupStepAction, type AppRole, type WarningKind } from '../../services/permissionRules';
+import {
+  setupAction,
+  type AdapterState,
+  type AppRole,
+  type PermissionState,
+  type ServicesState,
+  type WarningKind,
+} from '../../services/permissionRules';
 import {
   openAppSettings,
   requestBluetoothPermission,
@@ -25,78 +33,51 @@ import {
   type RequestResult,
 } from '../../services/devicePermissions';
 
-type StepCopy = {
-  icon: keyof typeof Ionicons.glyphMap;
-  title: string;
+type PageCopy = {
   body: string;
   points: [string, string];
-  configureLabel: string;
-  turnOnLabel: string;
-  readyLabel: string;
-  skipTitle: string;
-  skipMessage: string;
+  /** Per kind: what the user loses by skipping it. */
+  skip: Record<WarningKind, string>;
+  laterHint: string;
 };
 
-const SKIP_BLUETOOTH_TITLE = 'Continue without Bluetooth?';
-const SKIP_LOCATION_TITLE = 'Continue without location?';
-
-const COPY: Record<AppRole, Record<WarningKind, StepCopy>> = {
+const COPY: Record<AppRole, PageCopy> = {
   citizen: {
-    bluetooth: {
-      icon: 'bluetooth',
-      title: 'Bluetooth',
-      body: 'ZamboAlert uses Bluetooth to send your SOS to nearby rescue pods and rescuers.',
-      points: ['Works with no mobile signal or internet', 'Sends only your name and the emergency type'],
-      configureLabel: 'Configure Bluetooth permission',
-      turnOnLabel: 'Turn on Bluetooth',
-      readyLabel: 'Bluetooth is ready',
-      skipTitle: SKIP_BLUETOOTH_TITLE,
-      skipMessage:
-        'Without Bluetooth, your SOS cannot reach rescue pods when there is no mobile signal. You can turn it on later from the warning on the SOS screen.',
+    body: 'ZamboAlert uses Bluetooth to send your SOS to nearby rescue pods, and your location so rescuers can find you fast.',
+    points: ['Works with no mobile signal or internet', 'Sends your name, the emergency type and where you are'],
+    skip: {
+      bluetooth: 'your SOS cannot reach rescue pods when there is no mobile signal',
+      location: 'rescuers cannot see where you are',
     },
-    location: {
-      icon: 'location',
-      title: 'Location',
-      body: 'Your location lets rescuers find you fast.',
-      points: ['Sent with your SOS', "Shown on the rescuer's map"],
-      configureLabel: 'Configure location permission',
-      turnOnLabel: 'Turn on location',
-      readyLabel: 'Location is ready',
-      skipTitle: SKIP_LOCATION_TITLE,
-      skipMessage: 'Without location, rescuers cannot see where you are.',
-    },
+    laterHint: 'You can turn them on later from the warning on the SOS screen.',
   },
   rescuer: {
-    bluetooth: {
-      icon: 'bluetooth',
-      title: 'Bluetooth',
-      body: 'ZamboAlert uses Bluetooth to find SOS phones and your pod nearby.',
-      points: ['Works with no mobile signal or internet', 'Finds victims your pod cannot reach'],
-      configureLabel: 'Configure Bluetooth permission',
-      turnOnLabel: 'Turn on Bluetooth',
-      readyLabel: 'Bluetooth is ready',
-      skipTitle: SKIP_BLUETOOTH_TITLE,
-      skipMessage:
-        'Without Bluetooth, you cannot find SOS phones or your pod offline. You can turn it on later from the warning on the main screen.',
+    body: 'ZamboAlert uses Bluetooth to find SOS phones and your pod nearby, and your location to guide you to victims.',
+    points: ['Works with no mobile signal or internet', 'Officials see you on the dashboard'],
+    skip: {
+      bluetooth: 'you cannot find SOS phones or your pod offline',
+      location: 'you get no route to victims and the barangay cannot see you',
     },
-    location: {
-      icon: 'location',
-      title: 'Location',
-      body: 'Your location guides you to victims and shows the barangay where you are.',
-      points: ['Turn-by-turn route to each SOS', 'Officials see you on the dashboard'],
-      configureLabel: 'Configure location permission',
-      turnOnLabel: 'Turn on location',
-      readyLabel: 'Location is ready',
-      skipTitle: SKIP_LOCATION_TITLE,
-      skipMessage: 'Without location, you get no route to victims and the barangay cannot see you.',
-    },
+    laterHint: 'You can turn them on later from the warning on the main screen.',
   },
 };
 
-const STEPS: WarningKind[] = ['bluetooth', 'location'];
+const NAMES: Record<WarningKind, string> = { bluetooth: 'Bluetooth', location: 'location' };
+
+function isReady(permission: PermissionState, power: AdapterState | ServicesState): boolean {
+  return permission === 'granted' && power !== 'off';
+}
+
+function statusText(permission: PermissionState, power: AdapterState | ServicesState): string {
+  if (permission === 'unknown') return 'Checking…';
+  if (permission === 'blocked') return 'Not allowed';
+  if (permission === 'denied') return 'Needs permission';
+  if (power === 'off') return 'Turned off';
+  return 'Ready';
+}
 
 type Props = {
-  /** Called once the last step is finished or skipped. */
+  /** Called once the setup is finished or skipped. */
   onDone: () => void;
 };
 
@@ -106,22 +87,28 @@ export default function PermissionsOnboardingScreen({ onDone }: Props) {
   const styles = useMemo(() => createStyles(scale), [scale]);
   const { user } = useAuth();
   const role: AppRole = user?.role === 'rescuer' ? 'rescuer' : 'citizen';
+  const copy = COPY[role];
 
-  const [stepIndex, setStepIndex] = useState(0);
   const [busy, setBusy] = useState(false);
   const bluetooth = useBluetoothStatus();
   const location = useLocationStatus();
 
-  const kind = STEPS[stepIndex];
-  const copy = COPY[role][kind];
-  const isLast = stepIndex === STEPS.length - 1;
-  const action =
-    kind === 'bluetooth'
-      ? setupStepAction(bluetooth.permission, bluetooth.adapter)
-      : setupStepAction(location.permission, location.services);
+  const action = setupAction(bluetooth, location);
   const ready = action === 'ready';
+  const rows: { kind: WarningKind; ok: boolean; text: string }[] = [
+    {
+      kind: 'bluetooth',
+      ok: isReady(bluetooth.permission, bluetooth.adapter),
+      text: statusText(bluetooth.permission, bluetooth.adapter),
+    },
+    {
+      kind: 'location',
+      ok: isReady(location.permission, location.services),
+      text: statusText(location.permission, location.services),
+    },
+  ];
 
-  // Ignore results that arrive after the user moved on or left.
+  // Ignore results that arrive after the user left.
   const aliveRef = useRef(true);
   useEffect(() => {
     aliveRef.current = true;
@@ -130,47 +117,43 @@ export default function PermissionsOnboardingScreen({ onDone }: Props) {
     };
   }, []);
 
-  // Android back: from step 2 return to step 1 (step 1 keeps the default).
-  useEffect(() => {
-    const sub = BackHandler.addEventListener('hardwareBackPress', () => {
-      if (stepIndex > 0) {
-        setStepIndex(stepIndex - 1);
-        return true;
-      }
-      return false;
-    });
-    return () => sub.remove();
-  }, [stepIndex]);
-
-  function advance() {
-    if (isLast) onDone();
-    else setStepIndex(stepIndex + 1);
-  }
-
   /** The skip warning; after a refusal its first button tries again instead of going back. */
   function warn(retry: (() => void) | null) {
-    Alert.alert(copy.skipTitle, copy.skipMessage, [
+    const missing = rows.filter((row) => !row.ok).map((row) => row.kind);
+    const kinds: WarningKind[] = missing.length > 0 ? missing : ['bluetooth', 'location'];
+    const title = `Continue without ${kinds.map((k) => NAMES[k]).join(' and ')}?`;
+    const losses = kinds.map((k) => copy.skip[k]).join(', and ');
+    const message = `Without ${kinds.length > 1 ? 'them' : 'it'}, ${losses}. ${copy.laterHint}`;
+    Alert.alert(title, message, [
       retry
         ? { text: 'Try again', style: 'cancel', onPress: retry }
         : { text: 'Go back', style: 'cancel' },
-      { text: 'Skip anyway', style: 'destructive', onPress: advance },
+      { text: 'Skip anyway', style: 'destructive', onPress: onDone },
     ]);
   }
 
+  /** Asks for every permission still missing: Bluetooth first, then Location, in one tap. */
   async function configure() {
     setBusy(true);
-    let result: RequestResult;
+    let results: RequestResult[] = [];
     try {
-      result = kind === 'bluetooth' ? await requestBluetoothPermission() : await requestLocationPermission();
+      const bt: RequestResult =
+        bluetooth.permission === 'denied' ? await requestBluetoothPermission() : (bluetooth.permission as RequestResult);
+      // Before Android 12 the Bluetooth request already covers location, so this
+      // second call then returns at once without a dialog.
+      const loc: RequestResult =
+        location.permission === 'denied' ? await requestLocationPermission() : (location.permission as RequestResult);
+      results = [bt, loc];
     } finally {
       if (aliveRef.current) setBusy(false);
     }
-    if (!aliveRef.current || result === 'granted') return;
-    // Refused for good: trying again can only go through the app's settings.
-    warn(result === 'blocked' ? () => void openAppSettings() : () => void configure());
+    if (!aliveRef.current || results.every((r) => r === 'granted')) return;
+    // Only refusals for good left: trying again can only go through the app's settings.
+    const onlyBlocked = !results.includes('denied');
+    warn(onlyBlocked ? () => void openAppSettings() : () => void configure());
   }
 
-  async function turnOn() {
+  async function turnOn(kind: WarningKind) {
     setBusy(true);
     try {
       if (kind === 'bluetooth') await turnOnBluetooth();
@@ -183,7 +166,7 @@ export default function PermissionsOnboardingScreen({ onDone }: Props) {
   function handlePrimary() {
     switch (action) {
       case 'ready':
-        advance();
+        onDone();
         return;
       case 'request':
         void configure();
@@ -191,8 +174,11 @@ export default function PermissionsOnboardingScreen({ onDone }: Props) {
       case 'settings':
         void openAppSettings();
         return;
-      case 'turn-on':
-        void turnOn();
+      case 'turn-on-bluetooth':
+        void turnOn('bluetooth');
+        return;
+      case 'turn-on-location':
+        void turnOn('location');
         return;
       default:
         return;
@@ -201,12 +187,14 @@ export default function PermissionsOnboardingScreen({ onDone }: Props) {
 
   const primaryLabel =
     action === 'ready'
-      ? isLast ? 'Finish' : 'Next'
+      ? 'Finish'
       : action === 'settings'
         ? 'Open settings'
-        : action === 'turn-on'
-          ? copy.turnOnLabel
-          : copy.configureLabel;
+        : action === 'turn-on-bluetooth'
+          ? 'Turn on Bluetooth'
+          : action === 'turn-on-location'
+            ? 'Turn on location'
+            : 'Allow Bluetooth and location';
 
   return (
     <View
@@ -215,25 +203,21 @@ export default function PermissionsOnboardingScreen({ onDone }: Props) {
         { paddingTop: insets.top + 16, paddingBottom: insets.bottom + 16 },
       ]}
     >
-      <View style={styles.topRow}>
-        <Text style={styles.eyebrow}>{`Step ${stepIndex + 1} of ${STEPS.length}`}</Text>
-        <View style={styles.dots} accessible={false} importantForAccessibility="no-hide-descendants">
-          {STEPS.map((step, i) => (
-            <View key={step} style={[styles.dot, i === stepIndex && styles.dotActive]} />
-          ))}
-        </View>
-      </View>
-
       <ScrollView
         style={styles.scroll}
         contentContainerStyle={styles.center}
         showsVerticalScrollIndicator={false}
       >
-        <View style={styles.iconCircle}>
-          <Ionicons name={copy.icon} size={44} color={colors.primary} />
+        <View style={styles.iconPair} accessible={false} importantForAccessibility="no-hide-descendants">
+          <View style={styles.iconCircle}>
+            <Ionicons name="bluetooth" size={36} color={colors.primary} />
+          </View>
+          <View style={styles.iconCircle}>
+            <Ionicons name="location" size={36} color={colors.primary} />
+          </View>
         </View>
         <Text style={styles.title} accessibilityRole="header">
-          {copy.title}
+          Bluetooth and Location
         </Text>
         <Text style={styles.body}>{copy.body}</Text>
         <View style={styles.points}>
@@ -244,28 +228,41 @@ export default function PermissionsOnboardingScreen({ onDone }: Props) {
             </View>
           ))}
         </View>
+        <View style={styles.statusList} accessibilityLiveRegion="polite">
+          {rows.map((row) => (
+            <View
+              key={row.kind}
+              style={styles.statusRow}
+              accessible
+              accessibilityLabel={`${row.kind === 'bluetooth' ? 'Bluetooth' : 'Location'}: ${row.text}`}
+            >
+              <Ionicons
+                name={row.kind === 'bluetooth' ? 'bluetooth' : 'location'}
+                size={18}
+                color={colors.textSecondary}
+              />
+              <Text style={styles.statusName}>{row.kind === 'bluetooth' ? 'Bluetooth' : 'Location'}</Text>
+              <Text style={[styles.statusValue, row.ok && styles.statusValueOk]}>{row.text}</Text>
+              {row.ok && <Ionicons name="checkmark-circle" size={18} color={colors.success} />}
+            </View>
+          ))}
+        </View>
       </ScrollView>
 
       <View style={styles.bottom}>
-        {ready && (
-          <View style={styles.readyRow} accessibilityLiveRegion="polite">
-            <Ionicons name="checkmark-circle" size={18} color={colors.success} />
-            <Text style={styles.readyText}>{copy.readyLabel}</Text>
-          </View>
-        )}
         <PrimaryButton
           label={primaryLabel}
           onPress={handlePrimary}
           loading={busy || action === 'checking'}
           accessibilityLabel={
-            action === 'settings' ? `Open settings to allow ${copy.title}` : primaryLabel
+            action === 'settings' ? 'Open settings to allow Bluetooth and location' : primaryLabel
           }
         />
         {!ready && (
           <Pressable
             onPress={() => warn(null)}
             accessibilityRole="button"
-            accessibilityLabel={`Skip ${copy.title} setup`}
+            accessibilityLabel="Skip Bluetooth and location setup"
             style={({ pressed }) => [styles.skip, pressed && styles.skipPressed]}
           >
             <Text style={styles.skipText}>Skip</Text>
@@ -284,15 +281,6 @@ function createStyles(scale: number) {
       backgroundColor: colors.background,
       paddingHorizontal: 24,
     },
-    topRow: {
-      flexDirection: 'row',
-      alignItems: 'center',
-      justifyContent: 'space-between',
-    },
-    eyebrow: type.eyebrow,
-    dots: { flexDirection: 'row', alignItems: 'center', gap: 6 },
-    dot: { width: 8, height: 8, borderRadius: 4, backgroundColor: colors.border },
-    dotActive: { width: 20, backgroundColor: colors.primary },
     scroll: { flex: 1 },
     center: {
       flexGrow: 1,
@@ -301,10 +289,11 @@ function createStyles(scale: number) {
       paddingVertical: 24,
       gap: 16,
     },
+    iconPair: { flexDirection: 'row', gap: 12 },
     iconCircle: {
-      width: 96,
-      height: 96,
-      borderRadius: 48,
+      width: 80,
+      height: 80,
+      borderRadius: 40,
       backgroundColor: colors.primaryLight,
       alignItems: 'center',
       justifyContent: 'center',
@@ -328,15 +317,25 @@ function createStyles(scale: number) {
     points: { alignSelf: 'stretch', gap: 12, marginTop: 8, paddingHorizontal: 8 },
     pointRow: { flexDirection: 'row', alignItems: 'flex-start', gap: 10 },
     pointText: { ...type.body, color: colors.textPrimary, flex: 1, lineHeight: scaleFont(20, scale) },
-    bottom: { gap: 8, paddingTop: 8 },
-    readyRow: {
+    statusList: {
+      alignSelf: 'stretch',
+      marginTop: 8,
+      borderRadius: 14,
+      borderWidth: 1,
+      borderColor: colors.border,
+      backgroundColor: colors.surface,
+    },
+    statusRow: {
       flexDirection: 'row',
       alignItems: 'center',
-      justifyContent: 'center',
-      gap: 6,
-      marginBottom: 4,
+      gap: 10,
+      minHeight: 48,
+      paddingHorizontal: 14,
     },
-    readyText: { ...type.h2, color: colors.successText },
+    statusName: { ...type.body, color: colors.textPrimary, flex: 1 },
+    statusValue: { ...type.body, color: colors.textSecondary },
+    statusValueOk: { color: colors.successText },
+    bottom: { gap: 8, paddingTop: 8 },
     skip: {
       minHeight: 44,
       alignItems: 'center',

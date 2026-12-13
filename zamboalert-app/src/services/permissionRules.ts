@@ -51,21 +51,29 @@ export function summarizeResults(
 }
 
 /**
- * What the primary button of a setup step does:
- * - 'checking': state not read yet
- * - 'request': ask for the permission
- * - 'settings': permission refused for good, open the app's settings
- * - 'turn-on': permission granted but Bluetooth / Location is off
+ * What the one button of the setup page (Bluetooth and Location together) does:
+ * - 'checking': a permission not read yet
+ * - 'request': ask for every permission still missing (one tap, both dialogs)
+ * - 'settings': a permission refused for good and nothing left to ask
+ * - 'turn-on-bluetooth' / 'turn-on-location': allowed but switched off
  * - 'ready': nothing left to do (an unknown or unsupported adapter does not
  *   block the user, since there is nothing they can turn on)
  */
-export type StepAction = 'checking' | 'request' | 'settings' | 'turn-on' | 'ready';
+export type SetupAction =
+  | 'checking'
+  | 'request'
+  | 'settings'
+  | 'turn-on-bluetooth'
+  | 'turn-on-location'
+  | 'ready';
 
-export function setupStepAction(permission: PermissionState, power: AdapterState | ServicesState): StepAction {
-  if (permission === 'unknown') return 'checking';
-  if (permission === 'blocked') return 'settings';
-  if (permission === 'denied') return 'request';
-  if (power === 'off') return 'turn-on';
+export function setupAction(bluetooth: BluetoothStatus, location: LocationStatus): SetupAction {
+  const permissions = [bluetooth.permission, location.permission];
+  if (permissions.includes('unknown')) return 'checking';
+  if (permissions.includes('denied')) return 'request';
+  if (permissions.includes('blocked')) return 'settings';
+  if (bluetooth.adapter === 'off') return 'turn-on-bluetooth';
+  if (location.services === 'off') return 'turn-on-location';
   return 'ready';
 }
 

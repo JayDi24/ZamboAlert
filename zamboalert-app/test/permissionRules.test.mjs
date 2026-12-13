@@ -4,7 +4,7 @@ import assert from 'node:assert/strict';
 import {
   bluetoothPermissionNames,
   summarizeResults,
-  setupStepAction,
+  setupAction,
   deviceWarnings,
   warningCopy,
   isOnboardingDone,
@@ -55,18 +55,36 @@ test('no names is never granted', () => {
   assert.equal(summarizeResults({}, []), 'denied');
 });
 
-test('setup step action follows permission, then power', () => {
-  assert.equal(setupStepAction('unknown', 'on'), 'checking');
-  assert.equal(setupStepAction('denied', 'on'), 'request');
-  assert.equal(setupStepAction('denied', 'off'), 'request');
-  assert.equal(setupStepAction('blocked', 'off'), 'settings');
-  assert.equal(setupStepAction('granted', 'off'), 'turn-on');
-  assert.equal(setupStepAction('granted', 'on'), 'ready');
+const bt = (permission, adapter = 'on') => ({ permission, adapter });
+const loc = (permission, services = 'on') => ({ permission, services });
+
+test('one setup page: checking until both permissions are read', () => {
+  assert.equal(setupAction(bt('unknown'), loc('granted')), 'checking');
+  assert.equal(setupAction(bt('granted'), loc('unknown')), 'checking');
 });
 
-test('an unknown or unsupported adapter does not keep a step from being ready', () => {
-  assert.equal(setupStepAction('granted', 'unknown'), 'ready');
-  assert.equal(setupStepAction('granted', 'unsupported'), 'ready');
+test('one setup page: asks for both while either can still be asked', () => {
+  assert.equal(setupAction(bt('denied'), loc('granted')), 'request');
+  assert.equal(setupAction(bt('granted'), loc('denied')), 'request');
+  assert.equal(setupAction(bt('denied', 'off'), loc('denied', 'off')), 'request');
+  // One refused for good, the other still askable: ask first.
+  assert.equal(setupAction(bt('blocked'), loc('denied')), 'request');
+});
+
+test('one setup page: settings only when nothing is left to ask', () => {
+  assert.equal(setupAction(bt('blocked'), loc('granted')), 'settings');
+  assert.equal(setupAction(bt('granted', 'off'), loc('blocked')), 'settings');
+});
+
+test('one setup page: turns on Bluetooth, then Location, then ready', () => {
+  assert.equal(setupAction(bt('granted', 'off'), loc('granted', 'off')), 'turn-on-bluetooth');
+  assert.equal(setupAction(bt('granted', 'on'), loc('granted', 'off')), 'turn-on-location');
+  assert.equal(setupAction(bt('granted', 'on'), loc('granted', 'on')), 'ready');
+});
+
+test('an unknown or unsupported adapter does not keep the setup from being ready', () => {
+  assert.equal(setupAction(bt('granted', 'unknown'), loc('granted')), 'ready');
+  assert.equal(setupAction(bt('granted', 'unsupported'), loc('granted', 'unknown')), 'ready');
 });
 
 const ok = {
