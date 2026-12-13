@@ -97,7 +97,7 @@ test('PUT / DELETE / status need the right X-SOS-Key', async () => {
   assert.equal(s.status, 200);
   assert.deepEqual(s.body, {
     id, status: 'active', rescuerName: null,
-    assignedAt: null, acceptedAt: null, arrivedAt: null, resolvedAt: null, cancelledAt: null,
+    assignedAt: null, acceptedAt: null, arrivedAt: null, resolvedAt: null, cancelledAt: null, rescuer: null,
   });
 });
 

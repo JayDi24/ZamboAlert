@@ -878,11 +878,13 @@ const OPEN_SOS_STATUSES = new Set(['active', 'assigned', 'accepted', 'arrived'])
 // Same statuses as an SQL list (constant text, never user input).
 const OPEN_SOS_SQL = "('active','assigned','accepted','arrived')";
 
-// SOS row plus the name of its assigned rescuer (LEFT JOIN: null when none or
-// deleted) and when its photo was uploaded (null when none; the bytes stay in
-// citizen_sos_photos and are only read by GET /api/sos/:id/photo).
+// SOS row plus the name and live position of its assigned rescuer (LEFT JOIN:
+// null when none or deleted) and when its photo was uploaded (null when none;
+// the bytes stay in citizen_sos_photos and are only read by GET /api/sos/:id/photo).
 const SOS_WITH_RESCUER_SQL = `
   SELECT s.*, r.first_name AS rescuer_first_name, r.last_name AS rescuer_last_name,
+    r.latitude AS rescuer_lat, r.longitude AS rescuer_lng, r.location_accuracy AS rescuer_accuracy,
+    r.location_updated_at AS rescuer_location_updated_at,
     (SELECT p.created_at FROM citizen_sos_photos p WHERE p.sos_id = s.id) AS photo_at
   FROM citizen_sos s LEFT JOIN rescuers r ON r.id = s.assigned_rescuer_id`;
 
@@ -939,7 +941,29 @@ function sosRescuerName(row) {
   return name || null;
 }
 
-/** What the citizen's phone sees about its own SOS. */
+// SOS statuses during which the citizen sees the assigned rescuer's position.
+const SOS_RESCUER_VISIBLE_STATUSES = new Set(['assigned', 'accepted', 'arrived']);
+
+/**
+ * Live position of the SOS's assigned rescuer for the citizen's map: only while
+ * the SOS is assigned/accepted/arrived and the rescuer is online. Rows without
+ * the rescuer_* columns come out null.
+ */
+function sosRescuerPosition(row) {
+  if (!SOS_RESCUER_VISIBLE_STATUSES.has(row.status)) return null;
+  if (!rescuerOnline(row.rescuer_location_updated_at, Date.now())) return null;
+  const lat = row.rescuer_lat, lng = row.rescuer_lng;
+  if (typeof lat !== 'number' || !Number.isFinite(lat) || typeof lng !== 'number' || !Number.isFinite(lng)) return null;
+  const acc = row.rescuer_accuracy;
+  return {
+    lat,
+    lng,
+    accuracy: typeof acc === 'number' && Number.isFinite(acc) ? acc : null,
+    updatedAt: row.rescuer_location_updated_at,
+  };
+}
+
+/** What the citizen's phone sees about its own SOS (owner key routes only). */
 function sosStatusObject(row) {
   return {
     id: row.id,
@@ -950,6 +974,7 @@ function sosStatusObject(row) {
     arrivedAt: row.arrived_at || null,
     resolvedAt: row.resolved_at || null,
     cancelledAt: row.cancelled_at || null,
+    rescuer: sosRescuerPosition(row),
   };
 }
 
