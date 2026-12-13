@@ -159,3 +159,36 @@ test('a re-sent log that first matched several SOS never closes a namesake later
   assert.deepEqual(again.body.sos_resolved, []);
   assert.notEqual((await sosRow(b.id)).status, 'resolved');
 });
+
+test('a safe log made offline before a newer SOS does not close that SOS', async () => {
+  // Rescuer marks "Joy" safe with no internet; the citizen sends a new SOS before the log arrives.
+  const s = await openSos('Joy');
+  await new Promise(r => setTimeout(r, 20));
+  const late = await log({ victim_status: 'safe', sos_match_name: 'Joy', sos_match_type: 'flood', age_ms: 60_000 });
+  assert.equal(late.status, 201, late.text);
+  assert.deepEqual(late.body.sos_resolved, []);
+  assert.equal((await sosRow(s.id)).status, 'active');
+
+  // The same rule by recorded_at alone (older apps send no age_ms).
+  const old = new Date(Date.now() - 60_000).toISOString();
+  const viaClock = await log({ victim_status: 'safe', sos_match_name: 'Joy', sos_match_type: 'flood', recorded_at: old });
+  assert.deepEqual(viaClock.body.sos_resolved, []);
+  assert.equal((await sosRow(s.id)).status, 'active');
+
+  // Made after the SOS: closes it.
+  const now = await log({ victim_status: 'safe', sos_match_name: 'Joy', sos_match_type: 'flood', age_ms: 0 });
+  assert.deepEqual(now.body.sos_resolved, [s.id]);
+});
+
+test('age_ms wins over a wrong phone clock; a bad age_ms is ignored', async () => {
+  const s = await openSos('Kara');
+  await new Promise(r => setTimeout(r, 20));
+  // Phone clock 1 h behind, but the log was made just now.
+  const behind = new Date(Date.now() - 60 * 60_000).toISOString();
+  const r = await log({ victim_status: 'safe', sos_match_name: 'Kara', sos_match_type: 'flood', recorded_at: behind, age_ms: 0 });
+  assert.deepEqual(r.body.sos_resolved, [s.id]);
+
+  const t = await openSos('Lorna');
+  const bad = await log({ victim_status: 'safe', sos_match_name: 'Lorna', sos_match_type: 'flood', age_ms: -5 });
+  assert.deepEqual(bad.body.sos_resolved, [t.id]);
+});

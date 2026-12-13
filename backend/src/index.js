@@ -3258,7 +3258,9 @@ const RESCUER_LOG_TYPES = new Set(['casualty_count', 'victim_update']);
  * else the single open SOS (in the GET /api/sos window) whose name and type
  * match sos_match_name / sos_match_type (an SOS heard only from a pod or a
  * Bluetooth beacon). Several matches close none. Already closed or unknown:
- * nothing. Returns { resolved: [ids], sosId: id to store on the log or null }.
+ * nothing. A name match counts only an SOS sent before the log was made: a log
+ * made offline and sent later must not close the citizen's newer SOS.
+ * Returns { resolved: [ids], sosId: id to store on the log or null }.
  */
 async function resolveSosFromLog(b, resolvedBy) {
   const str = (v, max) => (typeof v === 'string' && v.trim() ? v.trim().slice(0, max) : null);
@@ -3278,11 +3280,13 @@ async function resolveSosFromLog(b, resolvedBy) {
   if (matchName) {
     const openCutoff = new Date(Date.now() - CITIZEN_SOS_LIST_MS).toISOString();
     const rows = await dbAll(
-      `SELECT id, name, disaster_type, assigned_rescuer_id FROM citizen_sos
+      `SELECT id, name, disaster_type, assigned_rescuer_id, created_at FROM citizen_sos
        WHERE status IN ${OPEN_SOS_SQL} AND last_seen_at >= ?`,
       [openCutoff]
     );
-    const hits = rows.filter(r => sameSosCitizen(matchName, matchType, r.name, r.disaster_type));
+    const madeAt = rescuerLogMadeAt(b);
+    const hits = rows.filter(r => sameSosCitizen(matchName, matchType, r.name, r.disaster_type)
+      && !(madeAt !== null && Date.parse(r.created_at) > madeAt));
     if (hits.length === 1 && await resolveOpenSos(hits[0], resolvedBy)) {
       return { resolved: [hits[0].id], sosId: hits[0].id };
     }
@@ -3371,6 +3375,20 @@ app.post('/api/logs/rescuer', requireRescuer, async (req, res) => {
  * SQLite UTC timestamp. Null (use the server time) unless it is a valid time
  * within the last 7 days and not in the future (5 min clock slack).
  */
+/**
+ * When the rescuer made this log (server ms), or null if unknown. `age_ms`
+ * (measured on the phone at send time, 0 to 7 days) does not depend on the
+ * phone clock, so it wins over `recorded_at`.
+ */
+function rescuerLogMadeAt(b) {
+  const age = Number(b.age_ms);
+  if (b.age_ms !== undefined && b.age_ms !== null && Number.isFinite(age) && age >= 0 && age <= 7 * 24 * 60 * 60_000) {
+    return Date.now() - age;
+  }
+  const at = rescuerLogTime(b.recorded_at);
+  return at === null ? null : Date.parse(`${at.replace(' ', 'T')}Z`);
+}
+
 function rescuerLogTime(value) {
   if (typeof value !== 'string') return null;
   const ms = Date.parse(value);

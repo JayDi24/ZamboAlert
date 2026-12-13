@@ -53,7 +53,12 @@ const sos = (over = {}) => ({
 });
 
 test('an SOS saved by this user within a day is resumed with its server id', () => {
-  assert.deepEqual(parseSavedSos(sos(), 'u1', NOW), sos());
+  assert.deepEqual(parseSavedSos(sos(), 'u1', NOW), { ...sos(), beaconSession: null });
+});
+
+test('a resumed SOS keeps its beacon session byte; a bad one is dropped', () => {
+  assert.equal(parseSavedSos(sos({ beaconSession: 0xa1 }), 'u1', NOW).beaconSession, 0xa1);
+  assert.equal(parseSavedSos(sos({ beaconSession: 12 }), 'u1', NOW).beaconSession, null);
 });
 
 test('an SOS saved before reaching the server resumes without an id', () => {

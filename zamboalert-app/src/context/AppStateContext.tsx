@@ -19,10 +19,15 @@ import {
   SOS_COMPANY_ID,
   beaconNameForUser,
   describeSosBeacon,
+  isBeaconSession,
+  newBeaconSession,
+  parseSosBeaconPayload,
   sosBeaconPayloads,
 } from '../services/sosBeacon';
 
 const SOS_SERVICE_UUID = 'fef10001-7b82-4b93-b2c2-0f81ea3300a1';
+// The beacon session byte of the last SOS this phone sent, so the next differs.
+const LAST_BEACON_SESSION_KEY = 'zamboalert_last_beacon_session';
 // The server hides an SOS from the live map 10 min after its last heartbeat;
 // re-send well inside that.
 const SOS_HEARTBEAT_MS = 60_000;
@@ -203,6 +208,8 @@ export function AppStateProvider({ children }: { children: ReactNode }) {
   // Kept on the phone while the SOS is on, so an app restart resumes it.
   const sosTypeRef           = useRef<string | null>(null);
   const sosStartedAtRef      = useRef(0);
+  // Beacon session byte of this SOS: rescuers tell a new SOS from this one by it.
+  const beaconSessionRef     = useRef<number | null>(null);
   const userIdRef            = useRef<string | null>(user?.id ?? null);
   userIdRef.current = user?.id ?? null;
   const sessionTokenRef     = useRef<string | null>(session?.token ?? null);
@@ -397,6 +404,7 @@ export function AppStateProvider({ children }: { children: ReactNode }) {
       startedAt: sosStartedAtRef.current,
       sosId: sosIdRef.current,
       ownerKey: sosOwnerKeyRef.current,
+      beaconSession: beaconSessionRef.current,
     };
     void saveJson(SAVED_SOS_KEY, saved);
   }
@@ -870,10 +878,22 @@ export function AppStateProvider({ children }: { children: ReactNode }) {
       sosIdRef.current = resume.sosId;
       sosOwnerKeyRef.current = resume.ownerKey;
       sosStartedAtRef.current = resume.startedAt;
+      beaconSessionRef.current = resume.beaconSession ?? null;
       addLog('sos', `SOS resumed after the app restarted — ${type.toUpperCase()} emergency`);
     } else {
       sosStartedAtRef.current = Date.now();
+      beaconSessionRef.current = null;
       addLog('sos', `SOS started — ${type.toUpperCase()} emergency`);
+    }
+    if (beaconSessionRef.current === null) {
+      // A new SOS gets a session byte unlike the last one this phone sent.
+      const startGeneration = sosGenerationRef.current;
+      const last = await loadJson<unknown>(LAST_BEACON_SESSION_KEY).catch(() => null);
+      // Stopped (or started again) while reading: that call owns the SOS now.
+      if (sosGenerationRef.current !== startGeneration) return;
+      const session = newBeaconSession(isBeaconSession(last) ? last : null);
+      beaconSessionRef.current = session;
+      void saveJson(LAST_BEACON_SESSION_KEY, session);
     }
     persistSos();
 
@@ -934,7 +954,7 @@ export function AppStateProvider({ children }: { children: ReactNode }) {
       // and why. If a payload does not fit, fall back to a smaller one.
       const name = beaconNameForUser(user);
       let sentPayload: number[] | null = null;
-      for (const payload of sosBeaconPayloads(name, type)) {
+      for (const payload of sosBeaconPayloads(name, type, beaconSessionRef.current)) {
         if (sosGenerationRef.current !== generation) return;
         try {
           await withTimeout(
@@ -962,7 +982,7 @@ export function AppStateProvider({ children }: { children: ReactNode }) {
         return;
       }
       setBluetoothOn(true);
-      const shownName = sentPayload.length > 1 ? String.fromCharCode(...sentPayload.slice(1)) : '';
+      const shownName = parseSosBeaconPayload([0xff, 0xff, ...sentPayload])?.name ?? '';
       const label = describeSosBeacon(shownName, sentPayload.length > 0 ? type : null);
       addLog('sos', `BLE beacon broadcasting${label ? ` (${label})` : ''} — offline mesh active`);
     } catch (error) {

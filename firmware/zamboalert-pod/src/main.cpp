@@ -214,6 +214,8 @@ void onScanComplete(BLEScanResults) {
 // ZamboAlert SOS payload in a citizen beacon's manufacturer data:
 //   [0xFF 0xFF]  company ID (0xFFFF, "no company"), little-endian
 //   [meta]       high nibble = payload version (1), low nibble = ZA_DISASTER_*
+//   [session]    optional, 0x80-0xFF: which SOS press (read by rescuer phones);
+//                skipped below like any byte that is not a letter or digit
 //   [name...]    account name, up to 8 ASCII letters/digits
 // Beacons without it (older app, or a payload the phone could not fit) still
 // count as victims; they just have no name or disaster type.

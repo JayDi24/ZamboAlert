@@ -46,6 +46,9 @@ import {
   clearSosStatus,
   findSosStatus,
   isSosResolved,
+  markKey,
+  marksEndedByBeacon,
+  type BeaconWatch,
   parseResolved,
   parseStatusMarks,
   pruneMarks,
@@ -61,7 +64,7 @@ import {
 import { useRescuerBleOffline } from "../services/bleOffline";
 import { useMyPod } from "../services/useMyPod";
 import { connectedPodId, hardwarePods, mergePodReports, myPodLink, podVictimAnchor } from "../services/podOwnership";
-import { sosSignal } from "../services/sosSignal";
+import { silentSosWarning, sosSignal } from "../services/sosSignal";
 import { podStoppedHearing, recordPodHearing, type PodHearing } from "../services/podHearing";
 import { useRescuerLogOutbox } from "../services/useRescuerLogOutbox";
 import { sameSosCitizen } from "../../services/sosBeacon";
@@ -489,6 +492,9 @@ export function MainTabNavigator() {
       id: sos.id,
       // Not heard lately; cleared when a pod or this phone hears them.
       silent: !signal.live,
+      // Silent while this rescuer is online: the citizen may have cancelled
+      // with no internet. Cleared with `silent`.
+      silentWarning: silentSosWarning(signal),
       // The server SOS id; kept when pod or Bluetooth reports merge into it.
       serverSosId: sos.id,
       createdAt: sos.createdAt,
@@ -520,6 +526,8 @@ export function MainTabNavigator() {
     label: `${v.name || "Citizen"} (${v.disasterType ? v.disasterType.toUpperCase() : "EMERGENCY"})`,
     matchName: v.name,
     matchType: v.disasterType,
+    // Which SOS press this is: tells a new SOS from one marked safe.
+    beaconSession: v.session,
     distance: null,
     bearing: null,
     floor: null,
@@ -553,8 +561,10 @@ export function MainTabNavigator() {
     if (!same.hasLocation && pod.hasLocation) {
       Object.assign(same, { lat: pod.lat, lng: pod.lng, hasLocation: true, hasGpsFix: pod.hasGpsFix });
     }
-    same.lastPing = `${same.lastPing} · ${pod.lastPing}`;
+    // A pod hears them now: its word replaces "no signal".
+    same.lastPing = same.silent ? pod.lastPing : `${same.lastPing} · ${pod.lastPing}`;
     same.silent = false;
+    same.silentWarning = null;
   }
   for (const direct of bleDirectSosVictims) {
     const same = findSameCitizen(direct);
@@ -571,8 +581,10 @@ export function MainTabNavigator() {
       signalStrength: direct.signalStrength,
       signalSource: direct.signalSource,
       signalTrend: direct.signalTrend,
+      beaconSession: direct.beaconSession,
       silent: false,
-      lastPing: `${same.lastPing} · ${direct.lastPing}`,
+      silentWarning: null,
+      lastPing: same.silent ? direct.lastPing : `${same.lastPing} · ${direct.lastPing}`,
     });
   }
 
@@ -580,8 +592,26 @@ export function MainTabNavigator() {
   // SOS this rescuer closed are hidden (Map, Radar, banner, count, Pods); a
   // status they set replaces the default "SOS".
   const marksNow = Date.now();
+  // A citizen marked safe who sends a new SOS with no internet is only a
+  // Bluetooth beacon with the same name: a new beacon session (or, heard only
+  // through a pod, a beacon that was gone and is back) ends the "safe" mark
+  // and the new SOS shows.
+  const beaconHeardRef = useRef(new Map<string, BeaconWatch>());
+  const appRunStartRef = useRef(Date.now());
+  const endedMarks = marksEndedByBeacon(
+    resolvedSos, mergedSosVictims, beaconHeardRef.current, appRunStartRef.current, marksNow,
+  );
+  const endedMarkKeys = endedMarks.map(markKey).join("\n");
+  const activeResolvedSos = endedMarks.length
+    ? resolvedSos.filter((m) => !endedMarks.includes(m))
+    : resolvedSos;
+  useEffect(() => {
+    if (!endedMarkKeys) return;
+    const ended = new Set(endedMarkKeys.split("\n"));
+    setResolvedSos((prev) => prev.filter((m) => !ended.has(markKey(m))));
+  }, [endedMarkKeys, setResolvedSos]);
   const liveSosVictims: any[] = mergedSosVictims
-    .filter((v) => !isSosResolved(v, resolvedSos, marksNow))
+    .filter((v) => !isSosResolved(v, activeResolvedSos, marksNow))
     .map((v) => {
       const status = findSosStatus(v, sosStatusMarks, marksNow);
       return status ? { ...v, situation: status, statusSetByRescuer: true } : v;
@@ -590,12 +620,27 @@ export function MainTabNavigator() {
     (sos) =>
       !isSosResolved(
         { id: sos.id, serverSosId: sos.id, matchName: sos.name, matchType: sos.disasterType, createdAt: sos.createdAt },
-        resolvedSos,
+        activeResolvedSos,
         marksNow,
       ),
   );
 
   const allMapVictims = [...liveVictims, ...liveSosVictims];
+
+  // A server SOS a pod or this phone hears now is live, whatever the server says.
+  const mergedFor = (sosId: string) => mergedSosVictims.find((v) => v.serverSosId === sosId);
+  const shownSignal = (sos: CitizenSosReport) => {
+    const signal = signalFor(sos);
+    const merged = mergedFor(sos.id);
+    return !signal.live && merged && !merged.silent
+      ? { live: true, text: merged.lastPing, mayHaveCancelled: false }
+      : signal;
+  };
+  // The dispatched SOS has gone silent: it may have been cancelled offline.
+  const assignmentWarning =
+    assignment && assignment.targetType === "alert" && assignment.status !== "arrived"
+      ? mergedFor(String(assignment.targetId))?.silentWarning ?? null
+      : null;
 
   // Pods tab: re-read the registered pod each time the tab opens.
   const refreshMyPod = myPod.refresh;
@@ -848,7 +893,11 @@ export function MainTabNavigator() {
           <View style={[styles.row, { flexShrink: 1 }]}>
             <AlertTriangle size={14} color="#ffffff" style={{ marginRight: 6 }} />
             <Mono style={styles.criticalAlertText}>
-              {liveSosVictims[0].silent ? "SOS (NO SIGNAL)" : "LIVE SOS"} — {liveSosVictims[0].label}
+              {liveSosVictims[0].silentWarning
+                ? "SOS (NO SIGNAL · MAY BE CANCELLED)"
+                : liveSosVictims[0].silent
+                ? "SOS (NO SIGNAL)"
+                : "LIVE SOS"} — {liveSosVictims[0].label}
               {liveSosVictims[0].hasGpsFix
                 ? ""
                 : liveSosVictims[0].hasLocation
@@ -944,9 +993,10 @@ export function MainTabNavigator() {
             connectedPodId={bleConnectedPodId}
             onRegisterPod={myPod.register}
             onRemovePod={myPod.remove}
-            citizenSosList={visibleCitizenSosList.map((sos) => ({ ...sos, signal: signalFor(sos) }))}
+            citizenSosList={visibleCitizenSosList.map((sos) => ({ ...sos, signal: shownSignal(sos) }))}
             onSelectSos={handleSelectVictim}
             assignment={assignment}
+            assignmentWarning={assignmentWarning}
             assignmentPendingAction={assignmentPendingAction}
             assignmentQueuedAction={assignmentQueuedAction}
             onAssignmentAction={runAssignmentAction}

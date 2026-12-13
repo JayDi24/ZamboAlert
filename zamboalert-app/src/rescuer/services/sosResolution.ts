@@ -5,7 +5,7 @@
 // load this file.
 import { isNavigableVictim } from './navigation';
 import type { RescuerLogPayload } from './rescuerLogs';
-import { sameSosCitizen } from '../../services/sosBeacon';
+import { isBeaconSession, sameSosCitizen } from '../../services/sosBeacon';
 
 /** A closed SOS stays hidden this long (unless a newer server SOS comes). */
 export const SOS_RESOLVED_TTL_MS = 6 * 60 * 60 * 1000;
@@ -27,6 +27,8 @@ export interface SosRef {
   matchType?: string | null;
   /** Server SOS only: when the citizen sent it (ISO). */
   createdAt?: string | null;
+  /** Beacon session byte, when this phone heard the citizen's beacon itself. */
+  beaconSession?: number | null;
 }
 
 /** An SOS the rescuer marked safe. */
@@ -37,6 +39,8 @@ export interface ResolvedSos {
   matchType: string | null;
   /** When it was marked (ms). */
   at: number;
+  /** Beacon session byte of the SOS marked, when this phone heard it. */
+  beaconSession?: number;
 }
 
 /** A status the rescuer set on an SOS (anything but safe). */
@@ -54,6 +58,7 @@ export function markFor(sos: SosRef, now: number): ResolvedSos {
     matchName: str(sos.matchName),
     matchType: str(sos.matchType),
     at: now,
+    ...(isBeaconSession(sos.beaconSession) ? { beaconSession: sos.beaconSession } : {}),
   };
 }
 
@@ -78,6 +83,75 @@ const fresh = (mark: ResolvedSos, now: number, ttl: number) => now - mark.at < t
 /** True while this SOS was marked safe less than 6 h ago. */
 export function isSosResolved(sos: SosRef, resolved: ResolvedSos[], now: number): boolean {
   return resolved.some((m) => fresh(m, now, SOS_RESOLVED_TTL_MS) && markMatches(m, sos));
+}
+
+/** A beacon gone this long and then heard again is a new SOS. */
+export const BEACON_GAP_MS = 30_000;
+
+/** Identifies one "safe" mark. */
+export function markKey(mark: ResolvedSos): string {
+  return `${mark.entryId}|${mark.at}`;
+}
+
+/** What this app run knows about the beacon of one "safe" mark. */
+export interface BeaconWatch {
+  /** When the beacon was last heard (ms). */
+  at: number;
+  /** Its session byte, once this phone heard the beacon itself; null before. */
+  session: number | null;
+}
+
+/**
+ * The "safe" marks a new SOS sent with no internet has ended. Such an SOS is
+ * only a Bluetooth beacon (heard by a pod or this phone, no server id), with
+ * the same name as the citizen marked safe, so the mark would hide it.
+ *
+ * The beacon carries a session byte, new for each SOS press. When this phone
+ * hears the beacon itself and the mark's session is known (the mark was made
+ * from this phone's own reading, or this run heard it since):
+ * - another session is a new SOS: the mark ends at once, even if the citizen
+ *   cancelled and pressed SOS again within seconds;
+ * - the same session is the SOS marked safe: it stays hidden, however long it
+ *   was out of range (rescuer walked away, app in the background).
+ *
+ * Otherwise (heard only through a pod, which does not pass the session on, or
+ * from a citizen app too old to send one): the citizen's phone stops its beacon
+ * once it learns the SOS was closed, so a beacon gone for BEACON_GAP_MS and
+ * then heard again is a new SOS. A mark not heard yet counts from when it was
+ * made, or from `since` (when this app run started) if later: before then
+ * nobody was listening.
+ *
+ * `watch` (mark key to BeaconWatch) is updated in place for the beacons heard
+ * now, not for marks that end, so calling twice gives the same answer.
+ */
+export function marksEndedByBeacon(
+  resolved: ResolvedSos[],
+  heard: SosRef[],
+  watch: Map<string, BeaconWatch>,
+  since: number,
+  now: number,
+): ResolvedSos[] {
+  const beaconOnly = heard.filter((sos) => !str(sos.serverSosId));
+  const ended: ResolvedSos[] = [];
+  for (const mark of resolved) {
+    if (!fresh(mark, now, SOS_RESOLVED_TTL_MS)) continue;
+    const matching = beaconOnly.filter((sos) => markMatches(mark, sos));
+    if (!matching.length) continue;
+    const key = markKey(mark);
+    const seen = watch.get(key);
+    const sessions = matching.map((sos) => sos.beaconSession).filter(isBeaconSession);
+    const known = mark.beaconSession ?? seen?.session ?? null;
+    if (known !== null && sessions.length) {
+      if (sessions.some((session) => session !== known)) ended.push(mark);
+      else watch.set(key, { at: now, session: known });
+      continue;
+    }
+    const prev = seen?.at ?? Math.max(mark.at, since);
+    // An ended mark keeps its old time, so a second look gives the same answer.
+    if (now - prev >= BEACON_GAP_MS) ended.push(mark);
+    else watch.set(key, { at: now, session: known ?? sessions[0] ?? null });
+  }
+  return ended;
 }
 
 /** The newest status the rescuer set on this SOS, or null. */
@@ -148,6 +222,7 @@ function parseMark(raw: unknown): ResolvedSos | null {
     matchName: str(m.matchName),
     matchType: str(m.matchType),
     at: m.at,
+    ...(isBeaconSession(m.beaconSession) ? { beaconSession: m.beaconSession } : {}),
   };
 }
 

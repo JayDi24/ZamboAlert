@@ -2,6 +2,8 @@
 // silently end it. No React Native imports, so it can be tested with plain
 // `node --test`.
 
+import { isBeaconSession } from './sosBeacon';
+
 export const SAVED_SOS_KEY = 'zamboalert_active_sos';
 /** An SOS older than this is not resumed (the person had a day to stop it). */
 export const SAVED_SOS_MAX_AGE_MS = 24 * 60 * 60 * 1000;
@@ -17,6 +19,8 @@ export interface SavedSos {
   /** Server SOS id and owner key, once the SOS reached the server. */
   sosId: string | null;
   ownerKey: string | null;
+  /** Session byte of the Bluetooth beacon, so a resumed SOS keeps it. */
+  beaconSession?: number | null;
 }
 
 /** The saved SOS if it belongs to this user and may be resumed, otherwise null. */
@@ -40,5 +44,6 @@ export function parseSavedSos(raw: unknown, userId: string | null | undefined, n
     startedAt: s.startedAt,
     sosId: sosId && ownerKey ? sosId : null,
     ownerKey: sosId && ownerKey ? ownerKey : null,
+    beaconSession: isBeaconSession(s.beaconSession) ? s.beaconSession : null,
   };
 }

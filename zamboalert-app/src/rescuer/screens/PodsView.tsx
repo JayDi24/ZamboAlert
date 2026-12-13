@@ -45,6 +45,8 @@ interface PodsViewProps {
   citizenSosList?: Array<CitizenSosReport & { signal?: SosSignal }>;
   onSelectSos?: (id: string) => void;
   assignment?: Assignment | null;
+  /** The dispatched SOS has gone silent (it may have been cancelled offline), or null. */
+  assignmentWarning?: string | null;
   assignmentPendingAction?: AssignmentAction | null;
   /** Accept/Arrived saved while offline, not yet on the server. */
   assignmentQueuedAction?: AssignmentAction | null;
@@ -78,12 +80,14 @@ function relativeTime(iso: string | null | undefined): string | null {
 
 function AssignmentCard({
   assignment,
+  warning,
   pendingAction,
   queuedAction,
   onAction,
   onShowRoute,
 }: {
   assignment: Assignment;
+  warning: string | null;
   pendingAction: AssignmentAction | null;
   queuedAction: AssignmentAction | null;
   onAction?: (action: AssignmentAction) => void;
@@ -139,6 +143,11 @@ function AssignmentCard({
       <Text style={styles.assignmentTitle}>{assignment.targetName}</Text>
       <Mono style={styles.assignmentDetail}>{detail}</Mono>
       <Mono style={styles.assignmentDetail}>{coordsLine}</Mono>
+      {warning && (
+        <Mono style={[styles.assignmentDetail, { color: '#b45309' }]} accessibilityRole="alert">
+          {warning}
+        </Mono>
+      )}
 
       {onShowRoute &&
         (assignment.status === 'assigned' || assignment.status === 'accepted') &&
@@ -459,6 +468,7 @@ export function PodsView({
   citizenSosList = [],
   onSelectSos,
   assignment = null,
+  assignmentWarning = null,
   assignmentPendingAction = null,
   assignmentQueuedAction = null,
   onAssignmentAction,
@@ -486,6 +496,7 @@ export function PodsView({
       {assignment && (
         <AssignmentCard
           assignment={assignment}
+          warning={assignmentWarning}
           pendingAction={assignmentPendingAction}
           queuedAction={assignmentQueuedAction}
           onAction={onAssignmentAction}

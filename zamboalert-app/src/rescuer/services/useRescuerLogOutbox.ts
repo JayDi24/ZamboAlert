@@ -9,7 +9,7 @@ import {
   removeFromOutbox,
   storeKeyFor,
 } from './logOutbox';
-import { postRescuerLog, RescuerLogPayload } from './rescuerLogs';
+import { logAge, postRescuerLog, RescuerLogPayload } from './rescuerLogs';
 
 const OUTBOX_KEY_PREFIX = 'zamboalert_rescuer_outbox';
 const OUTBOX_RETRY_MS = 30_000;
@@ -65,6 +65,7 @@ export function useRescuerLogOutbox(
             ...entry.payload,
             client_id: entry.clientId,
             recorded_at: entry.recordedAt,
+            ...logAge(entry.recordedAt),
           });
           const next = afterSend(outcome);
           if (next.remove) {

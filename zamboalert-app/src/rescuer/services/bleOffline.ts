@@ -33,6 +33,8 @@ export interface DirectBleVictim {
   name: string | null;
   /** SOS button the citizen pressed, from the beacon payload; null if unknown. */
   disasterType: string | null;
+  /** Which SOS press the beacon is (0x80-0xFF); null from an older citizen app. */
+  session: number | null;
 }
 
 const VICTIM_STALE_MS = 15_000;
@@ -61,6 +63,7 @@ interface HeardVictim {
   lastSeenAt: number;
   name: string | null;
   disasterType: string | null;
+  session: number | null;
   samples: RssiSample[];
 }
 
@@ -164,6 +167,7 @@ export function useRescuerBleOffline(enabled: boolean) {
           lastSeenAt: v.lastSeenAt,
           name: v.name,
           disasterType: v.disasterType,
+          session: v.session,
         });
       }
       setDirectVictims(list);
@@ -329,6 +333,7 @@ export function useRescuerBleOffline(enabled: boolean) {
                 lastSeenAt: now,
                 name: info?.name || device.localName || device.name || prev?.name || null,
                 disasterType: info?.disasterType ?? prev?.disasterType ?? null,
+                session: info ? info.session : prev?.session ?? null,
                 samples: addRssiSample(prev?.samples ?? [], rssi, now),
               });
               schedulePublishVictims();

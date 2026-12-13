@@ -15,11 +15,22 @@ export interface RescuerLogPayload {
   client_id?: string;
   /** When the log was made (ISO), for logs that reach the server later. */
   recorded_at?: string;
+  /**
+   * How long ago (ms) the log was made, measured on this phone at send time.
+   * Unlike recorded_at it does not depend on the phone clock being right.
+   */
+  age_ms?: number;
   /** victim_update about a server SOS: its citizen_sos id. Status 'safe' closes it. */
   sos_id?: string;
   /** victim_update about a pod or Bluetooth SOS with no server id: the citizen's name and SOS type. */
   sos_match_name?: string;
   sos_match_type?: string;
+}
+
+/** `age_ms` for a log made at `recordedAt` (ISO), or nothing if that time is unreadable. */
+export function logAge(recordedAt: string | null | undefined, now = Date.now()): { age_ms?: number } {
+  const at = Date.parse(recordedAt ?? '');
+  return Number.isFinite(at) ? { age_ms: Math.max(0, Math.round(now - at)) } : {};
 }
 
 /**
