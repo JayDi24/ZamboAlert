@@ -8,6 +8,10 @@
     "userInterfaceStyle": "light",
     "android": {
       "package": "com.zamboalert.citizen",
+      "adaptiveIcon": {
+        "foregroundImage": "./src/assets/adaptive-icon.png",
+        "backgroundColor": "#FFFFFF"
+      },
       "permissions": [
         "android.permission.BLUETOOTH",
         "android.permission.BLUETOOTH_ADMIN",
@@ -19,12 +23,6 @@
         "android.permission.CAMERA"
       ]
     },
-    "extra": {
-      "eas": {
-        "projectId": "d24273e9-1a55-4211-9fb7-0a539ff29e95"
-      }
-    },
-    "owner": "jeypii",
     "plugins": [
       "expo-font",
       [
@@ -45,6 +43,12 @@
       "expo-status-bar",
       "expo-build-properties",
       "expo-secure-store"
-    ]
+    ],
+    "extra": {
+      "eas": {
+        "projectId": "08cc884c-8a5c-42bd-b1fd-5169032c1875"
+      }
+    },
+    "owner": "xoshii"
   }
 }

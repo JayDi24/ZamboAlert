@@ -1,6 +1,5 @@
 import React, { useState, useEffect, useRef, useCallback } from 'react';
-import { View, Text, StyleSheet, Dimensions, Image, Animated, Easing, ScrollView, Pressable } from 'react-native';
-import type { HostInstance } from 'react-native';
+import { View, Text, StyleSheet, Image, Animated, Easing, ScrollView, Pressable } from 'react-native';
 import { SafeAreaView } from 'react-native-safe-area-context';
 import { Ionicons } from '@expo/vector-icons';
 import { StatusBar } from 'expo-status-bar';
@@ -8,16 +7,9 @@ import { colors } from '../../theme/colors';
 import { typography } from '../../theme/typography';
 import { loadTermsAccepted } from '../../services/termsConsent';
 
-const { width: SCREEN_WIDTH, height: SCREEN_HEIGHT } = Dimensions.get('window');
+const INTRO_LOGO_SIZE = 170;
 
 export default function WelcomeScreen({ navigation }: any) {
-  const [targetLayout, setTargetLayout] = useState<{ x: number, y: number, width: number, height: number } | null>(null);
-  const [layoutMeasured, setLayoutMeasured] = useState(false);
-  const [animationStarted, setAnimationStarted] = useState(false);
-  const [animationDone, setAnimationDone] = useState(false);
-
-  const logoWrapRef = useRef<HostInstance>(null);
-
   // Whether this phone already agreed to the Terms. Read on mount and on each
   // return to this screen; a press while it is still loading waits for it.
   const termsCheck = useRef<Promise<boolean> | null>(null);
@@ -43,151 +35,76 @@ export default function WelcomeScreen({ navigation }: any) {
     else navigation.navigate('Terms', { next });
   }, [navigation]);
 
-  // Animated values for the transition
-  const translateX = useRef(new Animated.Value(0)).current;
-  const translateY = useRef(new Animated.Value(0)).current;
-  const scale = useRef(new Animated.Value(1)).current;
+  // Intro: the logo fades in on a white screen, a shine sweeps across it,
+  // then the intro fades away to show this page. The logo does not move.
+  const [introDone, setIntroDone] = useState(false);
+  const introOpacity = useRef(new Animated.Value(1)).current;
+  const logoOpacity = useRef(new Animated.Value(0)).current;
+  const logoScale = useRef(new Animated.Value(0.94)).current;
+  const shineX = useRef(new Animated.Value(0)).current;
   const contentOpacity = useRef(new Animated.Value(0)).current;
-  const bottomTranslateY = useRef(new Animated.Value(150)).current; // starts slightly below
 
-  // Animated value for pulsing the logo
-  const pulseAnim = useRef(new Animated.Value(1)).current;
-
-  // Pulse animation during loading
   useEffect(() => {
-    let pulse: Animated.CompositeAnimation | null = null;
-    if (!animationStarted) {
-      pulse = Animated.loop(
-        Animated.sequence([
-          Animated.timing(pulseAnim, {
-            toValue: 1.06,
-            duration: 650,
-            easing: Easing.inOut(Easing.ease),
-            useNativeDriver: true,
-          }),
-          Animated.timing(pulseAnim, {
-            toValue: 1.0,
-            duration: 650,
-            easing: Easing.inOut(Easing.ease),
-            useNativeDriver: true,
-          }),
-        ])
-      );
-      pulse.start();
-    } else {
-      pulseAnim.setValue(1);
-    }
-    return () => {
-      if (pulse) pulse.stop();
-    };
-  }, [animationStarted]);
-
-  // Handle measurement of the target logo position
-  const handleLogoLayout = () => {
-    if (targetLayout) return;
-    
-    // Slight delay to ensure React Native has completed layout rendering
-    setTimeout(() => {
-      if (logoWrapRef.current) {
-        logoWrapRef.current.measureInWindow((x, y, width, height) => {
-          if (width > 0 && height > 0) {
-            setTargetLayout({ x, y, width, height });
-          }
-        });
-      }
-    }, 100);
-  };
-
-  // Trigger the transition once targetLayout is measured
-  useEffect(() => {
-    if (!targetLayout || animationStarted) return;
-
-    // Calculate center coordinates
-    const centerX = SCREEN_WIDTH / 2;
-    const centerY = SCREEN_HEIGHT / 2;
-
-    // Center of the final logo position
-    const finalCenterX = targetLayout.x + targetLayout.width / 2;
-    const finalCenterY = targetLayout.y + targetLayout.height / 2;
-
-    // Translation needed to put the logo in the center of the screen
-    const startX = centerX - finalCenterX;
-    const startY = centerY - finalCenterY;
-
-    // Set initial values
-    translateX.setValue(startX);
-    translateY.setValue(startY);
-    scale.setValue(1.5); // logo size in loading is 1.5x (120px)
-
-    // Mark as measured, switching from temp loading logo to animated final logo
-    setLayoutMeasured(true);
-
-    // Keep the loading screen state for 1.2 seconds, then transition
-    const timer = setTimeout(() => {
-      setAnimationStarted(true);
-
+    const intro = Animated.sequence([
       Animated.parallel([
-        Animated.timing(translateX, {
-          toValue: 0,
-          duration: 1000,
-          easing: Easing.out(Easing.back(0.8)),
+        Animated.timing(logoOpacity, {
+          toValue: 1,
+          duration: 400,
+          easing: Easing.out(Easing.cubic),
           useNativeDriver: true,
         }),
-        Animated.timing(translateY, {
-          toValue: 0,
-          duration: 1000,
-          easing: Easing.out(Easing.back(0.8)),
+        Animated.timing(logoScale, {
+          toValue: 1,
+          duration: 400,
+          easing: Easing.out(Easing.cubic),
           useNativeDriver: true,
         }),
-        Animated.timing(scale, {
-          toValue: 1.0,
-          duration: 1000,
-          easing: Easing.out(Easing.back(0.8)),
+      ]),
+      Animated.timing(shineX, {
+        toValue: 1,
+        duration: 900,
+        easing: Easing.inOut(Easing.quad),
+        useNativeDriver: true,
+      }),
+      Animated.delay(250),
+      Animated.parallel([
+        Animated.timing(introOpacity, {
+          toValue: 0,
+          duration: 450,
+          easing: Easing.out(Easing.quad),
           useNativeDriver: true,
         }),
         Animated.timing(contentOpacity, {
           toValue: 1,
-          duration: 1000,
+          duration: 450,
           useNativeDriver: true,
         }),
-        Animated.timing(bottomTranslateY, {
-          toValue: 0,
-          duration: 1000,
-          easing: Easing.out(Easing.cubic),
-          useNativeDriver: true,
-        }),
-      ]).start(() => {
-        setAnimationDone(true);
-      });
-    }, 1200);
+      ]),
+    ]);
+    intro.start(({ finished }) => {
+      if (finished) setIntroDone(true);
+    });
+    return () => intro.stop();
+  }, []);
 
-    return () => clearTimeout(timer);
-  }, [targetLayout]);
-
-  const overlayOpacity = contentOpacity.interpolate({
+  // The shine band travels from left of the logo to right of it.
+  const shineTranslate = shineX.interpolate({
     inputRange: [0, 1],
-    outputRange: [1, 0],
+    outputRange: [-INTRO_LOGO_SIZE, INTRO_LOGO_SIZE * 1.4],
   });
 
   return (
     <View style={styles.container}>
       <SafeAreaView style={styles.safe}>
-        <StatusBar style={animationDone ? 'dark' : 'light'} />
-        
-        <ScrollView 
+        <StatusBar style="dark" />
+
+        <ScrollView
           contentContainerStyle={styles.scrollContainer}
           showsVerticalScrollIndicator={false}
         >
           <Animated.View style={[styles.mainContent, { opacity: contentOpacity }]}>
-            {/* Target logo container */}
-            <View 
-              ref={logoWrapRef} 
-              onLayout={handleLogoLayout} 
-              style={[styles.logoWrap, { opacity: animationDone ? 1 : 0 }]} 
-            >
-              {animationDone && (
-                <Image source={require('../../assets/zamboalert.png')} style={styles.logoImage} />
-              )}
+            <View style={styles.logoWrap}>
+              <Image source={require('../../assets/zamboalert.png')} style={styles.logoImage} />
             </View>
 
             {/* Google-style Text Presentation */}
@@ -221,15 +138,7 @@ export default function WelcomeScreen({ navigation }: any) {
         </ScrollView>
 
         {/* Sticky bottom Google-style action buttons */}
-        <Animated.View 
-          style={[
-            styles.bottomContainer, 
-            { 
-              opacity: contentOpacity,
-              transform: [{ translateY: bottomTranslateY }]
-            }
-          ]}
-        >
+        <Animated.View style={[styles.bottomContainer, { opacity: contentOpacity }]}>
           <View style={styles.buttonStack}>
             <GooglePrimaryButton label="Sign in" onPress={() => openAuth('Login')} />
             <GoogleSecondaryButton label="Create an account" onPress={() => openAuth('SignUp')} />
@@ -240,52 +149,26 @@ export default function WelcomeScreen({ navigation }: any) {
         </Animated.View>
       </SafeAreaView>
 
-      {/* Red splash overlay that fades out during intro transition */}
-      {layoutMeasured && !animationDone && (
-        <Animated.View
-          pointerEvents="none"
-          style={[
-            StyleSheet.absoluteFill,
-            {
-              backgroundColor: colors.primary,
-              opacity: overlayOpacity,
-              zIndex: 5,
-            },
-          ]}
-        />
-      )}
-
-      {/* Animated moving logo overlaid during transition */}
-      {layoutMeasured && !animationDone && targetLayout && (
-        <Animated.View
-          style={[
-            styles.logoWrap,
-            {
-              position: 'absolute',
-              left: targetLayout.x,
-              top: targetLayout.y,
-              width: targetLayout.width,
-              height: targetLayout.height,
-              transform: [
-                { translateX },
-                { translateY },
-                { scale: animationStarted ? scale : pulseAnim },
-              ],
-              zIndex: 10,
-            },
-          ]}
-        >
-          <Image source={require('../../assets/zamboalert.png')} style={styles.logoImage} />
-        </Animated.View>
-      )}
-
-      {/* Temporary centered logo displayed before layout measurement */}
-      {!layoutMeasured && (
-        <View style={styles.loadingContainer}>
-          <Animated.View style={{ transform: [{ scale: pulseAnim }] }}>
-            <Image source={require('../../assets/zamboalert.png')} style={styles.loadingLogo} />
+      {/* Intro: centered logo with a shine, blocks taps until it fades out */}
+      {!introDone && (
+        <Animated.View style={[styles.introContainer, { opacity: introOpacity }]}>
+          <Animated.View
+            style={[
+              styles.introLogoClip,
+              { opacity: logoOpacity, transform: [{ scale: logoScale }] },
+            ]}
+          >
+            <Image source={require('../../assets/zamboalert.png')} style={styles.introLogo} />
+            <Animated.View
+              pointerEvents="none"
+              style={[styles.shine, { transform: [{ translateX: shineTranslate }, { rotate: '20deg' }] }]}
+            >
+              <View style={[styles.shineBand, { opacity: 0.25 }]} />
+              <View style={[styles.shineBand, { opacity: 0.6 }]} />
+              <View style={[styles.shineBand, { opacity: 0.25 }]} />
+            </Animated.View>
           </Animated.View>
-        </View>
+        </Animated.View>
       )}
     </View>
   );
@@ -495,16 +378,36 @@ const styles = StyleSheet.create({
     textAlign: 'center',
     lineHeight: 16,
   },
-  loadingContainer: {
+  introContainer: {
     ...StyleSheet.absoluteFill,
-    backgroundColor: colors.primary,
+    backgroundColor: '#FFFFFF', // same white as the native launch screen
     alignItems: 'center',
     justifyContent: 'center',
     zIndex: 100,
   },
-  loadingLogo: {
-    width: 120,
-    height: 120,
+  introLogoClip: {
+    width: INTRO_LOGO_SIZE,
+    height: INTRO_LOGO_SIZE,
+    overflow: 'hidden',
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  introLogo: {
+    width: INTRO_LOGO_SIZE,
+    height: INTRO_LOGO_SIZE,
     resizeMode: 'contain',
+  },
+  // White band on a white screen: seen only where it crosses the logo.
+  shine: {
+    position: 'absolute',
+    top: -INTRO_LOGO_SIZE * 0.5,
+    left: 0,
+    height: INTRO_LOGO_SIZE * 2,
+    flexDirection: 'row',
+  },
+  shineBand: {
+    width: 14,
+    height: '100%',
+    backgroundColor: '#FFFFFF',
   },
 });
