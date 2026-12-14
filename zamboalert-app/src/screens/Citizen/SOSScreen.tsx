@@ -19,6 +19,7 @@ import { helpStage, stageSummary } from '../../services/helpProgress';
 import DeviceWarningBanner from '../../components/DeviceWarningBanner';
 import { useAppState, SosPhotoStatus } from '../../context/AppStateContext';
 import { prepareSosPhoto } from '../../services/sosPhotoResize';
+import type { SosPhoto } from '../../services/sosPhotoUpload';
 import { gpsStatusLabel } from '../../services/phoneLocation';
 import { DISASTERS as DISASTER_STYLES } from '../../theme/disasters';
 
@@ -88,8 +89,13 @@ export default function SOSScreen({ navigation }: any) {
     ? 'SOS beacon broadcasting over Bluetooth'
     : 'Tap your emergency to send SOS instantly';
 
-  /** Opens the camera; null when permission is denied, cancelled or it fails. */
-  async function capturePhotoProof() {
+  /**
+   * Opens the camera. null when permission is denied or the citizen cancels.
+   * When the camera or the resize fails, returns a photo with no image data
+   * (and the local uri if one was taken), so the screen says it was not sent.
+   */
+  async function capturePhotoProof(): Promise<SosPhoto | null> {
+    let takenUri = '';
     try {
       const { status } = await ImagePicker.requestCameraPermissionsAsync();
       if (status !== 'granted') return null;
@@ -102,11 +108,12 @@ export default function SOSScreen({ navigation }: any) {
 
       const asset = result.canceled ? null : result.assets?.[0];
       if (!asset?.uri) return null;
+      takenUri = asset.uri;
       // Shrink before upload so it stays under the backend's 3 MB limit.
       return await prepareSosPhoto(asset.uri, asset.width, asset.height);
     } catch (error) {
       console.warn('Camera or photo resize failed; SOS stays sent without a photo', error);
-      return null;
+      return { uri: takenUri, base64: '', mimeType: 'image/jpeg' };
     }
   }
 
@@ -234,10 +241,11 @@ export default function SOSScreen({ navigation }: any) {
           </Pressable>
         </Modal>
 
-        {sosPhotoUri && sosActive && (
+        {sosActive && (sosPhotoUri || sosPhotoStatus === 'failed') && (
           <Card style={styles.proofCard}>
             <Text style={[styles.eyebrow, { marginBottom: 8 }]}>Photo proof</Text>
-            <Image source={{ uri: sosPhotoUri }} style={styles.proofImage} />
+            {/* No preview when the camera failed before a photo was taken. */}
+            {sosPhotoUri ? <Image source={{ uri: sosPhotoUri }} style={styles.proofImage} /> : null}
             {PHOTO_STATUS_TEXT[sosPhotoStatus] ? (
               <Text
                 style={[

@@ -592,9 +592,10 @@ export function AppStateProvider({ children }: { children: ReactNode }) {
     sosPhotoSentToRef.current = null;
     photoInFlightRef.current = null;
     photoFailedRef.current = false;
-    setSosPhotoUri(photo.uri);
+    // An empty uri means the camera failed before a photo was taken.
+    setSosPhotoUri(photo.uri || null);
     if (!photo.base64) {
-      failSosPhoto(generation, 'no image data');
+      failSosPhoto(generation, 'the camera or photo resize failed');
       return;
     }
     void uploadSosPhoto(generation);
