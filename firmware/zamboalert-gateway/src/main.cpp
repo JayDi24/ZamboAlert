@@ -198,12 +198,16 @@ struct HttpLockGuard {
     ~HttpLockGuard() { if (httpLock) xSemaphoreGive(httpLock); }
 };
 
+// Longest telemetry JSON (buildJson) incl. its terminator; the worst case
+// (every field at its longest, relayerId, victim GPS) is about 470 bytes.
+#define ZA_JSON_MAX 576
+
 // One waiting post per pod: a newer packet from the same pod replaces it.
 struct PendingPost {
     bool used;
     uint32_t nodeId;
     unsigned long heardAt; // millis() when the radio received it
-    char json[448];
+    char json[ZA_JSON_MAX];
 };
 PendingPost pendingPosts[PENDING_POD_SLOTS];
 
@@ -492,7 +496,7 @@ void sendOnePendingPost() {
     int slot = -1;
     uint32_t nodeId = 0;
     unsigned long heardAt = 0;
-    char body[480];
+    char body[ZA_JSON_MAX + 32]; // + ,"ageMs":N
     String serverUrl;
     {
         HttpLockGuard lock;
@@ -826,24 +830,40 @@ bool hasRelayer(const MeshPacket& pkt) {
     return pkt.relayerId != ZA_RELAYER_NONE && pkt.relayerId != ZA_RELAYER_UNKNOWN;
 }
 
+bool hasVictimGps(const MeshPacket& pkt) {
+    return pkt.victimLat_e6 != 0 || pkt.victimLng_e6 != 0;
+}
+
 // Builds the JSON body shared by both HTTP and MQTT forwarding.
+// victimLat/victimLng/victimAccuracy/hdop are null unless a v3 packet carried
+// them (v1/v2 packets decode with those fields 0).
 void buildJson(const MeshPacket& pkt, int rssi, float snr, char* out, size_t outLen) {
     char victimId[9];
     sanitizeVictimId(pkt.victimId, victimId, sizeof(victimId));
+
+    char victimLat[16] = "null", victimLng[16] = "null", victimAcc[8] = "null", hdop[8] = "null";
+    if (hasVictimGps(pkt)) {
+        snprintf(victimLat, sizeof(victimLat), "%.6f", pkt.victimLat_e6 / 1e6);
+        snprintf(victimLng, sizeof(victimLng), "%.6f", pkt.victimLng_e6 / 1e6);
+        if (pkt.victimAccM) snprintf(victimAcc, sizeof(victimAcc), "%u", pkt.victimAccM);
+    }
+    if (pkt.hdop10) snprintf(hdop, sizeof(hdop), "%.1f", pkt.hdop10 / 10.0);
 
     snprintf(out, outLen,
         "{\"gatewayId\":\"%s\",\"gatewayLat\":%.6f,\"gatewayLng\":%.6f,"
         "\"nodeId\":\"%08X\",\"seq\":%u,\"msgType\":%u,"
         "\"fix\":%s,\"lat\":%.6f,\"lng\":%.6f,\"sats\":%u,"
         "\"bleVictims\":%u,\"nearestRssi\":%d,\"nearestVictimId\":\"%s\",\"victimStatus\":%u,"
-        "\"hopCount\":%u,\"uptime\":%u,\"loraRssi\":%d,\"loraSnr\":%.1f,\"disasterType\":%u}",
+        "\"hopCount\":%u,\"uptime\":%u,\"loraRssi\":%d,\"loraSnr\":%.1f,\"disasterType\":%u,"
+        "\"victimLat\":%s,\"victimLng\":%s,\"victimAccuracy\":%s,\"hdop\":%s}",
         gatewayId.c_str(), GATEWAY_LAT, GATEWAY_LNG,
         pkt.nodeId, pkt.seq, pkt.msgType,
         pkt.gpsFix ? "true" : "false",
         pkt.gpsFix ? pkt.lat_e6 / 1e6 : 0.0,
         pkt.gpsFix ? pkt.lng_e6 / 1e6 : 0.0,
         pkt.sats, pkt.bleVictims, pkt.nearestRssi, victimId, pkt.victimStatus,
-        pkt.hopCount, pkt.uptimeSec, rssi, snr, pkt.disasterType);
+        pkt.hopCount, pkt.uptimeSec, rssi, snr, pkt.disasterType,
+        victimLat, victimLng, victimAcc, hdop);
 
     // relayerId only when a pod actually reported relaying it: left out for the
     // origin's own transmission and for 37-byte packets from old firmware.
@@ -860,9 +880,7 @@ void processPacket(const uint8_t* data, int len, int rssi, float snr) {
     if (!decodePacket(data, len, pkt)) {
         Serial.print("[LoRa RX] Invalid packet: len=");
         Serial.print(len);
-        Serial.print(" (expected ");
-        Serial.print((int)sizeof(MeshPacket));
-        Serial.print("), magic=0x");
+        Serial.print(" (expected 37, 41 or 51), magic=0x");
         Serial.print(len > 0 ? data[0] : 0, HEX);
         Serial.println(" - check sync word or RF saturation (move devices further apart)");
         return;
@@ -887,10 +905,20 @@ void processPacket(const uint8_t* data, int len, int rssi, float snr) {
     Serial.print("Type: "); Serial.println(pkt.msgType == ZA_MSG_SOS ? "SOS [ALERT]" : "telemetry");
     if (pkt.gpsFix) {
         Serial.print("Pos : "); Serial.print(pkt.lat_e6 / 1e6, 6);
-        Serial.print(", "); Serial.println(pkt.lng_e6 / 1e6, 6);
+        Serial.print(", "); Serial.print(pkt.lng_e6 / 1e6, 6);
+        Serial.print("  HDOP: ");
+        if (pkt.hdop10) Serial.println(pkt.hdop10 / 10.0, 1); else Serial.println("?");
     } else {
         Serial.println("Pos : no fix");
     }
+    if (hasVictimGps(pkt)) {
+        Serial.print("Victim GPS: "); Serial.print(pkt.victimLat_e6 / 1e6, 6);
+        Serial.print(", "); Serial.print(pkt.victimLng_e6 / 1e6, 6);
+        Serial.print("  accuracy: ");
+        if (pkt.victimAccM == 0) Serial.println("?");
+        else { if (pkt.victimAccM == 255) Serial.print(">="); Serial.print(pkt.victimAccM); Serial.println(" m"); }
+    }
+    Serial.print("Packet: "); Serial.print(len); Serial.println(" bytes");
     Serial.print("Victims nearby: "); Serial.print(pkt.bleVictims);
     Serial.print("  Nearest RSSI: "); Serial.println(pkt.nearestRssi);
     Serial.print("Hops left: "); Serial.print(pkt.hopCount);
@@ -902,7 +930,7 @@ void processPacket(const uint8_t* data, int len, int rssi, float snr) {
     Serial.print("  LoRa RSSI: "); Serial.print(rssi);
     Serial.print(" ["); Serial.print(rssiQuality(rssi)); Serial.println("]");
 
-    char json[448];
+    char json[ZA_JSON_MAX];
     buildJson(pkt, rssi, snr, json, sizeof(json));
 
     // Machine-readable UART forward
@@ -1055,6 +1083,10 @@ void triggerTestPacket(char ch) {
         testPkt.uptimeSec = millis() / 1000;
         testPkt.disasterType = ZA_DISASTER_UNKNOWN;
         testPkt.relayerId = ZA_RELAYER_NONE;
+        testPkt.victimLat_e6 = 0;
+        testPkt.victimLng_e6 = 0;
+        testPkt.victimAccM = 0;
+        testPkt.hdop10 = 12;
         processPacket((const uint8_t*)&testPkt, sizeof(MeshPacket), -65, 8.5);
     } else if (ch == 's' || ch == 'S') {
         Serial.println("[TEST] Generating simulated SOS to test HTTP / Dashboard...");
@@ -1075,6 +1107,11 @@ void triggerTestPacket(char ch) {
         testPkt.uptimeSec = millis() / 1000;
         testPkt.disasterType = ZA_DISASTER_FLOOD;
         testPkt.relayerId = ZA_RELAYER_NONE;
+        // Phone about 50 m north of the pod, 8 m accuracy (v3 beacon GPS).
+        testPkt.victimLat_e6 = (int32_t)(GATEWAY_LAT * 1e6) + 450;
+        testPkt.victimLng_e6 = (int32_t)(GATEWAY_LNG * 1e6);
+        testPkt.victimAccM = 8;
+        testPkt.hdop10 = 12;
         processPacket((const uint8_t*)&testPkt, sizeof(MeshPacket), -55, 9.0);
     }
 }

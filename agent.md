@@ -342,7 +342,7 @@ Build: PlatformIO, board `esp32dev`, Arduino framework. Shared wire format in id
 - Pod mesh TTL: typically 4
 - Gateway: `FORWARD_VIA_HTTP` typically 1; `FORWARD_VIA_MQTT` typically 0
 
-### 7.4 MeshPacket (41 bytes, packed)
+### 7.4 MeshPacket (51 bytes, packed)
 | Field | Meaning |
 |-------|---------|
 | `magic` | `0xAA` |
@@ -353,13 +353,22 @@ Build: PlatformIO, board `esp32dev`, Arduino framework. Shared wire format in id
 | `hopCount`, `uptimeSec` | Mesh TTL + uptime |
 | `disasterType` | SOS button on the nearest phone: 0 unknown, 1 earthquake, 2 flood, 3 landslide |
 | `relayerId` | Pod that last re-broadcast the packet: 0 = origin's own transmission; each relaying pod writes its `nodeId` |
+| `victimLat_e6`, `victimLng_e6` | GPS of the phone named in `victimId`, from its v2 beacon (both 0 = none) |
+| `victimAccM` | Its accuracy: 1-254 m, 255 = 255 m or worse, 0 = unknown |
+| `hdop10` | Pod's GPS HDOP * 10 (0 = unknown / no fix, 255 = 25.5 or worse) |
 
 `victimId` holds the nearest citizen's account name (up to 8 letters/digits) when the
-phone's beacon carries the ZamboAlert payload (manufacturer data, company `0xFFFF`:
-`[meta = version 1 << 4 | disaster][name...]`), else its BLE address suffix.
+phone's beacon carries the ZamboAlert payload (manufacturer data, company `0xFFFF`):
+v1 `[meta = 1 << 4 | disaster][session 0x80-0xFF, optional][name...]`, or v2
+`[meta = 2 << 4 | disaster][session][lat int32 LE e6][lng int32 LE e6][acc][name 0-8]`
+(v2 puts the SOS service UUID in the scan response; a well-formed payload alone counts
+as a beacon). Else `victimId` is its BLE address suffix.
 A 37-byte packet from a pod without `relayerId` still decodes (relayer unknown, so the
-dashboard falls back to inferring it); a 36-byte packet from an older pod is dropped.
-The pod's BLE frame to the rescuer app carries only the first 37 bytes (frame stays 41 bytes).
+dashboard falls back to inferring it), and a 41-byte v2 packet decodes with no victim
+GPS / HDOP; a 36-byte packet from an older pod is dropped.
+The pod's BLE frame to the rescuer app is 51 bytes: the first 37 packet bytes,
+`int16 loraRssi`, `int8 loraSnr`, `uint8 isLocal`, then `victimLat_e6`, `victimLng_e6`,
+`victimAccM`, `hdop10`.
 
 Encode/decode via raw `memcpy`. Dedup: small hash ring (`SeenFilter`), not a true Bloom filter.
 
@@ -367,14 +376,15 @@ Encode/decode via raw `memcpy`. Dedup: small hash ring (`SeenFilter`), not a tru
 | Interval | Value |
 |----------|-------|
 | Telemetry TX | ~10 s + 0–1.5 s jitter |
-| BLE scan | every 5 s, 3 s active |
-| SOS retransmit while beacon active | every 5 s |
+| BLE scan | 2 s scans, back to back (window 90/100 ms) |
+| SOS retransmit while beacon active | each phone every 3 s (packets >= 1.5 s apart) |
+| Victim grace (phone missed by a scan) | kept 6 s after last heard |
 | GPS status print | every 30 s |
 
-Victim detected: forces an SOS LoRa TX at once, then every 5 s while the beacon is in range. The pod has no buzzer or LED.
+Victim detected: forces an SOS LoRa TX at once, then every 3 s while the beacon is in range. The pod has no buzzer or LED.
 
 ### 7.6 Gateway → backend JSON
-Posted to `SERVER_URL` (must be LAN IP of backend host — **never `localhost` on ESP32**) with header `X-Gateway-Key`. Body includes `gatewayId`, gateway coords, `nodeId`, `seq`, `msgType`, GPS, BLE fields, hopCount, uptime, `loraRssi`, `loraSnr`, `relayerId` (hex, only when a pod relayed it), `disasterType` (code; the backend turns it into `"earthquake"`/`"flood"`/`"landslide"` or `null`).
+Posted to `SERVER_URL` (must be LAN IP of backend host — **never `localhost` on ESP32**) with header `X-Gateway-Key`. Body includes `gatewayId`, gateway coords, `nodeId`, `seq`, `msgType`, GPS, BLE fields, hopCount, uptime, `loraRssi`, `loraSnr`, `relayerId` (hex, only when a pod relayed it), `disasterType` (code; the backend turns it into `"earthquake"`/`"flood"`/`"landslide"` or `null`), `victimLat`/`victimLng` (SOS phone's GPS, 6 decimals, or `null`), `victimAccuracy` (metres or `null`), `hdop` (pod HDOP, 1 decimal, or `null`); these four are non-null only from a v3 packet.
 
 Also always prints `JSON:{...}` on Serial (115200) for USB debugging. Serial cmds `s`/`t` can inject simulated SOS/telemetry on gateway; pods have similar test cmds.
 
