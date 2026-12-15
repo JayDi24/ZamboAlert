@@ -73,6 +73,9 @@ function mapSosReport(report) {
     stale: report.stale === true,
     time: received.toLocaleTimeString("en-PH", { hour12: false }),
     zone: disaster,
+    // For matching a pod-relayed beacon position to this SOS (see podVictims.js).
+    disasterType: report.disasterType || null,
+    lastSeenAt: report.lastSeenAt || null,
     message: report.stale === true ? `${baseMessage} · signal lost, last seen ${formatClock(report.lastSeenAt)}` : baseMessage,
     hasPhoto: report.hasPhoto === true,
     photoAt: report.photoAt || null,

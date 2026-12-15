@@ -646,6 +646,10 @@ function ingestTelemetryPacket(rawBody) {
   // never shows an old position as fresh (and falls out of POD_TTL_MS on time).
   const receivedAtMs = Date.now() - (body.ageMs || 0);
   const receivedAt = new Date(receivedAtMs).toISOString();
+  // Optional (newer pods/gateways): the named phone's own GPS from its beacon,
+  // and the pod's GPS HDOP. A bad value is dropped, never the whole packet.
+  const victimPos = body.nearestVictimId ? optionalVictimPosition(body) : null;
+  const hdop = validNumber(body.hdop, 0, 99.9) ? body.hdop : null;
   const report = {
     nodeId, gatewayId, seq: body.seq, msgType: body.msgType, fix,
     lat: fix ? body.lat : null, lng: fix ? body.lng : null,
@@ -657,6 +661,10 @@ function ingestTelemetryPacket(rawBody) {
     // SOS button the nearest phone pressed (from its BLE beacon); null if unknown.
     disasterType: POD_DISASTER_TYPES[body.disasterType] || null,
     relayerId: body.relayerId === undefined ? null : body.relayerId.toUpperCase(),
+    hdop,
+    victimLat: victimPos ? victimPos.lat : null,
+    victimLng: victimPos ? victimPos.lng : null,
+    victimAccuracy: victimPos ? victimPos.accuracy : null,
     receivedAt,
   };
   const idx = podTelemetry.findIndex(p => p.nodeId === nodeId);
@@ -672,10 +680,24 @@ function ingestTelemetryPacket(rawBody) {
 }
 
 /**
+ * The named phone's position from a packet ({ lat, lng, accuracy }), or null
+ * when absent or invalid (out of range, or 0,0 = a beacon with no GPS fix).
+ * accuracy (metres) is null when absent or invalid.
+ */
+function optionalVictimPosition(body) {
+  const { victimLat: lat, victimLng: lng, victimAccuracy: acc } = body;
+  if (!validNumber(lat, -90, 90) || !validNumber(lng, -180, 180)) return null;
+  if (lat === 0 && lng === 0) return null;
+  return { lat, lng, accuracy: validNumber(acc, 0, 10000) ? acc : null };
+}
+
+/**
  * Every SOS phone a pod hears, built up packet by packet: each packet names one
  * phone (nearestVictimId), and the pod takes turns through all of them.
  * - bleVictims 0: the pod hears nobody now, so the list empties.
- * - a named packet adds or refreshes that name.
+ * - a named packet adds or refreshes that name, with the phone's position when
+ *   the packet carries one; without one, the last known position (and its
+ *   locatedAt) stays while the name is still within POD_VICTIM_TTL_MS.
  * - names not repeated within POD_VICTIM_TTL_MS drop out, and the list never
  *   holds more names than the pod says it hears (newest kept).
  */
@@ -683,11 +705,21 @@ function mergePodVictims(prev, report, atMs) {
   if (!report.bleVictims) return [];
   const byName = new Map(prev.map(v => [v.name, v]));
   if (report.nearestVictimId) {
+    const old = byName.get(report.nearestVictimId);
+    const oldAlive = old && atMs - Date.parse(old.lastSeenAt) <= POD_VICTIM_TTL_MS;
+    const hasPos = report.victimLat !== null && report.victimLng !== null;
+    const pos = hasPos
+      ? { lat: report.victimLat, lng: report.victimLng,
+          accuracy: report.victimAccuracy, locatedAt: report.receivedAt }
+      : oldAlive && old.locatedAt
+        ? { lat: old.lat, lng: old.lng, accuracy: old.accuracy, locatedAt: old.locatedAt }
+        : { lat: null, lng: null, accuracy: null, locatedAt: null };
     byName.set(report.nearestVictimId, {
       name: report.nearestVictimId,
       disasterType: report.disasterType,
       rssi: report.nearestRssi,
       lastSeenAt: report.receivedAt,
+      ...pos,
     });
   }
   return Array.from(byName.values())
@@ -928,8 +960,15 @@ app.get('/api/telemetry', requireReader, async (req, res) => {
     ...(gw
       ? { gatewayLat: gw.lat, gatewayLng: gw.lng, gatewayLocationSet: true }
       : { gatewayLocationSet: false }),
+    hdop: p.hdop ?? null,
     // Names the pod has not repeated lately are no longer in range.
-    victims: (p.victims || []).filter(v => now - Date.parse(v.lastSeenAt) <= POD_VICTIM_TTL_MS),
+    victims: (p.victims || [])
+      .filter(v => now - Date.parse(v.lastSeenAt) <= POD_VICTIM_TTL_MS)
+      .map(v => ({
+        ...v,
+        lat: v.lat ?? null, lng: v.lng ?? null,
+        accuracy: v.accuracy ?? null, locatedAt: v.locatedAt ?? null,
+      })),
   }));
   let virtualPods;
   try {

@@ -36,12 +36,14 @@ import {
   ROUTES_SOURCE_ID,
   RescuerMarkerLayer,
   buildRescuerUnits,
+  describeSosCaller,
   metersPerPixelAtZoom0,
   podHasSos,
   podIsCombined,
   podSosCallerLines,
   popupLineNode,
 } from "./rescuerMarkers";
+import { locatedPodVictims, mergePodVictimsWithAlerts, podVictimAccuracyGeoJSON } from "./podVictims";
 
 // Pod LoRa range rings: a static dashed boundary plus two staggered "ping"
 // rings that sweep from the pod out to the edge of its range.
@@ -694,7 +696,7 @@ function useSelectionPopup(mapRef, id, lat, lng, { className, passThrough = fals
 }
 
 export function TacticalMap({
-  alerts = [],
+  alerts: rawAlerts = [],
   rescuers = [],
   casualties = [],
   fieldReports = [],
@@ -712,6 +714,15 @@ export function TacticalMap({
   // Everything on the map (markers, range rings, gateway distances) uses the
   // steadied positions so indoor GPS wobble doesn't make pods wander.
   const pods = useSteadyPodPositions(rawPods);
+  // SOS phones that pods hear, at the GPS their beacon carries. One that is
+  // clearly a phone SOS already on the map shows only the fresher position:
+  // the SOS marker moves there when the pod's is newer (see podVictims.js).
+  const { alerts, victims: podVictims } = useMemo(
+    () => mergePodVictimsWithAlerts(rawAlerts, locatedPodVictims(pods)),
+    [rawAlerts, pods]
+  );
+  const podVictimMarkersRef = useRef(new Map()); // victim key -> { marker, el, popupContent }
+  const podVictimAccuracyRef = useRef(podVictimAccuracyGeoJSON(podVictims));
   const [is3D, setIs3D] = useState(true);
   // True when the street style could not be downloaded and the built-in
   // offline grid is shown instead (laptop backend with no internet).
@@ -990,6 +1001,32 @@ export function TacticalMap({
         source: ACCURACY_SOURCE_ID,
         paint: {
           // Radius in meters at every zoom (same expression as a full pod range ring).
+          "circle-radius": podPulseRadius(1),
+          "circle-color": ["get", "color"],
+          "circle-opacity": 0.12,
+          "circle-stroke-color": ["get", "color"],
+          "circle-stroke-width": 1,
+          "circle-stroke-opacity": 0.6,
+          "circle-pitch-alignment": "map",
+          "circle-pitch-scale": "map",
+        },
+      });
+    }
+
+    // 5b. GPS accuracy circles of SOS phones placed by a pod (data kept current by the pod victim effect)
+    if (!map.getSource("pod-victim-accuracy-src")) {
+      map.addSource("pod-victim-accuracy-src", {
+        type: "geojson",
+        data: podVictimAccuracyRef.current,
+      });
+    }
+
+    if (!map.getLayer("pod-victim-accuracy")) {
+      map.addLayer({
+        id: "pod-victim-accuracy",
+        type: "circle",
+        source: "pod-victim-accuracy-src",
+        paint: {
           "circle-radius": podPulseRadius(1),
           "circle-color": ["get", "color"],
           "circle-opacity": 0.12,
@@ -1520,7 +1557,9 @@ export function TacticalMap({
       const details = document.createElement("div");
       details.textContent = `${activeSos ? "SOS detected" : "Telemetry"} · ${pod.bleVictims} BLE victim(s)`;
       const signal = document.createElement("div");
-      signal.textContent = `LoRa RSSI ${pod.loraRssi} dBm · ${pod.sats} satellites`;
+      signal.textContent =
+        `LoRa RSSI ${pod.loraRssi} dBm · ${pod.sats} satellites` +
+        (Number.isFinite(pod.hdop) ? ` · GPS HDOP ${pod.hdop}` : "");
       const range = document.createElement("div");
       range.textContent = `LoRa range ${podRangeLabel} (${radioSummary()})`;
       range.style.color = "#64748b";
@@ -1555,6 +1594,82 @@ export function TacticalMap({
       podMarkersRef.current = [];
     };
   }, [pods]);
+
+  // SOS phones placed by a pod at their own GPS (not matched to a phone SOS
+  // above). Drawn like a phone SOS, with a "via pod" hint and an accuracy
+  // circle. Markers are updated in place so an open popup survives the 3 s
+  // telemetry refresh; the pod marker itself stays where the pod is.
+  useEffect(() => {
+    podVictimAccuracyRef.current = podVictimAccuracyGeoJSON(podVictims);
+    const map = mapRef.current;
+    if (!map) return;
+    map.getSource("pod-victim-accuracy-src")?.setData(podVictimAccuracyRef.current);
+
+    const live = new Set(podVictims.map((v) => v.key));
+    podVictimMarkersRef.current.forEach((entry, key) => {
+      if (!live.has(key)) {
+        entry.marker.remove();
+        podVictimMarkersRef.current.delete(key);
+      }
+    });
+
+    const nowMs = Date.now();
+    podVictims.forEach((v) => {
+      let entry = podVictimMarkersRef.current.get(v.key);
+      if (!entry) {
+        const el = document.createElement("div");
+        el.className = "relative flex flex-col items-center justify-center cursor-pointer";
+        el.innerHTML = `
+          <div class="relative flex items-center justify-center w-7 h-7 rounded-full border-2 text-[9px] font-bold font-mono shadow-lg bg-red-600 border-white text-white">
+            SOS
+          </div>
+          <span class="absolute top-8 flex flex-col items-center bg-slate-900/90 backdrop-blur-xs text-white text-[9px] px-2 py-0.5 rounded-md border border-slate-700 font-semibold whitespace-nowrap shadow-lg z-50">
+            <span data-pod-victim-name></span>
+            <span data-pod-victim-via class="text-[8px] font-normal text-slate-300"></span>
+          </span>
+        `;
+        const popupContent = document.createElement("div");
+        popupContent.style.cssText = "font:11px sans-serif;line-height:1.6;padding:3px";
+        const marker = new mapboxgl.Marker({ element: el, anchor: "center" })
+          .setLngLat([v.lng, v.lat])
+          .setPopup(new mapboxgl.Popup({ offset: 16, closeButton: false }).setDOMContent(popupContent))
+          .addTo(map);
+        entry = { marker, el, popupContent };
+        podVictimMarkersRef.current.set(v.key, entry);
+      }
+      const label = describeSosCaller(v.name, v.disasterType) || "SOS phone";
+      // Names come from phone beacons, so they are set as text, never as HTML.
+      entry.el.querySelector("[data-pod-victim-name]").textContent = label;
+      entry.el.querySelector("[data-pod-victim-via]").textContent = "via pod";
+      entry.el.setAttribute("aria-label", `SOS ${label}, located via pod ${v.nodeId}`);
+      entry.marker.setLngLat([v.lng, v.lat]);
+
+      const title = document.createElement("strong");
+      title.textContent = `SOS: ${label}`;
+      title.style.cssText = "display:block;color:#b91c1c";
+      const where = document.createElement("div");
+      where.textContent = [
+        v.accuracy !== null ? `±${Math.round(v.accuracy)} m` : "accuracy unknown",
+        `via pod ${v.nodeId}`,
+        timeAgo(v.locatedMs, nowMs),
+      ].join(" · ");
+      const podLine = document.createElement("div");
+      podLine.textContent = `Pod ${v.nodeId}${v.ownerName ? ` · registered to ${v.ownerName}` : ""}`;
+      podLine.style.color = "#64748b";
+      const source = document.createElement("div");
+      source.textContent = "Phone GPS from its SOS beacon, relayed over LoRa";
+      source.style.color = "#64748b";
+      entry.popupContent.replaceChildren(title, where, podLine, source);
+    });
+  }, [podVictims]);
+
+  useEffect(
+    () => () => {
+      podVictimMarkersRef.current.forEach((entry) => entry.marker.remove());
+      podVictimMarkersRef.current.clear();
+    },
+    []
+  );
 
   // LoRa gateway markers (fixed position from the gateway's firmware config),
   // plus the coverage radar around them. Markers are updated in place so an

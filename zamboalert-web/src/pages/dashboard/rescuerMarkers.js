@@ -141,6 +141,11 @@ export function renderPopupLines(container, lines) {
   container.replaceChildren(...lines.map(popupLineNode));
 }
 
+/** "<name> · <TYPE>" for an SOS phone a pod hears (either part may be missing). */
+export function describeSosCaller(name, type) {
+  return [name, type ? String(type).toUpperCase() : ""].filter(Boolean).join(" · ");
+}
+
 /**
  * Who is calling and which SOS button they pressed (from each phone's
  * beacon). The pod names one phone per packet, in turn; the backend collects
@@ -148,8 +153,7 @@ export function renderPopupLines(container, lines) {
  */
 export function podSosCallerLines(pod) {
   if (!podHasSos(pod)) return [];
-  const describeCaller = (name, type) =>
-    [name, type ? String(type).toUpperCase() : ""].filter(Boolean).join(" · ");
+  const describeCaller = describeSosCaller;
   const callers = Array.isArray(pod.victims) && pod.victims.length
     ? pod.victims.map((v) => describeCaller(v.name, v.disasterType)).filter(Boolean)
     : [describeCaller(pod.nearestVictimId, pod.disasterType)].filter(Boolean);
