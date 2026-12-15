@@ -25,6 +25,16 @@ export interface PodTelemetry {
   loraSnr: number;
   /** SOS button pressed on the nearest phone (from its BLE beacon); null if unknown. */
   disasterType?: string | null;
+  /** The pod's GPS HDOP (lower is better); null/absent when unknown. */
+  hdop?: number | null;
+  /**
+   * The named phone's (nearestVictimId) own GPS, from its beacon; null/absent
+   * when the packet carries none. Folded into `victims` by mergePodVictims.
+   */
+  victimLat?: number | null;
+  victimLng?: number | null;
+  /** Metres (255 = 255 m or worse); null when unknown. */
+  victimAccuracy?: number | null;
   receivedAt: string;
   /** Every SOS phone the pod hears, by name (pods name one per packet, in turn). */
   victims?: PodVictim[];

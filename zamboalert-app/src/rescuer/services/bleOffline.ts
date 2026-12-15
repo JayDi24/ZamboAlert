@@ -8,6 +8,7 @@ import {
   SOS_SERVICE_UUID,
   decodeBase64Bytes,
   decodeBleTelemetryFrame,
+  isSosBeaconData,
 } from './bleFrameDecoder';
 import { parseSosBeaconPayload } from '../../services/sosBeacon';
 import { mergePodVictims } from './podVictims';
@@ -35,6 +36,16 @@ export interface DirectBleVictim {
   disasterType: string | null;
   /** Which SOS press the beacon is (0x80-0xFF); null from an older citizen app. */
   session: number | null;
+  /**
+   * The citizen phone's own GPS from its beacon (v2 payload); null when no
+   * advert carried one. A later advert without a position keeps the last one.
+   */
+  lat: number | null;
+  lng: number | null;
+  /** Metres; null when unknown. */
+  accuracy: number | null;
+  /** When this phone last heard that position (ms since epoch); null when none. */
+  locatedAt: number | null;
 }
 
 const VICTIM_STALE_MS = 15_000;
@@ -64,6 +75,10 @@ interface HeardVictim {
   name: string | null;
   disasterType: string | null;
   session: number | null;
+  lat: number | null;
+  lng: number | null;
+  accuracy: number | null;
+  locatedAt: number | null;
   samples: RssiSample[];
 }
 
@@ -168,6 +183,10 @@ export function useRescuerBleOffline(enabled: boolean) {
           name: v.name,
           disasterType: v.disasterType,
           session: v.session,
+          lat: v.lat,
+          lng: v.lng,
+          accuracy: v.accuracy,
+          locatedAt: v.locatedAt,
         });
       }
       setDirectVictims(list);
@@ -307,10 +326,12 @@ export function useRescuerBleOffline(enabled: boolean) {
             }
             if (!device) return;
             heardDevices++;
-            if (
-              hasServiceUuid(device, SOS_SERVICE_UUID) ||
-              hasServiceUuid(device, POD_GATT_SERVICE_UUID)
-            ) {
+            // Our beacon's service UUID now rides in the scan response, which
+            // some phones do not report: the payload itself also marks it.
+            const mfrBytes =
+              typeof device.manufacturerData === 'string' ? decodeBase64Bytes(device.manufacturerData) : null;
+            const isSosBeacon = hasServiceUuid(device, SOS_SERVICE_UUID) || isSosBeaconData(mfrBytes);
+            if (isSosBeacon || hasServiceUuid(device, POD_GATT_SERVICE_UUID)) {
               heardZambo++;
             }
             if (scanErrorShown) {
@@ -319,21 +340,31 @@ export function useRescuerBleOffline(enabled: boolean) {
               if (!connectedDevice) setBleStatus('scanning');
             }
 
-            if (hasServiceUuid(device, SOS_SERVICE_UUID)) {
+            if (isSosBeacon) {
               const now = Date.now();
               const rssi = typeof device.rssi === 'number' ? device.rssi : Number.NaN;
-              // Account name + SOS button from the citizen app's beacon payload.
-              const info =
-                typeof device.manufacturerData === 'string'
-                  ? parseSosBeaconPayload(decodeBase64Bytes(device.manufacturerData))
-                  : null;
+              // Account name, SOS button and (v2) GPS from the citizen app's beacon payload.
+              const info = mfrBytes ? parseSosBeaconPayload(mfrBytes) : null;
               const prev = victimMapRef.current.get(device.id);
+              // A new SOS press (another session) does not inherit the old position.
+              const newSession =
+                info?.session != null && prev?.session != null && info.session !== prev.session;
+              const prevPos = newSession ? null : prev;
+              const hasPos =
+                info != null &&
+                typeof info.lat === 'number' && Number.isFinite(info.lat) &&
+                typeof info.lng === 'number' && Number.isFinite(info.lng);
               victimMapRef.current.set(device.id, {
                 id: device.id,
                 lastSeenAt: now,
                 name: info?.name || device.localName || device.name || prev?.name || null,
                 disasterType: info?.disasterType ?? prev?.disasterType ?? null,
                 session: info ? info.session : prev?.session ?? null,
+                // A later advert without a position keeps the last known one.
+                lat: hasPos ? (info.lat as number) : prevPos?.lat ?? null,
+                lng: hasPos ? (info.lng as number) : prevPos?.lng ?? null,
+                accuracy: hasPos ? info.accuracy ?? null : prevPos?.accuracy ?? null,
+                locatedAt: hasPos ? now : prevPos?.locatedAt ?? null,
                 samples: addRssiSample(prev?.samples ?? [], rssi, now),
               });
               schedulePublishVictims();

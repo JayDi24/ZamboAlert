@@ -42,7 +42,13 @@ interface PodsViewProps {
   connectedPodId?: string | null;
   onRegisterPod?: (podId: string) => Promise<MyPodResult>;
   onRemovePod?: () => Promise<MyPodResult>;
-  citizenSosList?: Array<CitizenSosReport & { signal?: SosSignal }>;
+  citizenSosList?: Array<
+    CitizenSosReport & {
+      signal?: SosSignal;
+      /** The citizen's GPS from their Bluetooth beacon when the server has none (or a newer one). */
+      beaconFix?: { lat: number; lng: number; source: string } | null;
+    }
+  >;
   onSelectSos?: (id: string) => void;
   assignment?: Assignment | null;
   /** The dispatched SOS has gone silent (it may have been cancelled offline), or null. */
@@ -531,9 +537,11 @@ export function PodsView({
           </View>
 
           {citizenSosList.map((sos) => {
-            const hasLocation =
+            const hasServerLocation =
               typeof sos.lat === 'number' && Number.isFinite(sos.lat) &&
               typeof sos.lng === 'number' && Number.isFinite(sos.lng);
+            const beaconFix = sos.beaconFix ?? null;
+            const hasLocation = hasServerLocation || beaconFix !== null;
             return (
             <View
               key={sos.id}
@@ -548,7 +556,9 @@ export function PodsView({
                     </Mono>
                     <Mono style={styles.podCardSubText}>
                       {new Date(sos.receivedAt).toLocaleTimeString()} ·{' '}
-                      {hasLocation
+                      {beaconFix
+                        ? `GPS ${beaconFix.lat.toFixed(5)}, ${beaconFix.lng.toFixed(5)} (${beaconFix.source})`
+                        : hasServerLocation
                         ? `GPS ${(sos.lat as number).toFixed(5)}, ${(sos.lng as number).toFixed(5)}`
                         : 'Location unavailable'}
                     </Mono>

@@ -16,6 +16,8 @@ import { situationLabel } from '../services/sosResolution';
 import { LEAFLET_CSS, LEAFLET_JS } from './leafletAssets';
 import { mapPodPayload } from '../services/podOwnership';
 import { DISASTERS, disasterKey } from '../../theme/disasters';
+import { MAPBOX_TOKEN } from '../../config';
+import { formatFixAge } from '../services/sosFix';
 
 
 function situationChipColors(situation: string | null | undefined) {
@@ -29,6 +31,24 @@ const MAP_DISASTERS = JSON.stringify(
     Object.entries(DISASTERS).map(([key, d]) => [key, { name: d.name, color: d.color, uri: d.dataUri }]),
   ),
 );
+
+// Street tiles: Mapbox Streets (2D raster) when a token is set, else
+// OpenStreetMap. JSON.stringify makes each a safe JS string literal; "<" is
+// escaped too so the value can never close the page's <script> tag.
+const jsString = (value: string) => JSON.stringify(value).replace(/</g, '\\u003c');
+const STREET_TILES = MAPBOX_TOKEN
+  ? {
+      url:
+        'https://api.mapbox.com/styles/v1/mapbox/streets-v12/tiles/512/{z}/{x}/{y}@2x?access_token=' +
+        encodeURIComponent(MAPBOX_TOKEN),
+      options: { tileSize: 512, zoomOffset: -1, maxZoom: 20, attribution: '© Mapbox © OpenStreetMap' },
+    }
+  : {
+      url: 'https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png',
+      options: { maxZoom: 19, attribution: '© OpenStreetMap' },
+    };
+const STREET_TILES_URL_JS = jsString(STREET_TILES.url);
+const STREET_TILES_OPTIONS_JS = jsString(JSON.stringify(STREET_TILES.options));
 
 /** Street-tile state reported by the map page: all tiles, some, or none loaded. */
 type BaseMapState = 'loading' | 'online' | 'partial' | 'offline';
@@ -277,15 +297,16 @@ const LEAFLET_HTML = `
         return tile;
       }
     });
-    new OfflineGrid({ zIndex: 0, maxZoom: 19 }).addTo(map);
 
-    var streetTiles = L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png', {
-      maxZoom: 19,
-      zIndex: 1,
-      attribution: '© OpenStreetMap',
-      // Transparent 1x1 GIF: a failed tile shows the grid, not a broken image.
-      errorTileUrl: 'data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7'
-    }).addTo(map);
+    // Street tiles (Mapbox Streets 2D when the app has a token, else
+    // OpenStreetMap). The map stays flat: no pitch, no 3D.
+    var streetTileOptions = JSON.parse(${STREET_TILES_OPTIONS_JS});
+    new OfflineGrid({ zIndex: 0, maxZoom: streetTileOptions.maxZoom }).addTo(map);
+
+    streetTileOptions.zIndex = 1;
+    // Transparent 1x1 GIF: a failed tile shows the grid, not a broken image.
+    streetTileOptions.errorTileUrl = 'data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7';
+    var streetTiles = L.tileLayer(${STREET_TILES_URL_JS}, streetTileOptions).addTo(map);
 
     // Count tile results per batch and tell the app whether streets loaded.
     var tilesLoaded = 0;
@@ -312,6 +333,8 @@ const LEAFLET_HTML = `
     }).addTo(map);
 
     var victimMarkers = {};
+    // Accuracy circle of an SOS pin whose position came with one, by pin id.
+    var victimAccuracyCircles = {};
     var centeredLiveVictims = {};
     var podMarkers = {};
     // Other rescuers' pods drawn with their owner, by pod nodeId.
@@ -751,10 +774,13 @@ const LEAFLET_HTML = `
     }
 
     // Tap popup: "Name (Disaster)" with its icon, then status and location.
+    // A pin placed by a beacon's GPS reads "Name · TYPE".
     function victimPopupHtml(v, locationNote) {
       var d = disasterInfo(v.disasterType);
-      var title = escapeHtml(v.name || v.label) +
-        (d ? ' (' + escapeHtml(d.name) + ')' : (v.disasterType ? ' (' + escapeHtml(v.disasterType) + ')' : ''));
+      var title = v.fixSource
+        ? escapeHtml(v.name || v.label) + (v.disasterType ? ' · ' + escapeHtml(String(v.disasterType).toUpperCase()) : '')
+        : escapeHtml(v.name || v.label) +
+          (d ? ' (' + escapeHtml(d.name) + ')' : (v.disasterType ? ' (' + escapeHtml(v.disasterType) + ')' : ''));
       return '<div class="sos-popup-title">' + (d ? disasterGlyph(d) : '') + '<span>' + title + '</span></div>' +
         'Status: ' + escapeHtml(situationText(v.situation)) + locationNote;
     }
@@ -793,13 +819,45 @@ const LEAFLET_HTML = `
             delete victimMarkers[id];
           }
         }
+        for (var cid in victimAccuracyCircles) {
+          if (newIds.indexOf(cid) === -1) {
+            map.removeLayer(victimAccuracyCircles[cid]);
+            delete victimAccuracyCircles[cid];
+          }
+        }
 
         data.victims.forEach(function(v) {
           var color = getSituationColor(v.situation);
           var borderStyle = v.isSelected ? 'border: 3.5px solid #000000; scale: 1.25;' : 'border: 2px solid #ffffff;';
-          var locationNote = v.isLive
-            ? (v.hasGpsFix ? '<br>Location: GPS fix' : '<br>Location: approximate — ' + escapeHtml(v.approxNote || 'pod has no GPS fix'))
-            : '';
+          var locationNote = !v.isLive
+            ? ''
+            : v.fixSource
+            ? '<br>Location: citizen GPS' + (v.accuracy ? ' ±' + escapeHtml(Math.round(v.accuracy)) + ' m' : '') +
+              ' · ' + escapeHtml(v.fixSource) + (v.fixAge ? ' · ' + escapeHtml(v.fixAge) : '')
+            : (v.hasGpsFix ? '<br>Location: GPS fix' : '<br>Location: approximate — ' + escapeHtml(v.approxNote || 'pod has no GPS fix'));
+
+          // How far off the citizen's GPS may be, in the pin's color.
+          var circle = victimAccuracyCircles[v.id];
+          if (v.isLive && v.accuracy > 0) {
+            if (circle) {
+              circle.setLatLng([v.lat, v.lng]);
+              circle.setRadius(v.accuracy);
+              circle.setStyle({ color: color, fillColor: color });
+            } else {
+              victimAccuracyCircles[v.id] = L.circle([v.lat, v.lng], {
+                radius: v.accuracy,
+                color: color,
+                weight: 1,
+                opacity: 0.4,
+                fillColor: color,
+                fillOpacity: 0.08,
+                interactive: false
+              }).addTo(map);
+            }
+          } else if (circle) {
+            map.removeLayer(circle);
+            delete victimAccuracyCircles[v.id];
+          }
           
           var disaster = disasterInfo(v.disasterType);
           var badgeHtml = disaster ? '<span class="disaster-badge">' + disasterGlyph(disaster) + '</span>' : '';
@@ -963,6 +1021,7 @@ export function MapView({
     if (routeId !== null) setMapType('leaflet');
   }, [routeId]);
 
+  const nowMs = Date.now();
   const victimGpsList = victims
     .filter((v) => Number.isFinite(v.lat) && Number.isFinite(v.lng))
     .map((v, idx) => {
@@ -980,6 +1039,10 @@ export function MapView({
         isLive: Boolean(v.isLive),
         hasGpsFix: Boolean(v.hasGpsFix),
         approxNote: typeof v.approxNote === "string" ? v.approxNote : null,
+        // Set when the pin sits at a beacon's GPS (heard here or via a pod).
+        fixSource: typeof v.fixSource === "string" ? v.fixSource : null,
+        accuracy: typeof v.accuracy === "number" && Number.isFinite(v.accuracy) && v.accuracy > 0 ? v.accuracy : null,
+        fixAge: typeof v.fixSource === "string" ? formatFixAge(v.fixAt, nowMs) : null,
       };
     });
 

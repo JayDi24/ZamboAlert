@@ -10,7 +10,23 @@ const ZA_MAGIC = 0xaa;
 const BLE_FRAME_SIZE = 41;
 // Pods flashed before disasterType was added send 40 bytes (36-byte packet).
 const OLD_BLE_FRAME_SIZE = 40;
+// The 41 bytes + the named phone's GPS from its beacon (int32 LE lat_e6,
+// int32 LE lng_e6, uint8 accuracy m) + the pod's HDOP x10 (uint8).
+const GPS_BLE_FRAME_SIZE = 51;
 const B64_CHARS = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/';
+
+/**
+ * True when manufacturer data bytes (company ID first, as scanners report
+ * them) look like a citizen SOS beacon: company 0xFFFF and payload version 1
+ * or 2 in the high nibble of the meta byte. Lets the scan recognise a beacon
+ * whose service UUID is only in the scan response (not always reported).
+ */
+export function isSosBeaconData(data: Uint8Array | number[] | null | undefined): boolean {
+  if (!data || data.length < 3) return false;
+  if (data[0] !== 0xff || data[1] !== 0xff) return false;
+  const version = data[2] >> 4;
+  return version === 1 || version === 2;
+}
 
 /** Decodes a base64 string into bytes without relying on Node's Buffer or browser atob. */
 export function decodeBase64Bytes(base64: string): Uint8Array {
@@ -36,10 +52,25 @@ export function decodeBase64Bytes(base64: string): Uint8Array {
   return out;
 }
 
+/** The named phone's position in a 51-byte frame, or nulls (0,0 = none). */
+function victimPosition(view: DataView): { lat: number | null; lng: number | null; accuracy: number | null } {
+  const latE6 = view.getInt32(41, true);
+  const lngE6 = view.getInt32(45, true);
+  const lat = latE6 / 1e6;
+  const lng = lngE6 / 1e6;
+  if ((latE6 === 0 && lngE6 === 0) || Math.abs(lat) > 90 || Math.abs(lng) > 180) {
+    return { lat: null, lng: null, accuracy: null };
+  }
+  // 1-254 m; 255 means 255 m or worse; 0 = unknown.
+  const acc = view.getUint8(49);
+  return { lat, lng, accuracy: acc === 0 ? null : acc };
+}
+
 /**
- * Decodes the 41-byte BleTelemetryFrame emitted by the pod firmware's GATT
- * characteristic (or the older 40-byte one) into a PodTelemetry record usable
- * by the rescuer UI.
+ * Decodes the BleTelemetryFrame emitted by the pod firmware's GATT
+ * characteristic into a PodTelemetry record usable by the rescuer UI: the
+ * 51-byte one (with the named phone's GPS and the pod's HDOP), the 41-byte
+ * one, or the older 40-byte one.
  */
 export function decodeBleTelemetryFrame(
   base64Value: string,
@@ -76,6 +107,9 @@ export function decodeBleTelemetryFrame(
   const loraRssi = view.getInt16(tail, true);
   const loraSnr = view.getInt8(tail + 2);
   const isLocal = view.getUint8(tail + 3) !== 0;
+  const hasGps = bytes.length >= GPS_BLE_FRAME_SIZE && hasDisaster;
+  const victim = hasGps && nearestVictimId ? victimPosition(view) : { lat: null, lng: null, accuracy: null };
+  const hdop10 = hasGps ? view.getUint8(50) : 0;
 
   return {
     nodeId: nodeIdNum.toString(16).toUpperCase().padStart(8, '0'),
@@ -96,6 +130,10 @@ export function decodeBleTelemetryFrame(
     loraRssi,
     loraSnr,
     disasterType,
+    hdop: hdop10 === 0 ? null : hdop10 / 10,
+    victimLat: victim.lat,
+    victimLng: victim.lng,
+    victimAccuracy: victim.accuracy,
     receivedAt: nowIso,
   };
 }

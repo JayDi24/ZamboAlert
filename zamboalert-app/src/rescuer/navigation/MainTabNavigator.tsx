@@ -68,6 +68,7 @@ import { silentSosWarning, sosSignal } from "../services/sosSignal";
 import { podStoppedHearing, recordPodHearing, type PodHearing } from "../services/podHearing";
 import { useRescuerLogOutbox } from "../services/useRescuerLogOutbox";
 import { sameSosCitizen } from "../../services/sosBeacon";
+import { FIX_RANK, betterFix, fixFields, sameBeaconSession, toMs, validFix } from "../services/sosFix";
 import { storeKeyFor } from "../services/logOutbox";
 import { loadJson, saveJson } from "../../services/localStore";
 import DeviceWarningBanner from "../../components/DeviceWarningBanner";
@@ -433,37 +434,76 @@ export function MainTabNavigator() {
         4: "lost or unable to move",
       };
       const named = podVictimsInRange(report.victims, podNow);
-      const callers: Array<{ name: string; disasterType: string | null; rssi: number }> = named.length
+      const callers: Array<{
+        name: string;
+        disasterType: string | null;
+        rssi: number;
+        lat?: number | null;
+        lng?: number | null;
+        accuracy?: number | null;
+        locatedAt?: string | null;
+      }> = named.length
         ? named
-        : [{ name: report.nearestVictimId, disasterType: report.disasterType ?? null, rssi: report.nearestRssi }];
-      return callers.map((caller, i) => ({
-        // One pin per phone; the name keeps the id steady while the pod takes turns.
-        id: caller.name ? `LIVE-${report.nodeId}-${caller.name}` : `LIVE-${report.nodeId}${i ? `-${i}` : ""}`,
-        // Shown as the citizen's SOS; the pod is only how it got here.
-        label: `${caller.name || "Citizen"} (${
-          caller.disasterType ? caller.disasterType.toUpperCase() : "EMERGENCY"
-        })`,
-        matchName: caller.name,
-        matchType: caller.disasterType,
-        distance: null,
-        bearing: null,
-        floor: null,
-        // Bluetooth signal between the pod and this SOS phone. The pod
-        // sends -127 when its latest scan found none.
-        signalStrength: report.bleVictims > 0 && caller.rssi > -127 ? caller.rssi : null,
-        // Pod-to-citizen signal: it does not change as the rescuer walks.
-        signalSource: "pod" as const,
-        situation: situationByStatus[report.victimStatus] || UNCHECKED_SOS,
-        lastPing: `via Pod ${report.nodeId}${
-          report.gatewayId === "BLE-POD-LOCAL" || report.gatewayId === "BLE-POD-LORA" ? "" : serverDataAge
-        }`,
-        disasterType: caller.disasterType || "",
-        lat: anchor ? anchor.lat : null,
-        lng: anchor ? anchor.lng : null,
-        hasLocation: anchor !== null,
-        hasGpsFix,
-        isLive: true,
-      }));
+        : [{
+            name: report.nearestVictimId,
+            disasterType: report.disasterType ?? null,
+            rssi: report.nearestRssi,
+            lat: report.victimLat,
+            lng: report.victimLng,
+            accuracy: report.victimAccuracy,
+            locatedAt: report.receivedAt,
+          }];
+      const podLabel = `via pod ${report.nodeId}`;
+      return callers.map((caller, i) => {
+        // The citizen phone's own GPS from its beacon, relayed by the pod.
+        const own = caller.name ? validFix(caller.lat, caller.lng) : null;
+        const position = own
+          ? {
+              lat: own.lat,
+              lng: own.lng,
+              hasLocation: true,
+              hasGpsFix: true,
+              fixRank: FIX_RANK.citizenGps,
+              fixAt: toMs(caller.locatedAt) ?? toMs(report.receivedAt),
+              accuracy: typeof caller.accuracy === "number" && caller.accuracy > 0 ? caller.accuracy : null,
+              fixSource: podLabel,
+            }
+          : {
+              lat: anchor ? anchor.lat : null,
+              lng: anchor ? anchor.lng : null,
+              hasLocation: anchor !== null,
+              hasGpsFix,
+              fixRank: anchor === null ? FIX_RANK.none : hasGpsFix ? FIX_RANK.podGps : FIX_RANK.approx,
+              fixAt: toMs(report.receivedAt),
+              accuracy: null,
+              fixSource: null,
+            };
+        return {
+          // One pin per phone; the name keeps the id steady while the pod takes turns.
+          id: caller.name ? `LIVE-${report.nodeId}-${caller.name}` : `LIVE-${report.nodeId}${i ? `-${i}` : ""}`,
+          // Shown as the citizen's SOS; the pod is only how it got here.
+          label: `${caller.name || "Citizen"} (${
+            caller.disasterType ? caller.disasterType.toUpperCase() : "EMERGENCY"
+          })`,
+          matchName: caller.name,
+          matchType: caller.disasterType,
+          distance: null,
+          bearing: null,
+          floor: null,
+          // Bluetooth signal between the pod and this SOS phone. The pod
+          // sends -127 when its latest scan found none.
+          signalStrength: report.bleVictims > 0 && caller.rssi > -127 ? caller.rssi : null,
+          // Pod-to-citizen signal: it does not change as the rescuer walks.
+          signalSource: "pod" as const,
+          situation: situationByStatus[report.victimStatus] || UNCHECKED_SOS,
+          lastPing: `via Pod ${report.nodeId}${
+            report.gatewayId === "BLE-POD-LOCAL" || report.gatewayId === "BLE-POD-LORA" ? "" : serverDataAge
+          }`,
+          disasterType: caller.disasterType || "",
+          ...position,
+          isLive: true,
+        };
+      });
     });
 
   // Ages of last-heard times must keep counting while nothing else changes.
@@ -513,54 +553,86 @@ export function MainTabNavigator() {
       lng: hasCoords ? sos.lng : null,
       hasLocation: hasCoords,
       hasGpsFix: hasCoords,
+      // The phone sends its position with every check-in (lastSeenAt).
+      fixRank: hasCoords ? FIX_RANK.citizenGps : FIX_RANK.none,
+      fixAt: hasCoords ? toMs(sos.lastSeenAt) : null,
+      accuracy: null,
+      fixSource: null,
       isLive: true,
     };
   });
 
   // 3. Direct Citizen SOS beacons heard over Bluetooth (works 100% offline).
-  // The beacon carries no GPS, but this phone can only hear it within Bluetooth
-  // range: pin it at the rescuer's own position, marked approximate, so an
-  // offline SOS still shows on the map (same rule as a nearby pod with no fix).
-  const bleDirectSosVictims = directVictims.map((v) => ({
-    id: `BLE-${v.id}`,
-    label: `${v.name || "Citizen"} (${v.disasterType ? v.disasterType.toUpperCase() : "EMERGENCY"})`,
-    matchName: v.name,
-    matchType: v.disasterType,
-    // Which SOS press this is: tells a new SOS from one marked safe.
-    beaconSession: v.session,
-    distance: null,
-    bearing: null,
-    floor: null,
-    signalStrength: v.rssi,
-    // Heard by this phone: strength and trend guide the rescuer on foot.
-    signalSource: "direct" as const,
-    signalTrend: v.trend,
-    situation: UNCHECKED_SOS,
-    lastPing: "heard by your phone",
-    disasterType: v.disasterType || "",
-    lat: rescuerCoords ? rescuerCoords.lat : null,
-    lng: rescuerCoords ? rescuerCoords.lng : null,
-    hasLocation: rescuerCoords !== null,
-    hasGpsFix: false,
-    approxNote: "heard over Bluetooth near you",
-    isLive: true,
-  }));
+  // A newer beacon carries the citizen phone's GPS: pinned there. Without
+  // one, this phone can only hear it within Bluetooth range: pin it at the
+  // rescuer's own position, marked approximate, so an offline SOS still shows
+  // on the map (same rule as a nearby pod with no fix).
+  const bleDirectSosVictims = directVictims.map((v) => {
+    const own = validFix(v.lat, v.lng);
+    const position = own
+      ? {
+          lat: own.lat,
+          lng: own.lng,
+          hasLocation: true,
+          hasGpsFix: true,
+          fixRank: FIX_RANK.citizenGps,
+          fixAt: v.locatedAt,
+          accuracy: typeof v.accuracy === "number" && v.accuracy > 0 ? v.accuracy : null,
+          fixSource: "heard by your phone",
+        }
+      : {
+          lat: rescuerCoords ? rescuerCoords.lat : null,
+          lng: rescuerCoords ? rescuerCoords.lng : null,
+          hasLocation: rescuerCoords !== null,
+          hasGpsFix: false,
+          fixRank: rescuerCoords ? FIX_RANK.approx : FIX_RANK.none,
+          fixAt: v.lastSeenAt,
+          accuracy: null,
+          fixSource: null,
+          approxNote: "heard over Bluetooth near you",
+        };
+    return {
+      id: `BLE-${v.id}`,
+      label: `${v.name || "Citizen"} (${v.disasterType ? v.disasterType.toUpperCase() : "EMERGENCY"})`,
+      matchName: v.name,
+      matchType: v.disasterType,
+      // Which SOS press this is: tells a new SOS from one marked safe.
+      beaconSession: v.session,
+      distance: null,
+      bearing: null,
+      floor: null,
+      signalStrength: v.rssi,
+      // Heard by this phone: strength and trend guide the rescuer on foot.
+      signalSource: "direct" as const,
+      signalTrend: v.trend,
+      situation: UNCHECKED_SOS,
+      lastPing: "heard by your phone",
+      disasterType: v.disasterType || "",
+      ...position,
+      isLive: true,
+    };
+  });
 
   // One entry per citizen, however many ways their SOS arrived: the server
-  // entry first (phone GPS), then a pod relay (pod GPS), then this phone's own
-  // Bluetooth reading, which supplies the on-foot signal guide.
+  // entry first (phone GPS), then pod relays, then this phone's own Bluetooth
+  // reading, which supplies the on-foot signal guide. The pin goes to the best
+  // position among them (sosFix.ts): the citizen's own GPS (server, or beacon
+  // direct / via a pod; the newest of these), else a pod's GPS, else near
+  // the rescuer. Two beacons with different SOS sessions stay apart.
   const mergedSosVictims: any[] = citizenSosVictims.map((v) => ({ ...v }));
-  const findSameCitizen = (v: { matchName?: string | null; matchType?: string | null }) =>
-    mergedSosVictims.find((e) => sameSosCitizen(e.matchName, e.matchType, v.matchName, v.matchType));
+  const findSameCitizen = (v: { matchName?: string | null; matchType?: string | null; beaconSession?: number | null }) =>
+    mergedSosVictims.find(
+      (e) =>
+        sameSosCitizen(e.matchName, e.matchType, v.matchName, v.matchType) &&
+        sameBeaconSession(e.beaconSession, v.beaconSession),
+    );
   for (const pod of podSosVictims) {
     const same = findSameCitizen(pod);
     if (!same) {
       mergedSosVictims.push({ ...pod });
       continue;
     }
-    if (!same.hasLocation && pod.hasLocation) {
-      Object.assign(same, { lat: pod.lat, lng: pod.lng, hasLocation: true, hasGpsFix: pod.hasGpsFix });
-    }
+    if (betterFix(same, pod)) Object.assign(same, fixFields(pod));
     // A pod hears them now: its word replaces "no signal".
     same.lastPing = same.silent ? pod.lastPing : `${same.lastPing} · ${pod.lastPing}`;
     same.silent = false;
@@ -572,11 +644,7 @@ export function MainTabNavigator() {
       mergedSosVictims.push({ ...direct });
       continue;
     }
-    if (!same.hasLocation && direct.hasLocation) {
-      Object.assign(same, {
-        lat: direct.lat, lng: direct.lng, hasLocation: true, hasGpsFix: false, approxNote: direct.approxNote,
-      });
-    }
+    if (betterFix(same, direct)) Object.assign(same, fixFields(direct));
     Object.assign(same, {
       signalStrength: direct.signalStrength,
       signalSource: direct.signalSource,
@@ -673,9 +741,9 @@ export function MainTabNavigator() {
     } else {
       setSelectedFloor("G");
     }
-    // A beacon heard only over Bluetooth has no GPS: its pin (if any) is just
-    // the rescuer's own position, so the radar tab's signal guide is more
-    // useful for finding it.
+    // A beacon heard only over Bluetooth with no GPS in it: its pin (if any)
+    // is just the rescuer's own position, so the radar tab's signal guide is
+    // more useful for finding it. With the citizen's GPS it opens the map.
     const onlyNearby = victim.signalSource === "direct" && !victim.hasGpsFix;
     setTab(victim.isLive && (!victim.hasLocation || onlyNearby) ? "radar" : "map");
   };
@@ -993,7 +1061,15 @@ export function MainTabNavigator() {
             connectedPodId={bleConnectedPodId}
             onRegisterPod={myPod.register}
             onRemovePod={myPod.remove}
-            citizenSosList={visibleCitizenSosList.map((sos) => ({ ...sos, signal: shownSignal(sos) }))}
+            citizenSosList={visibleCitizenSosList.map((sos) => {
+              // The pin sits at a beacon GPS fix (heard here or via a pod): show that one.
+              const merged = mergedFor(sos.id);
+              const beaconFix =
+                merged && merged.fixSource && merged.hasGpsFix && Number.isFinite(merged.lat) && Number.isFinite(merged.lng)
+                  ? { lat: merged.lat as number, lng: merged.lng as number, source: merged.fixSource as string }
+                  : null;
+              return { ...sos, signal: shownSignal(sos), beaconFix };
+            })}
             onSelectSos={handleSelectVictim}
             assignment={assignment}
             assignmentWarning={assignmentWarning}

@@ -11,3 +11,10 @@
  * ──────────────────────────────────────────────────────────────────────────
  */
 export const API_BASE_URL = 'https://zamboalert-ni-jp.onrender.com';
+
+/**
+ * Mapbox public token (pk.) for the rescuer map's street tiles, read from
+ * EXPO_PUBLIC_MAPBOX_TOKEN in zamboalert-app/.env (see .env.example; baked in
+ * at build time, kept out of git). Empty => OpenStreetMap tiles instead.
+ */
+export const MAPBOX_TOKEN: string = process.env.EXPO_PUBLIC_MAPBOX_TOKEN ?? '';

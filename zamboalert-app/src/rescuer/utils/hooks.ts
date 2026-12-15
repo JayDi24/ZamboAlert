@@ -83,7 +83,7 @@ function watchOptions(mode: GpsMode): Location.LocationOptions {
     ? { accuracy: Location.Accuracy.BestForNavigation, distanceInterval: 0, timeInterval: 1000 }
     : // No distance filter: a phone standing still must keep getting fixes, or
       // its last one would age past the upload limit and the rescuer drop offline.
-      { accuracy: Location.Accuracy.High, distanceInterval: 0, timeInterval: 3000 };
+      { accuracy: Location.Accuracy.High, distanceInterval: 0, timeInterval: 2000 };
 }
 
 function toGpsPosition(pos: Location.LocationObject): GpsPosition | null {

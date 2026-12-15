@@ -52,3 +52,47 @@ test('liveVictims ignores bad input', () => {
   assert.deepEqual(liveVictims(undefined, NOW), []);
   assert.deepEqual(liveVictims([null, { name: 1 }], NOW), []);
 });
+
+test('a named packet with a position stores it on that name', () => {
+  const list = mergePodVictims([], packet('Ana', { victimLat: 6.91, victimLng: 122.07, victimAccuracy: 8 }), NOW);
+  assert.equal(list[0].lat, 6.91);
+  assert.equal(list[0].lng, 122.07);
+  assert.equal(list[0].accuracy, 8);
+  assert.equal(list[0].locatedAt, at(0));
+});
+
+test('a later packet without a position keeps the last known one', () => {
+  let list = mergePodVictims([], packet('Ana', { victimLat: 6.91, victimLng: 122.07, victimAccuracy: 8, receivedAt: at(5000) }), NOW);
+  list = mergePodVictims(list, packet('Ana', { nearestRssi: -50 }), NOW);
+  assert.equal(list[0].rssi, -50);
+  assert.equal(list[0].lastSeenAt, at(0));
+  assert.equal(list[0].lat, 6.91);
+  assert.equal(list[0].accuracy, 8);
+  assert.equal(list[0].locatedAt, at(5000));
+});
+
+test('a newer position replaces the old one', () => {
+  let list = mergePodVictims([], packet('Ana', { victimLat: 6.91, victimLng: 122.07, receivedAt: at(5000) }), NOW);
+  list = mergePodVictims(list, packet('Ana', { victimLat: -6.5, victimLng: -122.5, victimAccuracy: null }), NOW);
+  assert.equal(list[0].lat, -6.5);
+  assert.equal(list[0].lng, -122.5);
+  assert.equal(list[0].accuracy, null);
+  assert.equal(list[0].locatedAt, at(0));
+});
+
+test('a position is not carried past the TTL', () => {
+  const old = [{ name: 'Ana', disasterType: 'flood', rssi: -60, lastSeenAt: at(POD_VICTIM_TTL_MS + 1),
+    lat: 6.91, lng: 122.07, accuracy: 8, locatedAt: at(POD_VICTIM_TTL_MS + 1) }];
+  const list = mergePodVictims(old, packet('Ana'), NOW);
+  assert.equal(list.length, 1);
+  assert.equal(list[0].lat, null);
+  assert.equal(list[0].locatedAt, null);
+});
+
+test('positions stay with their own name while the pod takes turns', () => {
+  let list = mergePodVictims([], packet('Ana', { victimLat: 6.91, victimLng: 122.07 }), NOW);
+  list = mergePodVictims(list, packet('Ben', { victimLat: 7.01, victimLng: 122.2 }), NOW);
+  list = mergePodVictims(list, packet('Ana'), NOW);
+  assert.equal(list.find((v) => v.name === 'Ana').lat, 6.91);
+  assert.equal(list.find((v) => v.name === 'Ben').lat, 7.01);
+});
