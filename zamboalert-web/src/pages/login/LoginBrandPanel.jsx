@@ -14,8 +14,8 @@ export default function LoginBrandPanel() {
 
       <div className="relative z-10 px-12 xl:px-16 max-w-lg text-center">
         <div className="mb-8 flex flex-col items-center">
-          <div className="w-20 h-20 rounded-2xl bg-white/10 backdrop-blur-sm border border-white/10 flex items-center justify-center mb-5 shadow-lg shadow-black/20">
-            <img src="/zamboalert.png" alt="ZamboAlert Logo" className="w-14 h-14 object-contain" />
+          <div className="w-36 h-36 rounded-3xl bg-white flex items-center justify-center mb-5 shadow-lg shadow-black/20">
+            <img src="/zamboalert-logo.png" alt="ZamboAlert Logo" className="w-32 h-32 object-contain" />
           </div>
           <h1 className="text-4xl xl:text-5xl font-extrabold text-white tracking-tight leading-tight">
             ZamboAlert

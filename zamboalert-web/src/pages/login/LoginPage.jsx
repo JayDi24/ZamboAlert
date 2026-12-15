@@ -402,7 +402,7 @@ export default function LoginPage() {
 
   const MobileBrandHeader = () => (
     <div className="flex flex-col items-center justify-center mb-8 lg:hidden">
-      <img src="/zamboalert.png" alt="ZamboAlert Logo" className="w-12 h-12 object-contain mb-2" />
+      <img src="/zamboalert-logo.png" alt="ZamboAlert Logo" className="w-28 h-28 object-contain mb-2" />
       <span className="font-extrabold text-xl text-slate-900 tracking-tight">ZamboAlert</span>
       <p className="text-[9px] font-bold text-red-700/70 uppercase tracking-[0.2em] mt-1.5">
         Disaster Response Portal

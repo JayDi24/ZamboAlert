@@ -18,9 +18,9 @@ export function DashboardSidebar({
       <div className="h-16 px-3 border-b border-slate-800/80 flex items-center justify-between flex-shrink-0 gap-2">
         <div className="flex items-center gap-3 overflow-hidden min-w-0">
           <img
-            src="/zamboalert.png"
+            src="/zamboalert-logo.png"
             alt="ZamboAlert Logo"
-            className="w-9 h-9 object-contain rounded-lg bg-white/5 ring-1 ring-white/10 flex-shrink-0"
+            className="w-9 h-9 object-contain rounded-lg bg-white p-0.5 flex-shrink-0"
           />
 
           <div
