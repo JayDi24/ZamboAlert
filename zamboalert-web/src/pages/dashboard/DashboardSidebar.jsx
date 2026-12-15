@@ -20,7 +20,7 @@ export function DashboardSidebar({
           <img
             src="/zamboalert-logo.png"
             alt="ZamboAlert Logo"
-            className="w-9 h-9 object-contain rounded-lg bg-white p-0.5 flex-shrink-0"
+            className="w-9 h-9 object-contain flex-shrink-0"
           />
 
           <div
