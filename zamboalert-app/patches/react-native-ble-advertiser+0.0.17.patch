@@ -18,6 +18,66 @@ index 2526548..a2f345b 100644
      implementation 'com.facebook.react:react-native:+'
  }
 -
+diff --git a/node_modules/react-native-ble-advertiser/android/src/main/java/com/vitorpamplona/bleadvertiser/BLEAdvertiserModule.java b/node_modules/react-native-ble-advertiser/android/src/main/java/com/vitorpamplona/bleadvertiser/BLEAdvertiserModule.java
+index 036de18..3669ced 100644
+--- a/node_modules/react-native-ble-advertiser/android/src/main/java/com/vitorpamplona/bleadvertiser/BLEAdvertiserModule.java
++++ b/node_modules/react-native-ble-advertiser/android/src/main/java/com/vitorpamplona/bleadvertiser/BLEAdvertiserModule.java
+@@ -159,9 +159,21 @@ public class BLEAdvertiserModule extends ReactContextBaseJavaModule {
+         }
+         
+         AdvertiseSettings settings = buildAdvertiseSettings(options);
+-        AdvertiseData data = buildAdvertiseData(ParcelUuid.fromString(uid), toByteArray(payload), options);
+-
+-        tempAdvertiser.startAdvertising(settings, data, tempCallback);
++        ParcelUuid serviceUuid = ParcelUuid.fromString(uid);
++        // serviceUuidInScanResponse: the advertisement carries only the
++        // manufacturer data and the service UUID goes in the scan response, so a
++        // longer payload fits in the 31-byte advertisement.
++        boolean uuidInScanResponse = options != null
++                && options.hasKey("serviceUuidInScanResponse")
++                && options.getBoolean("serviceUuidInScanResponse");
++        AdvertiseData data = buildAdvertiseData(serviceUuid, toByteArray(payload), options, !uuidInScanResponse);
++
++        if (uuidInScanResponse) {
++            AdvertiseData scanResponse = new AdvertiseData.Builder().addServiceUuid(serviceUuid).build();
++            tempAdvertiser.startAdvertising(settings, data, scanResponse, tempCallback);
++        } else {
++            tempAdvertiser.startAdvertising(settings, data, tempCallback);
++        }
+ 
+         mAdvertiserList.put(uid, tempAdvertiser);
+         mAdvertiserCallbackList.put(uid, tempCallback);
+@@ -457,7 +469,7 @@ public class BLEAdvertiserModule extends ReactContextBaseJavaModule {
+         return settingsBuilder.build();
+     }
+ 
+-    private AdvertiseData buildAdvertiseData(ParcelUuid uuid, byte[] payload, ReadableMap options) {
++    private AdvertiseData buildAdvertiseData(ParcelUuid uuid, byte[] payload, ReadableMap options, boolean includeServiceUuid) {
+         AdvertiseData.Builder dataBuilder = new AdvertiseData.Builder();
+ 
+         if (options != null && options.hasKey("includeDeviceName")) 
+@@ -467,7 +479,7 @@ public class BLEAdvertiserModule extends ReactContextBaseJavaModule {
+             dataBuilder.setIncludeTxPowerLevel(options.getBoolean("includeTxPowerLevel"));
+         
+         dataBuilder.addManufacturerData(companyId, payload);
+-        dataBuilder.addServiceUuid(uuid);
++        if (includeServiceUuid) dataBuilder.addServiceUuid(uuid);
+         return dataBuilder.build();
+     }
+ 
+diff --git a/node_modules/react-native-ble-advertiser/index.d.ts b/node_modules/react-native-ble-advertiser/index.d.ts
+index ae84361..7c0eb4e 100644
+--- a/node_modules/react-native-ble-advertiser/index.d.ts
++++ b/node_modules/react-native-ble-advertiser/index.d.ts
+@@ -13,6 +13,8 @@ export interface BroadcastOptions {
+     includeDeviceName?: boolean;
+     includeTxPowerLevel?: boolean;
+     connectable?: boolean;
++    /** Android: send the service UUID in the scan response instead of the advertisement. */
++    serviceUuidInScanResponse?: boolean;
+ }
+ 
+ export function setCompanyId(companyId: number): void;
 diff --git a/node_modules/react-native-ble-advertiser/react-native.config.js b/node_modules/react-native-ble-advertiser/react-native.config.js
 index ad6b0ad..11432c5 100644
 --- a/node_modules/react-native-ble-advertiser/react-native.config.js

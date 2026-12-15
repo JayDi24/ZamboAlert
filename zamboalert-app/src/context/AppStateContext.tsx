@@ -16,14 +16,19 @@ import { parseSavedSos, SAVED_SOS_KEY, SavedSos } from '../services/savedSos';
 import { GpsStatus, LAST_KNOWN_MAX_AGE_MS, quickFix } from '../services/phoneLocation';
 import { parseRescuerPosition, RescuerPosition } from '../services/helpProgress';
 import {
+  BEACON_REFRESH_MIN_MS,
+  BeaconFix,
   SOS_COMPANY_ID,
   beaconNameForUser,
+  beaconNeedsScanResponse,
   describeSosBeacon,
   isBeaconSession,
   newBeaconSession,
   parseSosBeaconPayload,
+  shouldRefreshBeaconFix,
   sosBeaconPayloads,
 } from '../services/sosBeacon';
+import { shouldSendMovedSos } from '../services/sosMoveUpdate';
 
 const SOS_SERVICE_UUID = 'fef10001-7b82-4b93-b2c2-0f81ea3300a1';
 // The beacon session byte of the last SOS this phone sent, so the next differs.
@@ -34,6 +39,9 @@ const SOS_HEARTBEAT_MS = 60_000;
 // While the SOS has not reached the server (offline, weak signal), retry this often
 // so it lands on the map soon after the phone reconnects.
 const SOS_RETRY_MS = 15_000;
+// The heartbeat timer ticks this often; each tick decides whether a send is due
+// (heartbeat, retry, or the citizen moved, see sosMoveUpdate).
+const SOS_TICK_MS = 5_000;
 // A cancel that could not reach the server is retried this often, for this long
 // (after 10 min the server hides an SOS with no heartbeat anyway).
 const SOS_CANCEL_RETRY_MS = 30_000;
@@ -44,6 +52,9 @@ const SOS_STATUS_POLL_FAST_MS = 5_000;
 
 // A beacon start that neither succeeds nor fails within this time counts as failed.
 const BLE_START_TIMEOUT_MS = 5_000;
+// While the SOS beacon is on, check this often whether it should be restarted
+// with a newer position (shouldRefreshBeaconFix limits restarts to one per 15 s).
+const BEACON_CHECK_MS = 5_000;
 
 // The SOS waits at most this long for a fresh GPS fix before it is sent with the
 // last known position (or none); a later heartbeat adds the location.
@@ -88,6 +99,33 @@ function toCoords(pos: Location.LocationObject): Coords {
     fixedAt: pos.timestamp || Date.now(),
   };
 }
+
+/** The position to put in the beacon: none when the fix is older than 30 min. */
+function beaconFixFrom(c: Coords | null, now: number): BeaconFix | null {
+  if (!c) return null;
+  if (typeof c.fixedAt === 'number' && now - c.fixedAt > LAST_KNOWN_MAX_AGE_MS) return null;
+  return { lat: c.lat, lng: c.lng, accuracy: c.accuracy ?? null };
+}
+
+/** "Jp · FLOOD, GPS ±8 m" — what a beacon payload says, for the log. */
+function beaconLabel(payload: number[], type: string): string {
+  const info = parseSosBeaconPayload([0xff, 0xff, ...payload]);
+  const base = describeSosBeacon(info?.name ?? '', payload.length > 0 ? type : null);
+  if (!info || info.lat === null) return base;
+  const accuracy = info.accuracy === null
+    ? ''
+    : info.accuracy >= 255 ? ' ±255+ m' : ` ±${info.accuracy} m`;
+  const gps = `GPS${accuracy}`;
+  return base ? `${base}, ${gps}` : gps;
+}
+
+/** Result of trying the beacon payload variants once. */
+type BeaconAttempt =
+  /** `gps`: the payload carries the position; `gpsRefused`: GPS payloads failed, a plain one worked. */
+  | { outcome: 'sent'; payload: number[]; gps: boolean; gpsRefused: boolean }
+  | { outcome: 'failed' }
+  /** The SOS was stopped or restarted meanwhile; nothing is broadcasting for it. */
+  | { outcome: 'stale' };
 
 type DisasterType = 'earthquake' | 'flood' | 'landslide' | null;
 
@@ -210,6 +248,24 @@ export function AppStateProvider({ children }: { children: ReactNode }) {
   const sosStartedAtRef      = useRef(0);
   // Beacon session byte of this SOS: rescuers tell a new SOS from this one by it.
   const beaconSessionRef     = useRef<number | null>(null);
+  // BLE beacon operations (start, restart with a new position) run one at a
+  // time through this queue; `pending` counts the queued and running ones.
+  const bleQueueRef          = useRef<Promise<void>>(Promise.resolve());
+  const bleOpsPendingRef     = useRef(0);
+  // The SOS generation whose beacon started, so it may be restarted with a newer
+  // position; the position it carries (null: none); when it last (re)started.
+  const beaconGenerationRef  = useRef(0);
+  const beaconFixRef         = useRef<BeaconFix | null>(null);
+  const beaconStartedAtRef   = useRef(0);
+  // This phone refused the GPS payloads: keep the plain beacon for this SOS.
+  const beaconGpsRefusedRef  = useRef(false);
+  // The last restart failed and nothing is broadcasting; retried every 15 s.
+  const beaconFailedRef      = useRef(false);
+  // The heartbeat sends a moved citizen's new position (see sosMoveUpdate).
+  const lastSentPositionRef  = useRef<Coords | null>(null);
+  const lastSendAttemptAtRef = useRef(0);
+  const userRef              = useRef(user);
+  userRef.current = user;
   const userIdRef            = useRef<string | null>(user?.id ?? null);
   userIdRef.current = user?.id ?? null;
   const sessionTokenRef     = useRef<string | null>(session?.token ?? null);
@@ -271,7 +327,7 @@ export function AppStateProvider({ children }: { children: ReactNode }) {
     if (fresh) setGpsStatus('locked');
   }
 
-  // Keep the position fresh while the app is open (a fix every ~10 s or 10 m),
+  // Keep the position fresh while the app is open (a GPS fix every ~2 s),
   // so the Status screen never shows a position from app start. Starts again
   // when the app returns to the foreground, so turning Location on or granting
   // the permission in Settings takes effect without a restart.
@@ -308,11 +364,15 @@ export function AppStateProvider({ children }: { children: ReactNode }) {
         giveUpTimer = setTimeout(() => {
           if (!gotFix && !cancelled) setGpsStatus('unavailable');
         }, GPS_SEARCH_GIVE_UP_MS);
+        // High = GPS. Balanced falls back to coarse network location, which
+        // offline is hundreds of metres off. (On Android, BestForNavigation
+        // asks for the same GPS priority, so there is nothing to switch to
+        // during an SOS.)
         const sub = await Location.watchPositionAsync(
           {
-            accuracy: Location.Accuracy.Balanced,
-            timeInterval: 10000,
-            distanceInterval: 10,
+            accuracy: Location.Accuracy.High,
+            timeInterval: 2000,
+            distanceInterval: 0,
           },
           (pos) => {
             gotFix = true;
@@ -665,6 +725,7 @@ export function AppStateProvider({ children }: { children: ReactNode }) {
     heartbeatFailedRef.current = false;
     lastSendOkAtRef.current = Date.now();
     lastSentHadLocationRef.current = position !== null;
+    lastSentPositionRef.current = position;
   }
 
   /** POST /api/sos — creates the server SOS (best effort; BLE does not depend on it). */
@@ -815,23 +876,37 @@ export function AppStateProvider({ children }: { children: ReactNode }) {
   }
 
   /**
-   * Heartbeat every 60 s while the server has the SOS. While it does not (first
-   * POST failed, offline, last send failed) retry every 15 s instead.
+   * Heartbeat every 60 s while the server has the SOS, and sooner (at most every
+   * 10 s) when the citizen moved 10 m or more from the position it has. While
+   * the server does not have it (first POST failed, offline, last send failed)
+   * retry every 15 s instead.
    */
   function startHeartbeat(type: string) {
     stopHeartbeat();
     const generation = sosGenerationRef.current;
+    lastSendAttemptAtRef.current = Date.now();
     heartbeatTimerRef.current = setInterval(async () => {
       // Skip if the previous heartbeat is still in flight.
       if (heartbeatInFlightRef.current) return;
+      const now = Date.now();
       const onServer = !!sosIdRef.current && !!sosOwnerKeyRef.current && !heartbeatFailedRef.current;
       // An SOS that reached the server without a location is updated as soon
       // as the phone has one, so its pin appears on the maps within ~15 s.
       const locationToSend = onServer && !lastSentHadLocationRef.current && coordsRef.current !== null;
-      if (onServer && !locationToSend && Date.now() - lastSendOkAtRef.current < SOS_HEARTBEAT_MS - 1000) return;
+      const moved = onServer && shouldSendMovedSos(
+        lastSentPositionRef.current, coordsRef.current, lastSendOkAtRef.current, now,
+      );
+      if (onServer) {
+        if (!locationToSend && !moved && now - lastSendOkAtRef.current < SOS_HEARTBEAT_MS - 1000) return;
+      } else if (now - lastSendAttemptAtRef.current < SOS_RETRY_MS - 1000) {
+        return;
+      }
       heartbeatInFlightRef.current = true;
+      lastSendAttemptAtRef.current = now;
       try {
-        const position = await refreshCoords();
+        // The location watch already has a fresh fix for a move; otherwise ask
+        // for one (bounded by SOS_FIX_TIMEOUT_MS).
+        const position = moved && coordsRef.current ? coordsRef.current : await refreshCoords();
         // The SOS may have been stopped while waiting for GPS; don't re-create it.
         if (sosGenerationRef.current !== generation || !sosActiveRef.current) return;
         const id = sosIdRef.current;
@@ -846,7 +921,7 @@ export function AppStateProvider({ children }: { children: ReactNode }) {
       } finally {
         heartbeatInFlightRef.current = false;
       }
-    }, SOS_RETRY_MS);
+    }, SOS_TICK_MS);
   }
 
   // Stop the timers on unmount.
@@ -854,6 +929,133 @@ export function AppStateProvider({ children }: { children: ReactNode }) {
     stopHeartbeat();
     stopStatusPolling();
   }, []);
+
+  // ─── BLE beacon ───────────────────────────────────────────────────────────
+
+  /** Runs a beacon operation after the ones before it, never two at once. */
+  function runBleOp(op: () => Promise<void>): Promise<void> {
+    bleOpsPendingRef.current += 1;
+    const run = bleQueueRef.current
+      .then(op)
+      .finally(() => { bleOpsPendingRef.current -= 1; });
+    bleQueueRef.current = run.catch(() => {});
+    return run;
+  }
+
+  /**
+   * Starts the beacon with the largest payload this phone accepts: the GPS
+   * variants first when there is a `fix` (service UUID in the scan response),
+   * then the plain ones. Must run inside runBleOp, with nothing broadcasting.
+   */
+  async function broadcastSosBeacon(
+    type: string,
+    generation: number,
+    fix: BeaconFix | null,
+  ): Promise<BeaconAttempt> {
+    BLEAdvertiser.setCompanyId(SOS_COMPANY_ID);
+    // Name + SOS button (+ position) in the beacon, so pods and rescuers know
+    // who is calling, why and where. If a payload does not fit, try a smaller one.
+    const name = beaconNameForUser(userRef.current);
+    let gpsTried = false;
+    for (const payload of sosBeaconPayloads(name, type, beaconSessionRef.current, fix)) {
+      if (sosGenerationRef.current !== generation) return { outcome: 'stale' };
+      const gps = beaconNeedsScanResponse(payload);
+      gpsTried = gpsTried || gps;
+      try {
+        await withTimeout(
+          BLEAdvertiser.broadcast(SOS_SERVICE_UUID, payload, {
+            advertiseMode: 2,
+            txPowerLevel: 3,
+            includeDeviceName: false,
+            includeTxPowerLevel: false,
+            connectable: false,
+            serviceUuidInScanResponse: gps,
+          }),
+          BLE_START_TIMEOUT_MS,
+        );
+        if (sosGenerationRef.current !== generation) {
+          await BLEAdvertiser.stopBroadcast().catch(() => {});
+          return { outcome: 'stale' };
+        }
+        return { outcome: 'sent', payload, gps, gpsRefused: gpsTried && !gps };
+      } catch (error) {
+        console.warn('BLE broadcast attempt failed', payload.length, error);
+        // The library keeps a failed advertiser and would never answer a retry
+        // with the same UUID; stopping clears it.
+        await BLEAdvertiser.stopBroadcast().catch(() => {});
+      }
+    }
+    return { outcome: 'failed' };
+  }
+
+  /** Records a beacon (re)start of this SOS, so it can be refreshed later. */
+  function noteBeaconSent(generation: number, attempt: { gps: boolean; gpsRefused: boolean }, fix: BeaconFix | null) {
+    beaconGenerationRef.current = generation;
+    beaconStartedAtRef.current = Date.now();
+    beaconFixRef.current = attempt.gps ? fix : null;
+    if (attempt.gpsRefused) beaconGpsRefusedRef.current = true;
+  }
+
+  /**
+   * Restarts the running beacon with the newest position when the citizen got
+   * a first fix, moved 10 m or more, or the accuracy halved (at most every
+   * 15 s), keeping the session byte: rescuers see the same SOS. A restart that
+   * fails falls back down the payload list; if nothing starts, it is retried
+   * every 15 s. Never overlaps another beacon operation.
+   */
+  async function refreshBeaconPosition() {
+    const generation = sosGenerationRef.current;
+    const type = sosTypeRef.current;
+    if (!sosActiveRef.current || !type || beaconGenerationRef.current !== generation) return;
+    if (bleOpsPendingRef.current > 0) return;
+    const now = Date.now();
+    const fix = beaconGpsRefusedRef.current ? null : beaconFixFrom(coordsRef.current, now);
+    const due = beaconFailedRef.current
+      ? now - beaconStartedAtRef.current >= BEACON_REFRESH_MIN_MS
+      : !beaconGpsRefusedRef.current
+        && shouldRefreshBeaconFix(beaconFixRef.current, fix, beaconStartedAtRef.current, now);
+    if (!due) return;
+
+    await runBleOp(async () => {
+      if (sosGenerationRef.current !== generation || !sosActiveRef.current) return;
+      const hadGps = beaconFixRef.current !== null;
+      const wasFailed = beaconFailedRef.current;
+      await BLEAdvertiser.stopBroadcast().catch(() => {});
+      const attempt = await broadcastSosBeacon(type, generation, fix);
+      if (attempt.outcome === 'stale' || sosGenerationRef.current !== generation) return;
+      if (attempt.outcome === 'failed') {
+        // Nothing is broadcasting now: try again in 15 s, whatever the position.
+        beaconStartedAtRef.current = Date.now();
+        beaconFixRef.current = null;
+        if (!wasFailed) {
+          beaconFailedRef.current = true;
+          setBluetoothOn(false);
+          addLog('info', 'BLE beacon stopped while updating its GPS — retrying (SOS still active via network)');
+        }
+        return;
+      }
+      beaconFailedRef.current = false;
+      noteBeaconSent(generation, attempt, fix);
+      if (wasFailed) setBluetoothOn(true);
+      if (attempt.gpsRefused) {
+        addLog('info', 'This phone could not put GPS in the BLE beacon — broadcasting without it');
+      }
+      // Moves are not logged; a beacon that gains GPS or comes back is.
+      if (wasFailed || (attempt.gps && !hadGps)) {
+        const label = beaconLabel(attempt.payload, type);
+        addLog('sos', `BLE beacon broadcasting${label ? ` (${label})` : ''} — offline mesh active`);
+      }
+    });
+  }
+
+  // While the SOS is on, keep the beacon's position current.
+  useEffect(() => {
+    if (!sosActive) return;
+    const timer = setInterval(() => {
+      void refreshBeaconPosition().catch((error) => console.warn('BLE beacon refresh failed', error));
+    }, BEACON_CHECK_MS);
+    return () => clearInterval(timer);
+  }, [sosActive]);
 
   /**
    * Starts the SOS. `resume` is an SOS saved on the phone before the app was
@@ -874,6 +1076,10 @@ export function AppStateProvider({ children }: { children: ReactNode }) {
     clearSosPhoto();
     setDisasterType(type as DisasterType);
     sosTypeRef.current = type;
+    // The beacon of this SOS has not started yet.
+    beaconFixRef.current = null;
+    beaconGpsRefusedRef.current = false;
+    beaconFailedRef.current = false;
     if (resume) {
       clientIdRef.current = resume.clientId;
       sosIdRef.current = resume.sosId;
@@ -919,8 +1125,15 @@ export function AppStateProvider({ children }: { children: ReactNode }) {
       startHeartbeat(type);
     })();
 
-    // 3. BLE broadcast — best-effort secondary channel for offline mesh
+    // 3. BLE broadcast — best-effort secondary channel for offline mesh. Queued
+    // behind any beacon restart of an earlier SOS that is still running.
+    await runBleOp(() => startSosBeaconBle(type, generation));
+  }
+
+  /** Starts the BLE beacon of the SOS `generation` (step 3 of startBeacon). */
+  async function startSosBeaconBle(type: string, generation: number) {
     try {
+      if (sosGenerationRef.current !== generation) return;
       if (
         !BLEAdvertiser ||
         typeof BLEAdvertiser.isActive !== 'function' ||
@@ -950,42 +1163,19 @@ export function AppStateProvider({ children }: { children: ReactNode }) {
         return;
       }
 
-      BLEAdvertiser.setCompanyId(SOS_COMPANY_ID);
-      // Name + SOS button in the beacon, so pods and rescuers know who is calling
-      // and why. If a payload does not fit, fall back to a smaller one.
-      const name = beaconNameForUser(user);
-      let sentPayload: number[] | null = null;
-      for (const payload of sosBeaconPayloads(name, type, beaconSessionRef.current)) {
-        if (sosGenerationRef.current !== generation) return;
-        try {
-          await withTimeout(
-            BLEAdvertiser.broadcast(SOS_SERVICE_UUID, payload, {
-              advertiseMode: 2,
-              txPowerLevel: 3,
-              includeDeviceName: false,
-              includeTxPowerLevel: false,
-              connectable: false,
-            }),
-            BLE_START_TIMEOUT_MS,
-          );
-          sentPayload = payload;
-          break;
-        } catch (error) {
-          console.warn('BLE broadcast attempt failed', payload.length, error);
-          // The library keeps a failed advertiser and would never answer a retry
-          // with the same UUID; stopping clears it.
-          await BLEAdvertiser.stopBroadcast().catch(() => {});
-        }
-      }
-      if (!sentPayload) throw new Error('every beacon payload was refused');
-      if (sosGenerationRef.current !== generation) {
-        await BLEAdvertiser.stopBroadcast().catch(() => {});
-        return;
-      }
+      // The position goes in the beacon when the phone already has one; a fix
+      // that comes later is added by refreshBeaconPosition.
+      const fix = beaconFixFrom(coordsRef.current, Date.now());
+      const attempt = await broadcastSosBeacon(type, generation, fix);
+      if (attempt.outcome === 'stale') return;
+      if (attempt.outcome === 'failed') throw new Error('every beacon payload was refused');
+      noteBeaconSent(generation, attempt, fix);
       setBluetoothOn(true);
-      const shownName = parseSosBeaconPayload([0xff, 0xff, ...sentPayload])?.name ?? '';
-      const label = describeSosBeacon(shownName, sentPayload.length > 0 ? type : null);
+      const label = beaconLabel(attempt.payload, type);
       addLog('sos', `BLE beacon broadcasting${label ? ` (${label})` : ''} — offline mesh active`);
+      if (attempt.gpsRefused) {
+        addLog('info', 'This phone could not put GPS in the BLE beacon — broadcasting without it');
+      }
     } catch (error) {
       console.error('BLE broadcast failed (SOS still active via network)', error);
       addLog('info', 'BLE broadcast failed — SOS active via network only');
