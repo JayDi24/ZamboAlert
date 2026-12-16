@@ -34,6 +34,8 @@ import { offlineMapStyle, styleHasGlyphs } from "./offlineMapStyle";
 import {
   ACCURACY_SOURCE_ID,
   ROUTES_SOURCE_ID,
+  ROUTE_CASING_COLOR,
+  ROUTE_LINE_COLOR,
   RescuerMarkerLayer,
   buildRescuerUnits,
   describeSosCaller,
@@ -43,6 +45,7 @@ import {
   podSosCallerLines,
   popupLineNode,
 } from "./rescuerMarkers";
+import { pickedSosTargets } from "./rescuerTargets";
 import { locatedPodVictims, mergePodVictimsWithAlerts, podVictimAccuracyGeoJSON } from "./podVictims";
 
 // Pod LoRa range rings: a static dashed boundary plus two staggered "ping"
@@ -1047,16 +1050,50 @@ export function TacticalMap({
       });
     }
 
+    // Blue line on a white casing: solid along a walking/road route and for
+    // the close-range direct line, dashed only for the straight fallback
+    // (kind "straight", see RescuerMarkerLayer.routeData).
+    if (!map.getLayer("rescuer-routes-casing")) {
+      map.addLayer({
+        id: "rescuer-routes-casing",
+        type: "line",
+        source: ROUTES_SOURCE_ID,
+        layout: { "line-join": "round", "line-cap": "round" },
+        paint: {
+          "line-color": ROUTE_CASING_COLOR,
+          "line-width": 7,
+          "line-opacity": 0.9,
+        },
+      });
+    }
+
     if (!map.getLayer("rescuer-routes-lines")) {
       map.addLayer({
         id: "rescuer-routes-lines",
         type: "line",
         source: ROUTES_SOURCE_ID,
+        filter: ["!=", ["get", "kind"], "straight"],
+        layout: { "line-join": "round", "line-cap": "round" },
         paint: {
-          "line-color": ["get", "color"],
-          "line-width": 3,
+          "line-color": ROUTE_LINE_COLOR,
+          "line-width": 4,
+          "line-opacity": 0.95,
+        },
+      });
+    }
+
+    if (!map.getLayer("rescuer-routes-dashed")) {
+      map.addLayer({
+        id: "rescuer-routes-dashed",
+        type: "line",
+        source: ROUTES_SOURCE_ID,
+        filter: ["==", ["get", "kind"], "straight"],
+        layout: { "line-join": "round" },
+        paint: {
+          "line-color": ROUTE_LINE_COLOR,
+          "line-width": 4,
           "line-dasharray": [2, 2],
-          "line-opacity": 0.85,
+          "line-opacity": 0.95,
         },
       });
     }
@@ -1469,7 +1506,9 @@ export function TacticalMap({
   // Rescuer markers. A rescuer carrying their registered pod while online is
   // one combined marker (the pod effect below skips that pod). Markers persist
   // per rescuer and glide between fixes, so they are synced, not rebuilt.
-  const rescuerUnits = useMemo(() => buildRescuerUnits(rescuers, pods), [rescuers, pods]);
+  // SOS each rescuer picked on the phone (no dispatch): route line and popup line.
+  const pickedSos = useMemo(() => pickedSosTargets(rescuers, alerts), [rescuers, alerts]);
+  const rescuerUnits = useMemo(() => buildRescuerUnits(rescuers, pods, pickedSos), [rescuers, pods, pickedSos]);
 
   useEffect(() => {
     const map = mapRef.current;
@@ -1515,8 +1554,14 @@ export function TacticalMap({
           routes.push({ key: String(r.dbId), lat: tLat, lng: tLng, color });
         }
       });
+    // A rescuer with no dispatch who picked an SOS on the phone gets the same
+    // line (pickedSosTargets skips dispatched rescuers; the server sends no
+    // pick for an offline rescuer).
+    pickedSos.forEach((target, key) => {
+      routes.push({ key, lat: target.lat, lng: target.lng, color: "#dc2626" });
+    });
     rescuerLayerRef.current?.setRoutes(routes);
-  }, [rescuers, alerts, casualties, rescuerUnits]);
+  }, [rescuers, alerts, casualties, rescuerUnits, pickedSos]);
 
   useEffect(
     () => () => {

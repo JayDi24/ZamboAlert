@@ -55,19 +55,35 @@ export type LocationUploadDecision = 'send' | 'skip';
  * - nothing to send, or the fix is older than 9 min (GPS gave nothing new): skip;
  * - the fix the server refused (`rejectedAt`, its receivedAt): skip;
  * - a fix newer than the last one sent: send;
+ * - the SOS the rescuer heads to (`targetSosId`) differs from the last one sent: send;
  * - else the last fix again once 15 s passed since the last send: send.
  */
 export function locationUploadDecision(
   fix: { receivedAt: number } | null,
-  lastSent: { receivedAt: number; at: number } | null,
+  lastSent: { receivedAt: number; at: number; targetSosId?: string | null } | null,
   now: number,
   rejectedAt: number | null = null,
+  targetSosId: string | null = null,
 ): LocationUploadDecision {
   if (!fix) return 'skip';
   if (now - fix.receivedAt > LOCATION_MAX_UPLOAD_AGE_MS) return 'skip';
   if (rejectedAt !== null && fix.receivedAt <= rejectedAt) return 'skip';
   if (!lastSent || fix.receivedAt > lastSent.receivedAt) return 'send';
+  if ((lastSent.targetSosId ?? null) !== normalizeTargetSosId(targetSosId)) return 'send';
   return now - lastSent.at >= LOCATION_KEEPALIVE_MS ? 'send' : 'skip';
+}
+
+/** The server's limit for `targetSosId`. */
+const MAX_TARGET_SOS_ID_LENGTH = 64;
+
+/**
+ * The server SOS id the rescuer is heading to, as sent: trimmed, or null when
+ * there is none (or it is not a string of 1-64 chars, which the server refuses).
+ */
+export function normalizeTargetSosId(value: unknown): string | null {
+  if (typeof value !== 'string') return null;
+  const id = value.trim();
+  return id && id.length <= MAX_TARGET_SOS_ID_LENGTH ? id : null;
 }
 
 const inRangeOrNull = (value: number | null | undefined, min: number, max: number): number | null =>
@@ -80,9 +96,11 @@ const MAX_AGE_MS = 600_000;
  * POST body for one fix at `now` (phone clock, ms). `ageMs` is how old the fix
  * is now, so a keep-alive resend carries the larger age. Values the server
  * would refuse are sent as null (iOS reports -1 for an unknown heading or
- * speed), so they never cost the whole fix.
+ * speed), so they never cost the whole fix. `targetSosId` is the server SOS
+ * the rescuer picked and has a route to (the dashboard draws that route);
+ * null clears it.
  */
-export function locationUploadBody(fix: RescuerUploadFix, now: number) {
+export function locationUploadBody(fix: RescuerUploadFix, now: number, targetSosId: string | null = null) {
   const heading = inRangeOrNull(fix.heading, 0, Number.MAX_VALUE);
   return {
     lat: fix.lat,
@@ -91,6 +109,7 @@ export function locationUploadBody(fix: RescuerUploadFix, now: number) {
     heading: heading === null ? null : heading % 360,
     speed: inRangeOrNull(fix.speed, 0, 200),
     ageMs: Math.min(MAX_AGE_MS, Math.max(0, Math.round(now - fix.receivedAt))),
+    targetSosId: normalizeTargetSosId(targetSosId),
   };
 }
 
@@ -135,6 +154,7 @@ export async function checkRescuerSession(token: string): Promise<RescuerSession
 export async function postRescuerLocation(
   token: string,
   fix: RescuerUploadFix,
+  targetSosId: string | null = null,
   now: () => number = Date.now,
 ): Promise<RescuerLocationResult> {
   try {
@@ -145,7 +165,7 @@ export async function postRescuerLocation(
         'Content-Type': 'application/json',
         Authorization: `Bearer ${token}`,
       },
-      body: JSON.stringify(locationUploadBody(fix, now())),
+      body: JSON.stringify(locationUploadBody(fix, now(), targetSosId)),
     });
     if (response.ok) return 'ok';
     if (response.status === 401) return 'unauthorized';

@@ -11,6 +11,7 @@ import { DISASTERS, disasterKey } from '../../theme/disasters';
 import { useAnimatedValue } from '../utils/hooks';
 import { pulseIntervalMs, signalBand, type SignalTrend } from '../services/signalTrend';
 import { situationLabel } from '../services/sosResolution';
+import { QueueMetaRow, reasonsLine } from './SosQueueBadges';
 
 // An unchecked SOS (and any unknown situation) shows in red.
 const SOS_COLORS = { text: '#ffffff', bg: '#dc2626', dot: '#ef4444' };
@@ -350,6 +351,8 @@ export function RadarView({
                 <View style={styles.victimCardLeft}>
                   <PulsingDot color={config.dot} />
                   <View style={styles.victimCardMeta}>
+                    {/* Place in the rescue queue (live SOS only). */}
+                    {v.queue ? <QueueMetaRow info={v.queue} /> : null}
                     <Mono style={styles.victimCardTitle}>{v.label}</Mono>
                     <View style={styles.victimCardSubRow}>
                       <Mono style={styles.victimCardSubText}>
@@ -367,6 +370,9 @@ export function RadarView({
                         </>
                       )}
                     </View>
+                    {v.queue && v.queue.reasons.length > 0 ? (
+                      <Mono style={[styles.victimCardSubText, { color: '#374151' }]}>{reasonsLine(v.queue.reasons)}</Mono>
+                    ) : null}
                   </View>
                 </View>
 

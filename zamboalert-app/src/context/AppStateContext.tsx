@@ -29,6 +29,16 @@ import {
   sosBeaconPayloads,
 } from '../services/sosBeacon';
 import { shouldSendMovedSos } from '../services/sosMoveUpdate';
+import { chipsToNeeds, sanitizeDescription } from '../services/sosNeeds';
+import { keepChipsFor } from '../services/sosDetails';
+import {
+  createSosDetailsQueue,
+  EMPTY_DETAILS_STATE,
+  SOS_DETAILS_KEY,
+  SosDetailsPayload,
+  SosDetailsState,
+  sosDetailsKey,
+} from '../services/sosDetailsQueue';
 
 const SOS_SERVICE_UUID = 'fef10001-7b82-4b93-b2c2-0f81ea3300a1';
 // The beacon session byte of the last SOS this phone sent, so the next differs.
@@ -176,10 +186,17 @@ type AppStateContextType = {
   sosPhotoStatus: SosPhotoStatus;
   /** Local URI of the photo attached to the active SOS, for preview. */
   sosPhotoUri: string | null;
+  /** What the citizen said they need for the active SOS, and whether it reached the server. */
+  sosDetails: SosDetailsState;
   startBeacon: (type: string) => Promise<void>;
   stopBeacon: () => Promise<void>;
   /** Attaches a photo to the active SOS and sends it to the server. */
   attachSosPhoto: (photo: SosPhoto) => void;
+  /**
+   * Saves the need chips + description for the active SOS on the phone and
+   * sends them now, or with the next request that reaches the server.
+   */
+  sendSosDetails: (chipIds: string[], description: string) => void;
   /** Clears a resolved/cancelled status so its banner goes away. */
   dismissSosStatus: () => void;
 };
@@ -229,6 +246,7 @@ export function AppStateProvider({ children }: { children: ReactNode }) {
   const [sosRescuerPosition, setSosRescuerPosition] = useState<RescuerPosition | null>(null);
   const [sosPhotoStatus, setSosPhotoStatus]   = useState<SosPhotoStatus>('none');
   const [sosPhotoUri, setSosPhotoUri]         = useState<string | null>(null);
+  const [sosDetails, setSosDetails]           = useState<SosDetailsState>(EMPTY_DETAILS_STATE);
   const [log, setLog]                  = useState<LogEntry[]>([
     { id: '1', type: 'info', message: 'App initialized', time: nowLabel() },
   ]);
@@ -279,6 +297,13 @@ export function AppStateProvider({ children }: { children: ReactNode }) {
     baseUrl: API_BASE_URL,
     fetchFn: (url, init) => fetch(url, init),
   }));
+  // Need chips + description of the active SOS (see sosDetailsQueue): kept on
+  // the phone, carried by every POST / heartbeat, retried until accepted.
+  const detailsQueueRef      = useRef(createSosDetailsQueue({
+    load: () => loadJson<unknown>(SOS_DETAILS_KEY),
+    save: (value) => saveJson(SOS_DETAILS_KEY, value),
+    clear: () => removeJson(SOS_DETAILS_KEY),
+  }));
   const pollTimerRef         = useRef<ReturnType<typeof setInterval> | null>(null);
   const pollInFlightRef      = useRef(false);
   const lastStatusAtRef      = useRef(0);
@@ -302,6 +327,12 @@ export function AppStateProvider({ children }: { children: ReactNode }) {
   useEffect(() => {
     sessionTokenRef.current = session?.token ?? null;
   }, [session]);
+
+  // The details card follows the details queue.
+  useEffect(() => {
+    setSosDetails(detailsQueueRef.current.state());
+    return detailsQueueRef.current.subscribe(setSosDetails);
+  }, []);
 
   // A saved login can outlive its account or the server's signing key. Rescuers
   // are checked by their own session guard.
@@ -560,6 +591,8 @@ export function AppStateProvider({ children }: { children: ReactNode }) {
       // Stop syncing; the local Bluetooth beacon keeps running.
       clearSosCredentials();
       stopHeartbeat();
+      // The details can no longer reach this SOS.
+      detailsQueueRef.current.drop();
       // With no server SOS left, a photo that never arrived can't be delivered.
       if (sosPhotoSentToRef.current === null) failSosPhoto(generation, 'SOS closed on the server');
       setSosServerStatus(null);
@@ -661,6 +694,75 @@ export function AppStateProvider({ children }: { children: ReactNode }) {
     void uploadSosPhoto(generation);
   }
 
+  // ─── SOS details (what the citizen needs) ──────────────────────────────────
+
+  /** The fields the details add to a POST / heartbeat body (none when there are no details). */
+  function detailsBody(details: SosDetailsPayload | null): { needs?: number; description?: string } {
+    return details ? { needs: details.needs, description: details.description } : {};
+  }
+
+  /** Reports a POST / heartbeat to the details queue; sends again if it missed a newer edit. */
+  function noteDetailsSend(details: SosDetailsPayload | null, ok: boolean) {
+    const queue = detailsQueueRef.current;
+    queue.noteSend(details ? details.version : null, ok);
+    if (queue.flushDue()) setTimeout(() => void flushSosDetails(), 0);
+  }
+
+  /**
+   * Sends waiting details now with a heartbeat PUT (same body as the heartbeat,
+   * plus the details). Without a server SOS yet, the POST retry carries them.
+   */
+  async function flushSosDetails() {
+    const queue = detailsQueueRef.current;
+    if (!queue.pending() || !sosActiveRef.current) return;
+    const type = sosTypeRef.current;
+    const id = sosIdRef.current;
+    const key = sosOwnerKeyRef.current;
+    if (!type || !id || !key) return;
+    // A heartbeat on its way carries the newest details, or reports back to
+    // noteDetailsSend, which sends again.
+    if (heartbeatInFlightRef.current) return;
+    const generation = sosGenerationRef.current;
+    heartbeatInFlightRef.current = true;
+    lastSendAttemptAtRef.current = Date.now();
+    try {
+      // The position the phone has now, else the one the server has: a null
+      // position would clear the map pin.
+      await putSosHeartbeat(type, coordsRef.current ?? lastSentPositionRef.current, generation, id, key);
+    } finally {
+      heartbeatInFlightRef.current = false;
+    }
+  }
+
+  /** The citizen pressed Send details on the active SOS. */
+  function sendSosDetails(chipIds: string[], description: string) {
+    if (!sosActiveRef.current) return;
+    const type = sosTypeRef.current;
+    const kept = keepChipsFor(chipIds, type);
+    detailsQueueRef.current.edit({
+      chipIds: kept,
+      description: sanitizeDescription(description),
+      needs: chipsToNeeds(kept, type),
+    });
+    void flushSosDetails();
+  }
+
+  // While the SOS is on, waiting details are re-sent when no request carried
+  // them for 30 s (checked every 5 s), and at once when the app comes back.
+  useEffect(() => {
+    if (!sosActive) return;
+    const timer = setInterval(() => {
+      if (detailsQueueRef.current.flushDue()) void flushSosDetails();
+    }, SOS_TICK_MS);
+    const appStateSub = AppState.addEventListener('change', (state) => {
+      if (state === 'active' && detailsQueueRef.current.pending()) void flushSosDetails();
+    });
+    return () => {
+      clearInterval(timer);
+      appStateSub.remove();
+    };
+  }, [sosActive]);
+
   // ─── Server calls ─────────────────────────────────────────────────────────
 
   /** Sends the saved cancels (DELETE /api/sos/:id); what fails stays for later. */
@@ -738,6 +840,7 @@ export function AppStateProvider({ children }: { children: ReactNode }) {
     const token = sessionTokenRef.current;
     if (!token) {
       reportSendFailure(mode, SIGN_IN_AGAIN_MSG);
+      noteDetailsSend(null, false);
       void uploadSosPhoto(generation);
       return;
     }
@@ -746,10 +849,13 @@ export function AppStateProvider({ children }: { children: ReactNode }) {
       if (mode === 'initial') {
         addLog('info', 'Offline session — SOS not sent to the server (Bluetooth still active)');
       }
+      noteDetailsSend(null, false);
       return;
     }
     if (postInFlightRef.current) return;
     postInFlightRef.current = true;
+    // What the citizen said they need, when they already said it.
+    const details = detailsQueueRef.current.payload();
 
     // Use real coords if available; otherwise send null so the server stores
     // the SOS as "location unavailable" instead of a bogus 0,0 pin.
@@ -768,12 +874,14 @@ export function AppStateProvider({ children }: { children: ReactNode }) {
           disasterType: type,
           lat,
           lng,
+          ...detailsBody(details),
         }),
       });
 
       if (response.status === 401) {
         if (sosGenerationRef.current === generation) {
           reportSendFailure(mode, SIGN_IN_AGAIN_MSG);
+          noteDetailsSend(details, false);
           // Shows a waiting photo as "retrying" (it goes up once a POST succeeds).
           void uploadSosPhoto(generation);
         }
@@ -803,6 +911,7 @@ export function AppStateProvider({ children }: { children: ReactNode }) {
       sosOwnerKeyRef.current = ownerKey;
       persistSos();
       reportSendSuccess(mode, position);
+      noteDetailsSend(details, true);
       applyServerStatus(
         parseStatusPayload(data) ?? { status: 'active', rescuerName: null, rescuer: null },
         generation,
@@ -814,6 +923,7 @@ export function AppStateProvider({ children }: { children: ReactNode }) {
       console.error('Failed to post citizen SOS GPS', error);
       if (sosGenerationRef.current === generation) {
         reportSendFailure(mode, 'Could not reach server to place SOS on web map (BLE still active)');
+        noteDetailsSend(details, false);
         void uploadSosPhoto(generation);
       }
     } finally {
@@ -821,7 +931,10 @@ export function AppStateProvider({ children }: { children: ReactNode }) {
     }
   }
 
-  /** PUT /api/sos/:id — keeps the server SOS live and returns its status. */
+  /**
+   * PUT /api/sos/:id — keeps the server SOS live and returns its status. Also
+   * carries the citizen's need chips + description once they gave them.
+   */
   async function putSosHeartbeat(
     type: string,
     position: Coords | null,
@@ -829,6 +942,7 @@ export function AppStateProvider({ children }: { children: ReactNode }) {
     id: string,
     key: string,
   ) {
+    const details = detailsQueueRef.current.payload();
     try {
       const response = await fetchWithTimeout(`${API_BASE_URL}/api/sos/${encodeURIComponent(id)}`, {
         method: 'PUT',
@@ -837,12 +951,15 @@ export function AppStateProvider({ children }: { children: ReactNode }) {
           disasterType: type,
           lat: position ? position.lat : null,
           lng: position ? position.lng : null,
+          ...detailsBody(details),
         }),
       });
       if (sosGenerationRef.current !== generation || sosIdRef.current !== id) return;
 
       if (response.status === 409) {
-        // Resolved or cancelled on the server; it never reopens.
+        // Resolved or cancelled on the server; it never reopens. Details that
+        // did not reach it are dropped quietly.
+        detailsQueueRef.current.drop();
         const payload = parseStatusPayload(await readJson(response));
         applyServerStatus(payload ?? { status: 'cancelled', rescuerName: null, rescuer: null }, generation);
         return;
@@ -858,12 +975,14 @@ export function AppStateProvider({ children }: { children: ReactNode }) {
       }
 
       reportSendSuccess('heartbeat', position);
+      noteDetailsSend(details, true);
       const payload = parseStatusPayload(await readJson(response));
       if (payload) applyServerStatus(payload, generation);
     } catch (error) {
       console.error('SOS heartbeat failed', error);
       if (sosGenerationRef.current === generation) {
         reportSendFailure('heartbeat', 'Could not reach server to place SOS on web map (BLE still active)');
+        noteDetailsSend(details, false);
       }
     }
   }
@@ -1092,6 +1211,12 @@ export function AppStateProvider({ children }: { children: ReactNode }) {
       beaconSessionRef.current = null;
       addLog('sos', `SOS started — ${type.toUpperCase()} emergency`);
     }
+    // A new SOS has no details yet (never waits); a resumed one gets back what
+    // the citizen said before the restart, so its first send carries it.
+    const detailsReady = detailsQueueRef.current.begin(
+      sosDetailsKey(clientIdRef.current, sosStartedAtRef.current),
+      resume !== null,
+    );
     if (beaconSessionRef.current === null) {
       // A new SOS gets a session byte unlike the last one this phone sent.
       const startGeneration = sosGenerationRef.current;
@@ -1109,7 +1234,7 @@ export function AppStateProvider({ children }: { children: ReactNode }) {
     // up the Bluetooth beacon, which is the only path when there is no internet.
     const generation = sosGenerationRef.current;
     void (async () => {
-      const position = await refreshCoords();
+      const [position] = await Promise.all([refreshCoords(), detailsReady]);
       // Stopped while waiting for GPS — don't post or start the heartbeat.
       if (sosGenerationRef.current !== generation) return;
       const resumedId = sosIdRef.current;
@@ -1194,6 +1319,8 @@ export function AppStateProvider({ children }: { children: ReactNode }) {
     void removeJson(SAVED_SOS_KEY);
     stopHeartbeat();
     clearSosPhoto();
+    // The SOS ended: details still waiting are dropped.
+    detailsQueueRef.current.end();
     setSosRescuerPosition(null);
     setDisasterType(null);
     setBluetoothOn(false);
@@ -1238,7 +1365,7 @@ export function AppStateProvider({ children }: { children: ReactNode }) {
       value={{
         sosActive, disasterType, bluetoothOn, gpsLocked, gpsStatus, coords, log,
         sosServerStatus, sosRescuerName, sosRescuerPosition, sosPhotoStatus, sosPhotoUri,
-        startBeacon, stopBeacon, attachSosPhoto, dismissSosStatus,
+        sosDetails, startBeacon, stopBeacon, attachSosPhoto, sendSosDetails, dismissSosStatus,
       }}
     >
       {children}

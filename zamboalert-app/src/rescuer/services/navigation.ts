@@ -26,12 +26,27 @@ export const WALKING_SPEED_MPS = 1.4;
 export const HEADING_MIN_SPEED_MPS = 0.7;
 /** Moves shorter than this between fixes give no usable bearing. */
 export const HEADING_MIN_MOVE_M = 3;
-/** Farther than this from the drawn road route counts as off route. */
+/** A target that moved farther than this since its route was drawn makes the route stale. */
 export const OFF_ROUTE_M = 40;
+/**
+ * Farther than this from the drawn road route counts as off route (or the
+ * rescuer's GPS accuracy, if larger: see `offRouteThresholdM`).
+ */
+export const OFF_ROUTE_MIN_M = 25;
 /** A road route older than this is fetched again. */
 export const ROUTE_MAX_AGE_MS = 60_000;
-/** Never ask for a route more often than this. */
+/** Never ask for a route more often than this (no route yet, old route, target moved). */
 export const REROUTE_MIN_INTERVAL_MS = 15_000;
+/** Off route, a new route may be asked for this soon after the previous request. */
+export const REROUTE_OFF_ROUTE_MIN_INTERVAL_MS = 8_000;
+/** Closer than this (straight line) the route is a direct line, no road route. */
+export const CLOSE_DIRECT_M = 60;
+/** A direct line switches back to a road route only farther than this. */
+export const CLOSE_ROAD_M = 90;
+/** A target position older than this is drawn faded. */
+export const TARGET_STALE_MS = 60_000;
+/** The last leg (road end -> pin) is added when the route ends farther than this from the pin. */
+export const LAST_LEG_MIN_M = 2;
 /** Arrival counts within this distance (or the GPS accuracy, if larger). */
 export const ARRIVAL_RADIUS_M = 20;
 /** Tapping an SOS pin this close (or within the GPS accuracy) opens its status. */
@@ -191,6 +206,67 @@ export function remainingRoadM(point: LatLng, line: RoutePoint[], target: LatLng
   return along + distanceM({ lat: end[0], lng: end[1] }, target);
 }
 
+const MIN_STEP_M = 0.5;
+const toPoint = (p: LatLng): RoutePoint => [p.lat, p.lng];
+const toLatLng = (p: RoutePoint): LatLng => ({ lat: p[0], lng: p[1] });
+
+/**
+ * The line to draw from the rescuer to the target along a road route, redone
+ * on each position with no network call: it starts exactly at `dot`, goes to
+ * the closest spot on the route (dropping the points already passed), on along
+ * the rest of the route, then to the target when the route ends more than 2 m
+ * from it (road end -> pin). Past the route's end it is the straight line
+ * dot -> target; with no route as well. [lat, lng] points.
+ */
+export function buildRouteLine(dot: LatLng, coords: RoutePoint[] | null | undefined, target: LatLng): RoutePoint[] {
+  const out: RoutePoint[] = [toPoint(dot)];
+  const push = (p: RoutePoint) => {
+    if (distanceM(toLatLng(out[out.length - 1]), toLatLng(p)) >= MIN_STEP_M) out.push(p);
+  };
+  const line = Array.isArray(coords) ? coords : [];
+  const p = projectOnPolyline(dot, line);
+  if (p) {
+    if (line.length === 1) {
+      push(line[0]);
+    } else if (!(p.segment === line.length - 2 && p.t >= 1)) {
+      const a = line[p.segment];
+      const b = line[p.segment + 1];
+      push([a[0] + (b[0] - a[0]) * p.t, a[1] + (b[1] - a[1]) * p.t]);
+      for (let i = p.segment + 1; i < line.length; i++) push(line[i]);
+    }
+  }
+  const last = out[out.length - 1];
+  if (out.length === 1 || distanceM(toLatLng(last), target) > LAST_LEG_MIN_M) out.push(toPoint(target));
+  return out;
+}
+
+/**
+ * True while the straight distance calls for a direct line instead of a road
+ * route: under 60 m, and once direct, until farther than 90 m (no flicker).
+ * An unknown distance keeps the current mode.
+ */
+export function isDirectRange(straightM: number | null | undefined, wasDirect: boolean): boolean {
+  if (typeof straightM !== 'number' || !Number.isFinite(straightM)) return wasDirect;
+  return wasDirect ? straightM <= CLOSE_ROAD_M : straightM < CLOSE_DIRECT_M;
+}
+
+/** A route answer with its duration replaced by the walking time for its distance. */
+export function withWalkingEta(route: ParsedRoute): ParsedRoute {
+  return { ...route, durationS: straightEtaS(route.distanceM) };
+}
+
+/** True when the target's position (ms) is known and older than 60 s. */
+export function isTargetFixStale(fixAt: number | null | undefined, now: number): boolean {
+  if (typeof fixAt !== 'number' || !Number.isFinite(fixAt)) return false;
+  return now - fixAt > TARGET_STALE_MS;
+}
+
+/** Off-route distance: 25 m, or the rescuer's GPS accuracy when larger. */
+export function offRouteThresholdM(accuracyM?: number | null): number {
+  const accuracy = typeof accuracyM === 'number' && Number.isFinite(accuracyM) && accuracyM > 0 ? accuracyM : 0;
+  return Math.max(OFF_ROUTE_MIN_M, accuracy);
+}
+
 /** The route's own duration, scaled by how much of its distance is left. */
 export function scaledRouteEtaS(remainingM: number, routeDistanceM: number, routeDurationS: number): number {
   if (!Number.isFinite(remainingM) || remainingM <= 0) return 0;
@@ -227,11 +303,28 @@ export function parseOsrmRoute(data: unknown): ParsedRoute | null {
   return { coords, distanceM: distance, durationS: duration };
 }
 
-/** OSRM public demo server route URL (driving profile, full GeoJSON geometry). */
+/**
+ * OSRM public demo server route URL (driving profile, full GeoJSON geometry).
+ * That server ignores the foot profile: its duration is a car's, so only its
+ * geometry and distance are used (`withWalkingEta`).
+ */
 export function osrmRouteUrl(from: LatLng, to: LatLng): string {
   const f = (n: number) => n.toFixed(6);
   return (
     'https://router.project-osrm.org/route/v1/driving/' +
+    `${f(from.lng)},${f(from.lat)};${f(to.lng)},${f(to.lat)}` +
+    '?overview=full&geometries=geojson'
+  );
+}
+
+/**
+ * Walking route URL (OSRM foot profile at routing.openstreetmap.de, full
+ * GeoJSON geometry, same answer shape as `osrmRouteUrl`).
+ */
+export function walkRouteUrl(from: LatLng, to: LatLng): string {
+  const f = (n: number) => n.toFixed(6);
+  return (
+    'https://routing.openstreetmap.de/routed-foot/route/v1/foot/' +
     `${f(from.lng)},${f(from.lat)};${f(to.lng)},${f(to.lat)}` +
     '?overview=full&geometries=geojson'
   );
@@ -277,21 +370,61 @@ export interface RerouteInput {
   route: { coords: RoutePoint[]; fetchedAt: number; target?: LatLng | null } | null;
   /** Current target: a route drawn to where it was before it moved is stale. */
   target?: LatLng | null;
+  /** The rescuer's GPS accuracy (m): off route only farther than this (or 25 m). */
+  accuracy?: number | null;
+}
+
+/** Why a route needs redoing (see `rerouteReason`). */
+export type RerouteReason = 'off-route' | 'no-route' | 'too-old' | 'target-moved';
+
+/**
+ * Why the route needs redoing, ignoring how long ago it was last asked for:
+ * off route by more than 25 m (or the GPS accuracy, if larger), none yet,
+ * older than 60 s, or the target moved more than 40 m since; null when it
+ * still fits or there is no valid position.
+ */
+export function rerouteReason({
+  now,
+  position,
+  route,
+  target,
+  accuracy,
+}: Omit<RerouteInput, 'lastAttemptAt'>): RerouteReason | null {
+  if (!position || !isValidLatLng(position)) return null;
+  const hasRoute = Boolean(route && Array.isArray(route.coords) && route.coords.length >= 2);
+  if (hasRoute && route && distanceToPolylineM(position, route.coords) > offRouteThresholdM(accuracy)) return 'off-route';
+  if (!hasRoute || !route) return 'no-route';
+  if (now - route.fetchedAt > ROUTE_MAX_AGE_MS) return 'too-old';
+  if (target && route.target && isValidLatLng(target) && distanceM(target, route.target) > OFF_ROUTE_M) return 'target-moved';
+  return null;
 }
 
 /**
  * True when a new road route should be requested: none yet, off route by more
- * than 40 m, older than 60 s, or the target moved more than 40 m since. Never
- * within 15 s of the previous request, and never without a position.
+ * than 25 m (or the GPS accuracy, if larger), older than 60 s, or the target
+ * moved more than 40 m since. Off route, never within 8 s of the previous
+ * request; otherwise never within 15 s. Never without a position.
  */
-export function shouldReroute({ now, lastAttemptAt, position, route, target }: RerouteInput): boolean {
-  if (!position || !isValidLatLng(position)) return false;
-  if (lastAttemptAt !== null && now - lastAttemptAt < REROUTE_MIN_INTERVAL_MS) return false;
-  if (!route || !Array.isArray(route.coords) || route.coords.length < 2) return true;
-  if (now - route.fetchedAt > ROUTE_MAX_AGE_MS) return true;
-  if (distanceToPolylineM(position, route.coords) > OFF_ROUTE_M) return true;
-  if (target && route.target && isValidLatLng(target) && distanceM(target, route.target) > OFF_ROUTE_M) return true;
-  return false;
+export function shouldReroute({ now, lastAttemptAt, position, route, target, accuracy }: RerouteInput): boolean {
+  const reason = rerouteReason({ now, position, route, target, accuracy });
+  if (!reason) return false;
+  const since = lastAttemptAt === null ? Number.POSITIVE_INFINITY : now - lastAttemptAt;
+  return since >= (reason === 'off-route' ? REROUTE_OFF_ROUTE_MIN_INTERVAL_MS : REROUTE_MIN_INTERVAL_MS);
+}
+
+/** An offline (on-phone) route is redone at most this often. */
+export const OFFLINE_REROUTE_MIN_INTERVAL_MS = 3_000;
+
+/**
+ * True when the offline route should be computed again on the phone: for any
+ * `rerouteReason` (no route, off route, older than 60 s, target moved), at
+ * most once per 3 s since the last local computation (`lastAttemptAt`, null
+ * if none yet). No network, so the 8 s / 15 s request spacing does not apply.
+ */
+export function shouldRecomputeOfflineRoute(input: RerouteInput): boolean {
+  if (!rerouteReason(input)) return false;
+  const { now, lastAttemptAt } = input;
+  return lastAttemptAt === null || now - lastAttemptAt >= OFFLINE_REROUTE_MIN_INTERVAL_MS;
 }
 
 /** True when the rescuer is within `radiusM` (or the GPS accuracy, if larger) of the target. */

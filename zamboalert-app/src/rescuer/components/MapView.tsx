@@ -10,13 +10,24 @@ import { scaleFont } from '../../theme/fontScale';
 import type { PodTelemetry } from '../services/telemetry';
 import type { RescuerCoords } from '../services/rescuerLocation';
 import type { SosRouteView } from '../utils/useSosRoute';
-import { bearingDeg, compassLabel, distanceM, formatDistance, formatEta, isNavigableVictim } from '../services/navigation';
+import {
+  bearingDeg,
+  compassLabel,
+  distanceM,
+  formatDistance,
+  formatEta,
+  hasArrived,
+  isNavigableVictim,
+} from '../services/navigation';
 import { situationLabel } from '../services/sosResolution';
 import { mapPodPayload } from '../services/podOwnership';
 import { DISASTERS, disasterKey } from '../../theme/disasters';
 import { formatFixAge } from '../services/sosFix';
 import { GpsMap, type GpsMapStatus, type GpsMapVictim } from './GpsMap';
 import { offlineMapBadge } from '../services/offlineMapRegion';
+import { CitizenNeeds, LevelBadge, reasonsLine, type SosQueueInfo } from './SosQueueBadges';
+import { closeRangeGuide, isCloseRangeTarget } from '../services/closeRange';
+import { OFFLINE_ROUTE_CREDIT } from '../services/offlineRouter';
 
 
 function situationChipColors(situation: string | null | undefined) {
@@ -44,7 +55,16 @@ export function MapView({
   route = null,
   routeTargetCard = null,
   onClearSelection,
+  queueInfo = {},
+  onTogglePin,
+  onOpenRadar,
 }: {
+  /** Opens the Radar tab with this SOS selected (close-range SOS card). */
+  onOpenRadar?: (id: string) => void;
+  /** Rescue-queue place of each live SOS, by entry id (sosPriority.ts). */
+  queueInfo?: Record<string, SosQueueInfo>;
+  /** Pins or unpins an SOS "Rescue first"; selection and route stay as they are. */
+  onTogglePin?: (id: string) => void;
   /** Route to the selected SOS (GPS map only); null when none is selected. */
   route?: SosRouteView | null;
   /** Card for a route to an assignment with no pin on the map. */
@@ -221,21 +241,51 @@ export function MapView({
       ? { distance: distanceM(rescuerGps, route.target), bearing: bearingDeg(rescuerGps, route.target) }
       : null;
   const bottomCardShown = isGps ? Boolean(selectedMapVictim || assignmentCard) : Boolean(selectedV);
+  // The selected live SOS's place in the rescue queue (none for a safe one).
+  const selectedQueue =
+    selectedMapVictim && selectedMapVictim.isLive ? queueInfo[selectedMapVictim.id] ?? null : null;
+
+  // Selected SOS heard only by this phone over Bluetooth, no GPS: no route,
+  // a close-range ring around the rescuer instead (closeRange.ts). It goes
+  // once the citizen's GPS arrives (the entry becomes navigable).
+  const closeRange =
+    selectedMapVictim && isCloseRangeTarget(selectedMapVictim)
+      ? closeRangeGuide(selectedMapVictim.signalStrength, selectedMapVictim.signalTrend)
+      : null;
+  const closeRing =
+    closeRange && rescuerGps
+      ? { radiusM: closeRange.radiusM, color: closeRange.color, pulseMs: closeRange.pulseMs }
+      : null;
 
   // Line 4 of the card: how the route is drawn, or why there is none.
   const routeLine = (() => {
     if (!selectedMapVictim && !assignmentCard) return null;
     if (selectedMapVictim && !selectedMapVictim.isLive) return null;
+    if (closeRange) return closeRange.line;
     if (selectedMapVictim && !isNavigableVictim(selectedMapVictim)) {
       return selectedMapVictim.hasLocation
         ? `Approximate location · ${selectedMapVictim.approxNote || 'pod has no GPS fix'} · no route`
         : 'No location for this SOS · no route';
     }
     if (!route || !rescuerGps) return 'Waiting for your GPS fix to draw the route';
-    if (route.mode === 'road') return `Road route · ~${route.etaS !== null ? formatEta(route.etaS) : '—'}`;
-    if (route.pending) return 'Finding road route…';
-    return 'Straight line · offline';
+    const toPin = distanceM(rescuerGps, route.target);
+    const how = (() => {
+      if (hasArrived(toPin, rescuerGps.accuracy)) return `You're here · ${formatDistance(toPin)}`;
+      if (route.mode === 'road') {
+        const eta = route.etaS !== null ? formatEta(route.etaS) : '—';
+        return route.source === 'offline' ? `Road route (offline map) · ~${eta}` : `Road route · ~${eta}`;
+      }
+      if (route.mode === 'direct') return `Direct line · ${formatDistance(toPin)}`;
+      if (route.pending) return 'Finding road route…';
+      return 'Straight line · offline';
+    })();
+    // How old the citizen's position is, when known ("12 s ago" -> "12 s old").
+    const age = formatFixAge(route.fixAt, nowMs);
+    return age ? `${how} · position ${age.replace(/ ago$/, ' old')}` : how;
   })();
+  // A road route from the bundled street graph (OpenStreetMap data) is on the map.
+  const offlineRouteShown =
+    !closeRange && route !== null && route.mode === 'road' && route.source === 'offline' && route.route !== null;
 
   const renderDistanceLine = (fromMe: { distance: number; bearing: number } | null) => (
     <Mono style={localStyles.cardDistance}>
@@ -479,10 +529,15 @@ export function MapView({
               pods={podPayload.pods}
               ownPod={podPayload.ownPod}
               rescuer={rescuerGps}
-              route={route ? { id: route.id, target: route.target, route: route.route, mode: route.mode } : null}
+              route={
+                route
+                  ? { id: route.id, target: route.target, route: route.route, mode: route.mode, fixAt: route.fixAt }
+                  : null
+              }
               hasSelectedVictim={victimGpsList.some((v) => v.isSelected)}
               onSelectVictim={onSelectVictim}
               onStatusChange={handleGpsStatus}
+              closeRing={closeRing}
             />
 
             {/* HUD over the map */}
@@ -556,9 +611,59 @@ export function MapView({
                   </Text>
                 ) : null;
               })()}
-              {renderDistanceLine(selectedMapVictim ? selectedFromMe : assignmentFromMe)}
+              {/* A close-range pin sits at the rescuer: "0 m" would be false, so "—". */}
+              {renderDistanceLine(selectedMapVictim ? (closeRange ? null : selectedFromMe) : assignmentFromMe)}
               {routeLine ? <Mono style={localStyles.navModeText}>{routeLine}</Mono> : null}
+              {/* ODbL credit for the bundled street graph, only while its route is drawn. */}
+              {routeLine && offlineRouteShown ? (
+                <Mono style={localStyles.navModeText}>{OFFLINE_ROUTE_CREDIT}</Mono>
+              ) : null}
+              {selectedQueue ? (
+                <View style={localStyles.queueRow}>
+                  <LevelBadge level={selectedQueue.level} />
+                  {selectedQueue.reasons.length > 0 ? (
+                    <Mono style={localStyles.queueReasons} numberOfLines={2}>
+                      {reasonsLine(selectedQueue.reasons)}
+                    </Mono>
+                  ) : null}
+                </View>
+              ) : null}
+              {/* What the citizen said they need (server SOS only), as plain text. */}
+              {selectedMapVictim && selectedMapVictim.isLive ? (
+                <CitizenNeeds
+                  needs={selectedMapVictim.needs}
+                  description={selectedMapVictim.description}
+                  ageNote={selectedMapVictim.needsAgeNote}
+                />
+              ) : null}
             </View>
+            {selectedMapVictim && selectedQueue && onTogglePin ? (
+              <TouchableOpacity
+                onPress={() => onTogglePin(selectedMapVictim.id)}
+                style={[localStyles.pinBtn, selectedQueue.pinned ? localStyles.pinBtnOn : null]}
+                accessibilityRole="button"
+                accessibilityState={{ selected: selectedQueue.pinned }}
+                accessibilityLabel={
+                  selectedQueue.pinned
+                    ? `Unpin ${selectedMapVictim.matchName || selectedMapVictim.label} from rescue first`
+                    : `Pin ${selectedMapVictim.matchName || selectedMapVictim.label} to rescue first`
+                }
+              >
+                <Text style={[localStyles.pinBtnText, selectedQueue.pinned ? localStyles.pinBtnTextOn : null]}>
+                  {selectedQueue.pinned ? '★ Pinned' : '★ Rescue first'}
+                </Text>
+              </TouchableOpacity>
+            ) : null}
+            {selectedMapVictim && closeRange && onOpenRadar ? (
+              <TouchableOpacity
+                onPress={() => onOpenRadar(selectedMapVictim.id)}
+                style={localStyles.openRadarBtn}
+                accessibilityRole="button"
+                accessibilityLabel={`Open radar to find ${selectedMapVictim.matchName || selectedMapVictim.label} by Bluetooth signal`}
+              >
+                <Text style={localStyles.openRadarText}>Open radar</Text>
+              </TouchableOpacity>
+            ) : null}
             <View style={styles.navActionRow}>
               <TouchableOpacity
                 onPress={() => onClearSelection?.()}
@@ -835,6 +940,60 @@ function createLocalStyles(scale: number) {
       fontSize: f(12),
       fontWeight: '600',
       color: '#374151',
+      textAlign: 'center',
+    },
+    // Rescue queue on the selected SOS card: level, reasons, "Rescue first".
+    queueRow: {
+      flexDirection: 'row',
+      alignItems: 'center',
+      flexWrap: 'wrap',
+      gap: 6,
+      marginTop: 6,
+    },
+    queueReasons: {
+      flexShrink: 1,
+      fontSize: f(11),
+      color: '#374151',
+    },
+    pinBtn: {
+      minHeight: 44,
+      paddingVertical: 8,
+      paddingHorizontal: 12,
+      borderRadius: 10,
+      borderWidth: 1,
+      borderColor: '#f59e0b',
+      backgroundColor: '#ffffff',
+      alignItems: 'center',
+      justifyContent: 'center',
+    },
+    pinBtnOn: {
+      backgroundColor: '#f59e0b',
+    },
+    pinBtnText: {
+      fontSize: f(12),
+      fontWeight: '600',
+      color: '#b45309',
+      textAlign: 'center',
+    },
+    pinBtnTextOn: {
+      color: '#111827',
+    },
+    // "Open radar" on a close-range SOS card (no GPS, heard over Bluetooth).
+    openRadarBtn: {
+      minHeight: 44,
+      paddingVertical: 8,
+      paddingHorizontal: 12,
+      borderRadius: 10,
+      borderWidth: 1,
+      borderColor: '#2563eb',
+      backgroundColor: '#ffffff',
+      alignItems: 'center',
+      justifyContent: 'center',
+    },
+    openRadarText: {
+      fontSize: f(12),
+      fontWeight: '600',
+      color: '#1d4ed8',
       textAlign: 'center',
     },
     // Full-bleed map: fills the tab area instead of sitting in a card.

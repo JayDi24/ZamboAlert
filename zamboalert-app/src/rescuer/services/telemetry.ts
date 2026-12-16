@@ -1,6 +1,7 @@
 import { API_BASE_URL } from '../../config';
 import { fetchWithTimeout } from '../../services/fetchWithTimeout';
 import type { PodVictim } from './podVictims';
+import { sanitizeDescription, sanitizeNeeds } from '../../services/sosNeeds';
 
 /** A read that takes longer gives up, so a dead link fails fast and the next poll runs. */
 export const TELEMETRY_TIMEOUT_MS = 10_000;
@@ -81,6 +82,28 @@ export interface CitizenSosReport {
   acceptedAt: string | null;
   arrivedAt: string | null;
   resolvedAt: string | null;
+  /**
+   * What the citizen said they need: bitmask 0-255 (src/services/sosNeeds.ts),
+   * 0 = none or an older server without the field.
+   */
+  needs: number;
+  /** The citizen's own words, plain text (max 140); null when none. */
+  description: string | null;
+}
+
+/**
+ * One GET /api/sos item with `needs` and `description` made safe: the mask
+ * 0-255 (anything else 0) and the text flattened to one plain line ('' -> null).
+ * An older server without the fields gives needs 0 and description null.
+ */
+export function parseCitizenSos(item: unknown): CitizenSosReport {
+  const raw = (typeof item === 'object' && item !== null ? item : {}) as Record<string, unknown>;
+  const description = sanitizeDescription(raw.description);
+  return {
+    ...(raw as unknown as CitizenSosReport),
+    needs: sanitizeNeeds(raw.needs),
+    description: description ? description : null,
+  };
 }
 
 /** Thrown by the telemetry reads when the backend rejects the session token (401/403). */
@@ -164,5 +187,5 @@ export async function fetchCitizenSos(token: string): Promise<CitizenSosReport[]
   if (!Array.isArray(payload)) {
     throw new Error('Citizen SOS response was not a list.');
   }
-  return payload as CitizenSosReport[];
+  return payload.map(parseCitizenSos);
 }

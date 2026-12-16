@@ -33,6 +33,7 @@ import { VictimStatusModal } from "../components/VictimStatusModal";
 import { STATUS_REACH_M, distanceM, hasArrived, isNavigableVictim } from "../services/navigation";
 import { liveVictims as podVictimsInRange } from "../services/podVictims";
 import { SosRouteTarget, useSosRoute } from "../utils/useSosRoute";
+import { preloadWalkGraph } from "../services/offlineRouter";
 import { assignmentKey } from "../services/assignmentQueue";
 import {
   ResolvedSos,
@@ -71,6 +72,22 @@ import { sameSosCitizen } from "../../services/sosBeacon";
 import { FIX_RANK, betterFix, fixFields, sameBeaconSession, toMs, validFix } from "../services/sosFix";
 import { storeKeyFor } from "../services/logOutbox";
 import { loadJson, saveJson } from "../../services/localStore";
+import { rankSosQueue } from "../services/sosPriority";
+import {
+  type SeenTimes,
+  firstSeenTimes,
+  isPinned,
+  pinnedIdList,
+  carryPinsToSameCitizen,
+  carrySelectionToSameCitizen,
+  type SelectedSosWho,
+  prunePins,
+  togglePin,
+  trackFirstSeen,
+} from "../services/sosQueueState";
+import { needsLevel, needsToLabelsByUrgency } from "../../services/sosNeeds";
+import { useSosPins } from "../utils/useSosPins";
+import { LevelBadge, type SosQueueInfo, queueA11yText, reasonsLine } from "../components/SosQueueBadges";
 import DeviceWarningBanner from "../../components/DeviceWarningBanner";
 import {
   useRescuerAssignment,
@@ -121,6 +138,9 @@ function usePersistedMarks<T extends ResolvedSos>(
   return [list, setList] as const;
 }
 
+// Delay before the offline street graph starts loading (see the effect below).
+const WALK_GRAPH_PRELOAD_DELAY_MS = 3_000;
+
 export function MainTabNavigator() {
   const { user: currentUser, session: currentSession, logout } = useAuth();
   const toast = useToast();
@@ -133,7 +153,8 @@ export function MainTabNavigator() {
   const [userPos, setUserPos] = useState({ x: 47, y: 48 });
   const [isNavigating, setIsNavigating] = useState(false);
   // The selected pin; a live SOS with a GPS fix gets a route on the map.
-  const [selectedVictim, setSelectedVictim] = useState("");
+  // Read through `selectedVictim` (below the SOS lists): it follows a merge.
+  const [selectedVictimState, setSelectedVictim] = useState("");
   // Bumped on each selection, so the map fits rescuer + target once per selection.
   const [routeSession, setRouteSession] = useState(0);
   // Route to the current assignment when its target has no pin on the map.
@@ -156,11 +177,21 @@ export function MainTabNavigator() {
   const isRescuerSession = Boolean(currentUser && currentSession && currentUser.role === "rescuer");
   // True while an accepted assignment is not yet reached: GPS runs in navigation mode.
   const [assignmentEnRoute, setAssignmentEnRoute] = useState(false);
+  // True while a route to an SOS is on the map (set below, once the route is known).
+  const [routeNavigating, setRouteNavigating] = useState(false);
   const rescuerCoords = useRescuerGps(isRescuerSession, () => {
     toast.error("Location permission denied", {
       description: "Your position will not be shown on the map or shared.",
     });
-  }, assignmentEnRoute);
+  }, assignmentEnRoute || routeNavigating);
+  // Load the offline street graph (offline road routes) once, a few seconds
+  // after the rescuer screen and GPS have started: it is one block of work.
+  // (InteractionManager is gone from react-native, so a plain delay.)
+  useEffect(() => {
+    if (!isRescuerSession) return;
+    const timer = setTimeout(() => void preloadWalkGraph(), WALK_GRAPH_PRELOAD_DELAY_MS);
+    return () => clearTimeout(timer);
+  }, [isRescuerSession]);
   // Sign out automatically when the backend says this account was deleted or
   // is no longer approved (session check every 30 s, or a rejected location upload).
   const signedOutRef = useRef(false);
@@ -180,7 +211,7 @@ export function MainTabNavigator() {
     if (bleError) toast.error("Bluetooth scan failed", { description: bleError });
   }, [bleError]);
   useRescuerSessionGuard(sessionToken, handleSessionRevoked);
-  useRescuerLocationSync(sessionToken, rescuerCoords, () => handleSessionRevoked());
+  // useRescuerLocationSync is called below the route to the selected SOS (it sends that SOS id).
   const rescuerUserId = isRescuerSession ? currentUser?.id ?? null : null;
   // The pod this rescuer carries (registered on the Pods tab); cached on the phone.
   const myPod = useMyPod(sessionToken, rescuerUserId);
@@ -244,6 +275,10 @@ export function MainTabNavigator() {
     rescuerUserId ? storeKeyFor("zamboalert_rescuer_sos_status", rescuerUserId) : null,
     parseStatusMarks,
     SOS_STATUS_TTL_MS,
+  );
+  // SOS this rescuer pinned "Rescue first" (rescue queue), kept on the phone too.
+  const [sosPins, setSosPins] = useSosPins(
+    rescuerUserId ? storeKeyFor("zamboalert_rescuer_sos_pins", rescuerUserId) : null,
   );
 
   const handleSessionRevokedRef = useRef(handleSessionRevoked);
@@ -558,6 +593,15 @@ export function MainTabNavigator() {
       fixAt: hasCoords ? toMs(sos.lastSeenAt) : null,
       accuracy: null,
       fixSource: null,
+      // What the citizen said they need (server only: the beacon does not
+      // carry it). It raises the queue level and adds reasons; pod and
+      // Bluetooth merges below never overwrite it.
+      needs: sos.needs,
+      needsLevel: needsLevel(sos.needs),
+      needLabels: needsToLabelsByUrgency(sos.needs),
+      description: sos.description,
+      // Offline: these are the last needs received (" · last online update N min ago").
+      needsAgeNote: serverDataAge,
       isLive: true,
     };
   });
@@ -695,6 +739,103 @@ export function MainTabNavigator() {
 
   const allMapVictims = [...liveVictims, ...liveSosVictims];
 
+  // ── The selection follows a merge ──────────────────────────────────────
+  // A selected Bluetooth or pod entry (BLE-/LIVE-) that merged into the same
+  // citizen's server SOS (or a pod entry) takes that entry's id: the
+  // selection moves with it, so the route and close-range ring stay. Only
+  // with exactly one match (sosQueueState.ts); else it is left as before. It
+  // only keeps the rescuer's own tap: nothing is ever selected by itself.
+  const selectedWhoRef = useRef<SelectedSosWho | null>(null);
+  const selectedFound = selectedVictimState
+    ? allMapVictims.find((v) => v.id === selectedVictimState)
+    : undefined;
+  const carriedSelection =
+    selectedVictimState && !selectedFound
+      ? carrySelectionToSameCitizen(selectedWhoRef.current, liveSosVictims)
+      : null;
+  const selectedVictim = carriedSelection ?? selectedVictimState;
+  // Who is selected, kept only while the entry is there (a selection gone for
+  // a while is never revived). Left as it is while a carry waits to be saved.
+  if (!carriedSelection) {
+    selectedWhoRef.current =
+      selectedFound && selectedFound.isLive
+        ? {
+            id: selectedFound.id,
+            matchName: selectedFound.matchName ?? null,
+            matchType: selectedFound.matchType ?? null,
+            beaconSession: selectedFound.beaconSession ?? null,
+          }
+        : null;
+  }
+  useEffect(() => {
+    if (carriedSelection) setSelectedVictim(carriedSelection);
+  }, [carriedSelection]);
+
+  // ── Rescue queue: who to reach first (sosPriority.ts) ──────────────────
+  // It only orders the banner, Radar list and Pods SOS rows and adds badges;
+  // it never selects an SOS or draws a route. Map pins keep their order.
+  const firstSeenRef = useRef<Record<string, SeenTimes>>({});
+  firstSeenRef.current = trackFirstSeen(firstSeenRef.current, liveSosVictims.map((v) => v.id), marksNow);
+  // A pin goes at once when its SOS is resolved or safe, else after a long absence.
+  const pinWho = (v: any) => ({
+    matchName: v.matchName ?? null,
+    matchType: v.matchType ?? null,
+    beaconSession: v.beaconSession ?? null,
+  });
+  const pinEntries = [
+    ...mergedSosVictims
+      .filter((v) => isSosResolved(v, activeResolvedSos, marksNow))
+      .map((v) => ({ id: v.id, serverSosId: v.serverSosId ?? null, closed: true, ...pinWho(v) })),
+    ...liveSosVictims.map((v) => ({
+      id: v.id,
+      serverSosId: v.serverSosId ?? null,
+      closed: String(v.situation || "").toLowerCase() === "safe",
+      ...pinWho(v),
+    })),
+  ];
+  // A pin whose entry id vanished in a merge (BLE-xxx -> server SOS) follows
+  // the one entry that is now the same citizen, keeping its order and times.
+  const activePins = prunePins(
+    carryPinsToSameCitizen(sosPins, pinEntries),
+    pinEntries,
+    marksNow,
+    appRunStartRef.current,
+  );
+  useEffect(() => {
+    if (activePins !== sosPins) setSosPins(activePins);
+  }, [activePins, sosPins, setSosPins]);
+  const assignedSosId =
+    assignment && assignment.targetType === "alert" && assignment.status !== "arrived"
+      ? String(assignment.targetId)
+      : null;
+  const sosQueue = rankSosQueue(liveSosVictims, {
+    now: marksNow,
+    rescuer: rescuerCoords ? { lat: rescuerCoords.lat, lng: rescuerCoords.lng } : null,
+    assignedId: assignedSosId,
+    pinnedIds: pinnedIdList(activePins),
+    firstSeenAt: firstSeenTimes(firstSeenRef.current),
+  });
+  const queueInfoById: Record<string, SosQueueInfo> = {};
+  for (const r of sosQueue) {
+    queueInfoById[r.entry.id] = { rank: r.rank, level: r.level, reasons: r.reasons, pinned: isPinned(activePins, r.entry) };
+  }
+  // Live SOS in queue order; any left out of the queue (safe) after them.
+  const rankedSosVictims = [
+    ...sosQueue.map((r) => r.entry),
+    ...liveSosVictims.filter((v) => !queueInfoById[v.id]),
+  ];
+  const queueInfoForSos = (sosId: string): SosQueueInfo | null => {
+    const r = sosQueue.find((q) => q.entry.id === sosId || q.entry.serverSosId === sosId);
+    return r ? queueInfoById[r.entry.id] : null;
+  };
+  // "Rescue first" on the map card: pins or unpins; selection and route stay.
+  const toggleSosPin = (id: string) => {
+    const entry = liveSosVictims.find((v) => v.id === id);
+    if (!entry) return;
+    setSosPins((prev) => togglePin(prev, entry, Date.now()));
+  };
+  const nextSos = sosQueue.length > 0 ? sosQueue[0] : null;
+
   // A server SOS a pod or this phone hears now is live, whatever the server says.
   const mergedFor = (sosId: string) => mergedSosVictims.find((v) => v.serverSosId === sosId);
   const shownSignal = (sos: CitizenSosReport) => {
@@ -745,7 +886,16 @@ export function MainTabNavigator() {
     // is just the rescuer's own position, so the radar tab's signal guide is
     // more useful for finding it. With the citizen's GPS it opens the map.
     const onlyNearby = victim.signalSource === "direct" && !victim.hasGpsFix;
+    // Tapped on the Map tab (banner): it stays on the map, which shows a
+    // close-range ring around the rescuer and an "Open radar" button.
+    if (victim.isLive && onlyNearby && tab === "map") return;
     setTab(victim.isLive && (!victim.hasLocation || onlyNearby) ? "radar" : "map");
+  };
+
+  // "Open radar" on the map card of a close-range SOS: the same SOS stays selected.
+  const handleOpenRadar = (id: string) => {
+    if (id !== selectedVictim) selectVictim(id);
+    setTab("radar");
   };
 
   // Tapping a pin on the map: a pin already selected, or one the rescuer has
@@ -812,11 +962,29 @@ export function MainTabNavigator() {
   })();
   const routeTarget: SosRouteTarget | null =
     selectedEntry && selectedEntry.isLive && isNavigableVictim(selectedEntry)
-      ? { session: routeSession, lat: selectedEntry.lat as number, lng: selectedEntry.lng as number }
+      ? {
+          session: routeSession,
+          lat: selectedEntry.lat as number,
+          lng: selectedEntry.lng as number,
+          fixAt: typeof selectedEntry.fixAt === "number" ? selectedEntry.fixAt : null,
+        }
       : !selectedEntry && assignmentRouteTarget
       ? { session: routeSession, lat: assignmentRouteTarget.lat, lng: assignmentRouteTarget.lng }
       : null;
   const sosRoute = useSosRoute(rescuerCoords, routeTarget);
+  // The dashboard draws the route to the server SOS this rescuer picked and is
+  // shown a route to; Bluetooth/pod-only entries (no server id) send null.
+  useRescuerLocationSync(
+    sessionToken,
+    rescuerCoords,
+    () => handleSessionRevoked(),
+    selectedEntry && sosRoute !== null ? selectedEntry.serverSosId ?? null : null,
+  );
+  // GPS in navigation mode (1 s fixes) while a route to an SOS is shown.
+  const routeShown = sosRoute !== null;
+  useEffect(() => {
+    setRouteNavigating(routeShown);
+  }, [routeShown]);
 
   // ── Victim status (status modal and Log tab) ───────────────────────────
   /**
@@ -953,29 +1121,58 @@ export function MainTabNavigator() {
         </View>
       )}
 
-      {liveSosVictims.length > 0 && (
-        <TouchableOpacity
-          onPress={() => handleSelectVictim(liveSosVictims[0].id)}
-          style={styles.criticalAlertBanner}
-        >
-          <View style={[styles.row, { flexShrink: 1 }]}>
-            <AlertTriangle size={14} color="#ffffff" style={{ marginRight: 6 }} />
-            <Mono style={styles.criticalAlertText}>
-              {liveSosVictims[0].silentWarning
-                ? "SOS (NO SIGNAL · MAY BE CANCELLED)"
-                : liveSosVictims[0].silent
-                ? "SOS (NO SIGNAL)"
-                : "LIVE SOS"} — {liveSosVictims[0].label}
-              {liveSosVictims[0].hasGpsFix
-                ? ""
-                : liveSosVictims[0].hasLocation
-                ? " · APPROXIMATE LOCATION"
-                : " · LOCATION UNAVAILABLE"}
-            </Mono>
-          </View>
-          <ChevronRight size={14} color="rgba(255,255,255,0.6)" />
-        </TouchableOpacity>
-      )}
+      {/* The #1 of the rescue queue; tapping it only selects it, as before. */}
+      {nextSos && (() => {
+        const next = nextSos.entry;
+        const stateText = next.silentWarning
+          ? "SOS (NO SIGNAL · MAY BE CANCELLED)"
+          : next.silent
+          ? "SOS (NO SIGNAL)"
+          : "LIVE SOS";
+        const queuedText = sosQueue.length > 1 ? ` · ${sosQueue.length} queued` : "";
+        const locationText = next.hasGpsFix
+          ? ""
+          : next.hasLocation
+          ? " · APPROXIMATE LOCATION"
+          : " · LOCATION UNAVAILABLE";
+        const why = reasonsLine(nextSos.reasons);
+        return (
+          <TouchableOpacity
+            onPress={() => handleSelectVictim(next.id)}
+            style={styles.criticalAlertBanner}
+            accessibilityRole="button"
+            accessibilityLabel={`${stateText}${queuedText}. Next: ${next.label}${locationText}. ${queueA11yText(
+              queueInfoById[next.id],
+            )}`}
+          >
+            <View style={[styles.row, { flexShrink: 1, alignItems: "flex-start" }]}>
+              <AlertTriangle size={14} color="#ffffff" style={{ marginRight: 6, marginTop: 1 }} />
+              <View style={{ flexShrink: 1, gap: 4 }}>
+                <Mono style={styles.criticalAlertText}>
+                  {stateText}
+                  {queuedText}
+                </Mono>
+                <View style={[styles.row, { flexWrap: "wrap", gap: 6 }]}>
+                  <View style={[styles.miniBadge, { backgroundColor: "#ffffff" }]}>
+                    <Text style={[styles.miniBadgeText, { color: "#dc2626" }]}>#{nextSos.rank} NEXT</Text>
+                  </View>
+                  <LevelBadge level={nextSos.level} onRed />
+                  <Mono style={[styles.criticalAlertText, { fontWeight: "700" }]}>
+                    {next.label}
+                    {locationText}
+                  </Mono>
+                </View>
+                {why ? (
+                  <Mono style={[styles.criticalAlertText, { fontWeight: "400" }]} numberOfLines={2}>
+                    {why}
+                  </Mono>
+                ) : null}
+              </View>
+            </View>
+            <ChevronRight size={14} color="rgba(255,255,255,0.6)" />
+          </TouchableOpacity>
+        );
+      })()}
 
       {showCriticalAlert && criticalVictim && (
         <TouchableOpacity
@@ -1021,6 +1218,9 @@ export function MainTabNavigator() {
                 : null
             }
             onClearSelection={clearSelection}
+            queueInfo={queueInfoById}
+            onTogglePin={toggleSosPin}
+            onOpenRadar={handleOpenRadar}
           />
         </View>
       ) : (
@@ -1031,7 +1231,11 @@ export function MainTabNavigator() {
       >
         {tab === "radar" && (
           <RadarView
-            victims={allMapVictims}
+            victims={[
+              ...liveVictims,
+              // Live SOS in rescue-queue order, with their place in it.
+              ...rankedSosVictims.map((v) => (queueInfoById[v.id] ? { ...v, queue: queueInfoById[v.id] } : v)),
+            ]}
             selected={selectedVictim}
             onSelect={handleSelectVictim}
           />
@@ -1068,8 +1272,17 @@ export function MainTabNavigator() {
                 merged && merged.fixSource && merged.hasGpsFix && Number.isFinite(merged.lat) && Number.isFinite(merged.lng)
                   ? { lat: merged.lat as number, lng: merged.lng as number, source: merged.fixSource as string }
                   : null;
-              return { ...sos, signal: shownSignal(sos), beaconFix };
-            })}
+              return {
+                ...sos,
+                signal: shownSignal(sos),
+                beaconFix,
+                queue: queueInfoForSos(sos.id),
+                // Offline: the needs shown are the last received.
+                needsAgeNote: serverDataAge,
+              };
+            })
+              // Rescue-queue order; rows not in the queue keep their order after them.
+              .sort((a, b) => (a.queue ? a.queue.rank : Infinity) - (b.queue ? b.queue.rank : Infinity) || 0)}
             onSelectSos={handleSelectVictim}
             assignment={assignment}
             assignmentWarning={assignmentWarning}

@@ -12,6 +12,7 @@ import { AssignmentAction } from '../utils/hooks';
 import { describeSosBeacon } from '../../services/sosBeacon';
 import { normalizePodId, type MyPodLink } from '../services/podOwnership';
 import type { MyPodResult } from '../services/rescuerPod';
+import { CitizenNeeds, QueueMetaRow, reasonsLine, type SosQueueInfo } from '../components/SosQueueBadges';
 
 export interface PodNode {
   id: string;
@@ -47,6 +48,10 @@ interface PodsViewProps {
       signal?: SosSignal;
       /** The citizen's GPS from their Bluetooth beacon when the server has none (or a newer one). */
       beaconFix?: { lat: number; lng: number; source: string } | null;
+      /** Its place in the rescue queue (sosPriority.ts), or null when not in it. */
+      queue?: SosQueueInfo | null;
+      /** "· last online update N min ago" while offline (needs are the last received), else ''. */
+      needsAgeNote?: string;
     }
   >;
   onSelectSos?: (id: string) => void;
@@ -551,6 +556,7 @@ export function PodsView({
                 <View style={styles.podCardLeft}>
                   <PulsingDot color={sos.signal && !sos.signal.live ? "#9ca3af" : "#ef4444"} />
                   <View style={styles.podCardMeta}>
+                    {sos.queue ? <QueueMetaRow info={sos.queue} /> : null}
                     <Mono style={[styles.podCardTitle, { color: '#b91c1c' }]}>
                       CITIZEN SOS: {sos.name || 'Citizen'}
                     </Mono>
@@ -565,6 +571,10 @@ export function PodsView({
                     {sos.signal && !sos.signal.live ? (
                       <Mono style={[styles.podCardSubText, { color: '#b45309' }]}>{sos.signal.text}</Mono>
                     ) : null}
+                    {sos.queue && sos.queue.reasons.length > 0 ? (
+                      <Mono style={[styles.podCardSubText, { color: '#374151' }]}>{reasonsLine(sos.queue.reasons)}</Mono>
+                    ) : null}
+                    <CitizenNeeds needs={sos.needs} description={sos.description} ageNote={sos.needsAgeNote} />
                   </View>
                 </View>
                 <View style={{ backgroundColor: '#dc2626', paddingHorizontal: 8, paddingVertical: 2, borderRadius: 9999 }}>

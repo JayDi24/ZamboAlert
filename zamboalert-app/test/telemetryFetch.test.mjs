@@ -5,6 +5,7 @@ import {
   TelemetryAuthError,
   fetchCitizenSos,
   fetchPodTelemetry,
+  parseCitizenSos,
 } from '../src/rescuer/services/telemetry.ts';
 
 const realFetch = globalThis.fetch;
@@ -25,7 +26,8 @@ const jsonResponse = (status, body) => ({
 test('citizen SOS read returns the list on 200', async () => {
   const restore = stubFetch(async () => jsonResponse(200, [{ id: 'a' }]));
   try {
-    assert.deepEqual(await fetchCitizenSos('t'), [{ id: 'a' }]);
+    // An older server without needs/description: none.
+    assert.deepEqual(await fetchCitizenSos('t'), [{ id: 'a', needs: 0, description: null }]);
   } finally {
     restore();
   }
@@ -80,4 +82,37 @@ test('both reads pass an abort signal, so a hung request gives up', async () => 
   } finally {
     restore();
   }
+});
+
+test('citizen SOS read carries needs and description, made safe', async () => {
+  const restore = stubFetch(async () =>
+    jsonResponse(200, [
+      { id: 'a', name: 'Juan', needs: 3, description: '  Trapped\nunder   the stairs ' },
+      { id: 'b', needs: 256, description: '' },
+      { id: 'c', needs: '2', description: 42 },
+      { id: 'd', needs: 1.5, description: null },
+    ]),
+  );
+  try {
+    const list = await fetchCitizenSos('t');
+    assert.deepEqual(list[0], { id: 'a', name: 'Juan', needs: 3, description: 'Trapped under the stairs' });
+    assert.deepEqual(list.slice(1).map((s) => [s.id, s.needs, s.description]), [
+      ['b', 0, null],
+      ['c', 0, null],
+      ['d', 0, null],
+    ]);
+  } finally {
+    restore();
+  }
+});
+
+test('parseCitizenSos keeps the other fields and caps the description at 140 characters', () => {
+  const long = 'x'.repeat(200);
+  const out = parseCitizenSos({ id: 's1', status: 'active', lat: 6.9, needs: 255, description: long });
+  assert.equal(out.id, 's1');
+  assert.equal(out.status, 'active');
+  assert.equal(out.lat, 6.9);
+  assert.equal(out.needs, 255);
+  assert.equal(out.description.length, 140);
+  assert.deepEqual(parseCitizenSos(null), { needs: 0, description: null });
 });

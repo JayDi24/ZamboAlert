@@ -98,6 +98,7 @@ test('PUT / DELETE / status need the right X-SOS-Key', async () => {
   assert.deepEqual(s.body, {
     id, status: 'active', rescuerName: null,
     assignedAt: null, acceptedAt: null, arrivedAt: null, resolvedAt: null, cancelledAt: null, rescuer: null,
+    needs: 0, description: null,
   });
 });
 
@@ -186,8 +187,8 @@ test('list items have exactly the contract fields (never clientId or ownerKey)',
   assert.ok(items.length > 0);
   const expected = [
     'acceptedAt', 'arrivedAt', 'assignedAt', 'assignedRescuerId', 'assignedRescuerName', 'createdAt',
-    'disasterType', 'hasPhoto', 'id', 'lastSeenAt', 'lat', 'lng', 'name', 'photoAt', 'receivedAt', 'resolvedAt',
-    'stale', 'status',
+    'description', 'disasterType', 'hasPhoto', 'id', 'lastSeenAt', 'lat', 'lng', 'name', 'needs', 'photoAt',
+    'receivedAt', 'resolvedAt', 'stale', 'status',
   ];
   for (const item of items) assert.deepEqual(Object.keys(item).sort(), expected);
   const mine = items.find(s => s.id === id);

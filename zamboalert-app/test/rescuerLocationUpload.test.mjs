@@ -6,6 +6,7 @@ import {
   LOCATION_MAX_UPLOAD_AGE_MS,
   locationUploadBody,
   locationUploadDecision,
+  normalizeTargetSosId,
   uploadFixFrom,
 } from '../src/rescuer/services/rescuerLocation.ts';
 
@@ -59,7 +60,7 @@ test('upload body carries accuracy, heading, speed and the fix age at send time'
   const fix = { lat: 6.9, lng: 122.07, accuracy: 8.5, heading: 270, speed: 1.4, receivedAt: NOW - 2000 };
   assert.deepEqual(
     locationUploadBody(fix, NOW),
-    { lat: 6.9, lng: 122.07, accuracy: 8.5, heading: 270, speed: 1.4, ageMs: 2000 },
+    { lat: 6.9, lng: 122.07, accuracy: 8.5, heading: 270, speed: 1.4, ageMs: 2000, targetSosId: null },
   );
   assert.equal(locationUploadBody(fix, NOW + 15_000).ageMs, 17_000, 'a resend carries the larger age');
   assert.equal('receivedAt' in locationUploadBody(fix, NOW), false, 'the phone clock time is not sent');
@@ -79,4 +80,35 @@ test('upload body nulls values the server would refuse', () => {
   assert.equal(locationUploadBody({ lat: 0, lng: 0, accuracy: null, speed: 250, receivedAt: NOW }, NOW).speed, null);
   assert.equal(locationUploadBody({ lat: 0, lng: 0, accuracy: null, receivedAt: NOW }, NOW).heading, null);
   assert.equal(locationUploadBody({ lat: 0, lng: 0, accuracy: null, heading: 360, receivedAt: NOW }, NOW).heading, 0);
+});
+
+test('upload body carries the SOS the rescuer heads to, trimmed; none or invalid is null', () => {
+  const fix = { lat: 6.9, lng: 122.07, accuracy: 10, receivedAt: NOW };
+  assert.equal(locationUploadBody(fix, NOW, 'sos-123').targetSosId, 'sos-123');
+  assert.equal(locationUploadBody(fix, NOW, '  sos-9 ').targetSosId, 'sos-9');
+  assert.equal(locationUploadBody(fix, NOW).targetSosId, null);
+  assert.equal(locationUploadBody(fix, NOW, null).targetSosId, null);
+  assert.equal(locationUploadBody(fix, NOW, '   ').targetSosId, null);
+  assert.equal(locationUploadBody(fix, NOW, 'x'.repeat(65)).targetSosId, null, 'the server refuses over 64 chars');
+  assert.equal(normalizeTargetSosId('x'.repeat(64)), 'x'.repeat(64));
+  assert.equal(normalizeTargetSosId(42), null);
+  assert.equal(normalizeTargetSosId(undefined), null);
+});
+
+test('a changed target is sent on the next tick; the same target waits for the keep-alive', () => {
+  const fix = { receivedAt: NOW - 20_000 };
+  const sentNone = { receivedAt: fix.receivedAt, at: NOW - 3000, targetSosId: null };
+  assert.equal(locationUploadDecision(fix, sentNone, NOW, null, null), 'skip');
+  assert.equal(locationUploadDecision(fix, sentNone, NOW, null, 'sos-1'), 'send', 'picked an SOS');
+  const sentOne = { ...sentNone, targetSosId: 'sos-1' };
+  assert.equal(locationUploadDecision(fix, sentOne, NOW, null, 'sos-1'), 'skip');
+  assert.equal(locationUploadDecision(fix, sentOne, NOW, null, ' sos-1 '), 'skip', 'compared after trimming');
+  assert.equal(locationUploadDecision(fix, sentOne, NOW, null, 'sos-2'), 'send', 'switched SOS');
+  assert.equal(locationUploadDecision(fix, sentOne, NOW, null, null), 'send', 'route closed');
+  // A last send without the field (older state) counts as no target.
+  assert.equal(locationUploadDecision(fix, { receivedAt: fix.receivedAt, at: NOW - 3000 }, NOW), 'skip');
+  // A target change still never sends a stale or refused fix.
+  const old = { receivedAt: NOW - LOCATION_MAX_UPLOAD_AGE_MS - 1 };
+  assert.equal(locationUploadDecision(old, { ...sentNone, receivedAt: old.receivedAt }, NOW, null, 'sos-1'), 'skip');
+  assert.equal(locationUploadDecision(fix, sentNone, NOW, fix.receivedAt, 'sos-1'), 'skip');
 });

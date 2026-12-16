@@ -161,6 +161,18 @@ function createTables() {
       () => {}
     );
 
+    // The server SOS the rescuer picked on the phone and has a route to (sent
+    // with POST /api/rescuers/me/location as targetSosId), and when it was last
+    // sent (ISO, server time). Not checked against citizen_sos: the dashboard
+    // only compares it to the SOS ids it already shows.
+    const rescuerTargetCols = [
+      'target_sos_id TEXT',
+      'target_sos_at TEXT',
+    ];
+    rescuerTargetCols.forEach(def => {
+      db.run(`ALTER TABLE rescuers ADD COLUMN ${def}`, () => {});
+    });
+
     // ── Citizen phone SOS ─────────────────────────────────────────────────────
     // Persisted so a backend restart does not drop active SOS signals. The
     // phone proves ownership of its row with an ownerKey; only its sha256 is
@@ -194,6 +206,11 @@ function createTables() {
     for (const col of ['beacon_pod', 'beacon_heard_at']) {
       db.run(`ALTER TABLE citizen_sos ADD COLUMN ${col} TEXT`, () => {});
     }
+    // What the citizen says they need: a bitmask 0-255 (bit table in
+    // zamboalert-app/src/services/sosNeeds.ts; 0 = none given) and an optional
+    // plain-text description, at most 140 characters.
+    db.run('ALTER TABLE citizen_sos ADD COLUMN needs INTEGER NOT NULL DEFAULT 0', () => {});
+    db.run('ALTER TABLE citizen_sos ADD COLUMN description TEXT', () => {});
     db.run('CREATE INDEX IF NOT EXISTS idx_citizen_sos_user ON citizen_sos(user_id)');
 
     // One optional photo per SOS. Kept out of citizen_sos so the `SELECT s.*`

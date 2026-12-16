@@ -52,6 +52,10 @@ const CITIZEN_SOS_RESOLVED_MS  = 60 * 60 * 1000;   // 60 min: resolved SOS stay 
 const POD_TTL_MS              = 90 * 1000;         // 90 s
 // A rescuer is online while their app reported within this window (location_updated_at).
 const RESCUER_ONLINE_MS       = 60 * 1000;         // 60 s
+// A rescuer's own SOS pick (targetSosId) shows on the dashboard only while the
+// phone sent it within this long (the app sends it at least every 15 s).
+const RESCUER_TARGET_FRESH_MS = 90 * 1000;         // 90 s
+const TARGET_SOS_ID_MAX_LEN   = 64;
 // Rescuer location fixes: older than this are refused; a phone clock further
 // ahead than the skew is replaced by the server time.
 const LOCATION_MAX_AGE_MS     = 10 * 60 * 1000;    // 10 min
@@ -1052,6 +1056,58 @@ function parseSosLocation(body) {
   return { lat: body.lat, lng: body.lng };
 }
 
+// What the citizen says they need. Same rules as the app's
+// zamboalert-app/src/services/sosNeeds.ts: `needs` is a bitmask 0-255 (bit
+// table there; 0 = none given), `description` is plain text on one line, at
+// most 140 characters.
+const SOS_NEEDS_MAX = 0xff;
+const SOS_DESCRIPTION_MAX = 140;
+
+/** The needs mask as an integer 0-255; anything else is 0. */
+function sanitizeNeeds(value) {
+  if (typeof value !== 'number' || !Number.isInteger(value)) return 0;
+  return value >= 0 && value <= SOS_NEEDS_MAX ? value : 0;
+}
+
+// C0 and C1 control characters, plus the Unicode line and paragraph separators.
+const SOS_DESCRIPTION_CONTROL = /[\u0000-\u001f\u007f-\u009f\u2028\u2029]/g;
+
+/**
+ * The description as stored: control characters and line breaks become
+ * spaces, runs of spaces collapse to one, the ends are trimmed, and it is cut
+ * to 140 characters (whole characters, never half an emoji). Not a string = ''.
+ */
+function sanitizeDescription(text) {
+  if (typeof text !== 'string') return '';
+  const flat = text.replace(SOS_DESCRIPTION_CONTROL, ' ').replace(/\s+/g, ' ').trim();
+  const chars = Array.from(flat);
+  if (chars.length <= SOS_DESCRIPTION_MAX) return flat;
+  return chars.slice(0, SOS_DESCRIPTION_MAX).join('').trim();
+}
+
+/**
+ * The needs fields of an SOS body. Each comes back undefined when the body
+ * leaves it out (or sends null), so a heartbeat without them keeps the stored
+ * values; needs 0 or description '' clears. An empty description is stored as
+ * NULL. Never rejects: a bad value is sanitized (needs 0, description '').
+ */
+function parseSosNeeds(body) {
+  const out = { needs: undefined, description: undefined };
+  if (body.needs !== undefined && body.needs !== null) out.needs = sanitizeNeeds(body.needs);
+  if (body.description !== undefined && body.description !== null) {
+    out.description = sanitizeDescription(body.description) || null;
+  }
+  return out;
+}
+
+/** The needs and description of a citizen_sos row, as every SOS reply shows them. */
+function sosNeedsFields(row) {
+  return {
+    needs: sanitizeNeeds(row.needs),
+    description: typeof row.description === 'string' && row.description ? row.description : null,
+  };
+}
+
 function sosRescuerName(row) {
   const name = `${row.rescuer_first_name || ''} ${row.rescuer_last_name || ''}`.trim();
   return name || null;
@@ -1091,6 +1147,7 @@ function sosStatusObject(row) {
     resolvedAt: row.resolved_at || null,
     cancelledAt: row.cancelled_at || null,
     rescuer: sosRescuerPosition(row),
+    ...sosNeedsFields(row),
   };
 }
 
@@ -1103,6 +1160,7 @@ function sosListItem(row, now) {
     lat: row.lat,
     lng: row.lng,
     disasterType: row.disaster_type,
+    ...sosNeedsFields(row),
     status: row.status,
     createdAt: row.created_at,
     lastSeenAt: row.last_seen_at,
@@ -1123,7 +1181,7 @@ function sosListItem(row, now) {
 async function citizenVirtualPods() {
   const cutoff = new Date(Date.now() - CITIZEN_SOS_TTL_MS).toISOString();
   const rows = await dbAll(
-    `SELECT client_id, name, lat, lng, disaster_type, last_seen_at, beacon_pod, beacon_heard_at FROM citizen_sos
+    `SELECT client_id, name, lat, lng, disaster_type, needs, description, last_seen_at, beacon_pod, beacon_heard_at FROM citizen_sos
      WHERE status IN ${OPEN_SOS_SQL} AND lat IS NOT NULL AND lng IS NOT NULL AND last_seen_at >= ?`,
     [cutoff]
   );
@@ -1135,6 +1193,7 @@ async function citizenVirtualPods() {
     nearestRssi: -45, nearestVictimId: sosShortId(r.client_id || ''),
     victimStatus: 3, hopCount: 0, uptime: 60, loraRssi: -50, loraSnr: 9.0,
     disasterType: typeof r.disaster_type === 'string' && r.disaster_type ? r.disaster_type.toLowerCase() : null,
+    ...sosNeedsFields(r),
     receivedAt: r.last_seen_at,
   }));
 }
@@ -1239,7 +1298,8 @@ async function loadOwnedSos(req, res) {
 }
 
 // POST /api/sos — citizen raises an SOS. The name comes from the account, not
-// the body, so the dashboard shows who really sent it.
+// the body, so the dashboard shows who really sent it. Optional `needs` (mask
+// 0-255) and `description` (max 140 chars) say what the citizen needs.
 app.post('/api/sos', requireCitizen, async (req, res) => {
   const body = req.body || {};
   const clientId = typeof body.clientId === 'string' ? body.clientId.trim().slice(0, 64) : '';
@@ -1248,6 +1308,10 @@ app.post('/api/sos', requireCitizen, async (req, res) => {
   if (!clientId || !DISASTER_TYPES.has(disasterType) || !loc) {
     return res.status(400).json({ message: 'Invalid citizen SOS payload.' });
   }
+  // Optional: what the citizen needs. Sanitized, never a reason to refuse the SOS.
+  const given = parseSosNeeds(body);
+  const needs = given.needs ?? 0;
+  const description = given.description ?? null;
   const acct = req.citizenAccount;
   const userId = String(acct.id);
   const name = `${acct.first_name || ''} ${acct.last_name || ''}`.trim().slice(0, 80) || 'Citizen';
@@ -1272,9 +1336,9 @@ app.post('/api/sos', requireCitizen, async (req, res) => {
       id = `SOS-${crypto.randomBytes(4).toString('hex').toUpperCase()}`;
       try {
         await dbRun(
-          `INSERT INTO citizen_sos (id, client_id, user_id, owner_key_hash, name, lat, lng, disaster_type, status, created_at, last_seen_at)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'active', ?, ?)`,
-          [id, clientId, userId, ownerKeyHash(ownerKey), name, loc.lat, loc.lng, disasterType, now, now]
+          `INSERT INTO citizen_sos (id, client_id, user_id, owner_key_hash, name, lat, lng, disaster_type, needs, description, status, created_at, last_seen_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'active', ?, ?)`,
+          [id, clientId, userId, ownerKeyHash(ownerKey), name, loc.lat, loc.lng, disasterType, needs, description, now, now]
         );
         break;
       } catch (e) {
@@ -1282,7 +1346,7 @@ app.post('/api/sos', requireCitizen, async (req, res) => {
         throw e;
       }
     }
-    return res.status(201).json({ id, ownerKey, status: 'active', message: 'Citizen SOS received.' });
+    return res.status(201).json({ id, ownerKey, status: 'active', needs, description, message: 'Citizen SOS received.' });
   } catch (e) {
     return res.status(500).json({ message: 'Could not save the SOS.' });
   }
@@ -1290,6 +1354,7 @@ app.post('/api/sos', requireCitizen, async (req, res) => {
 
 // PUT /api/sos/:id — heartbeat from the phone (location + still alive).
 // A resolved / cancelled SOS answers 409 with its status and is never reopened.
+// `needs` / `description` change only when sent (0 / '' clears them).
 app.put('/api/sos/:id', async (req, res) => {
   try {
     const row = await loadOwnedSos(req, res);
@@ -1306,10 +1371,18 @@ app.put('/api/sos/:id', async (req, res) => {
     }
     if (!loc || !validType) return res.status(400).json({ message: 'Invalid citizen SOS payload.' });
 
+    // needs / description only change when the body sends them (column names
+    // below are constants, never user input).
+    const sets = ['lat=?', 'lng=?', 'disaster_type=?', 'last_seen_at=?'];
+    const params = [loc.lat, loc.lng, disasterType, new Date().toISOString()];
+    const given = parseSosNeeds(body);
+    if (given.needs !== undefined) { sets.push('needs=?'); params.push(given.needs); }
+    if (given.description !== undefined) { sets.push('description=?'); params.push(given.description); }
+
     // The status condition keeps a heartbeat that races a resolve from touching a closed row.
     const r = await dbRun(
-      `UPDATE citizen_sos SET lat=?, lng=?, disaster_type=?, last_seen_at=? WHERE id=? AND status IN ${OPEN_SOS_SQL}`,
-      [loc.lat, loc.lng, disasterType, new Date().toISOString(), row.id]
+      `UPDATE citizen_sos SET ${sets.join(', ')} WHERE id=? AND status IN ${OPEN_SOS_SQL}`,
+      [...params, row.id]
     );
     const fresh = await getSosWithRescuer(row.id);
     return res.status(r.changes ? 200 : 409).json(sosStatusObject(fresh));
@@ -2059,14 +2132,21 @@ app.get('/api/rescuers/locations', requireOfficial, (req, res) => {
   db.all(
     `SELECT id, id_number, first_name, last_name, status, latitude, longitude, location_updated_at,
        location_accuracy AS accuracy, location_heading AS heading, location_speed AS speed,
-       location_recorded_at AS recorded_at, pod_id
+       location_recorded_at AS recorded_at, pod_id, target_sos_id, target_sos_at
      FROM rescuers
      WHERE latitude IS NOT NULL AND longitude IS NOT NULL`,
     [],
     (err, rows) => {
       if (err) return res.status(500).json({ message: 'Database query error', error: err.message });
       const now = Date.now();
-      res.json(rows.map(r => ({ ...r, online: rescuerOnline(r.location_updated_at, now) })));
+      res.json(rows.map(({ target_sos_at, ...r }) => {
+        const online = rescuerOnline(r.location_updated_at, now);
+        // The SOS the rescuer picked on the phone: only while online and sent
+        // within RESCUER_TARGET_FRESH_MS, else null.
+        const pickedAt = Date.parse(target_sos_at || '');
+        const fresh = Number.isFinite(pickedAt) && now - pickedAt <= RESCUER_TARGET_FRESH_MS;
+        return { ...r, target_sos_id: online && fresh ? r.target_sos_id || null : null, online };
+      }));
     }
   );
 });
@@ -2106,7 +2186,9 @@ function rescuerOnline(locationUpdatedAt, now = Date.now()) {
 }
 
 // POST /api/rescuers/me/location — rescuer mobile app reports its own GPS.
-// Body { lat, lng, accuracy?, heading?, speed?, recordedAt?, ageMs? }. Does not touch
+// Body { lat, lng, accuracy?, heading?, speed?, recordedAt?, ageMs?, targetSosId? }.
+// targetSosId is the server SOS the rescuer picked on the phone (string, up to
+// 64 chars, trimmed); null or '' clears it, absent keeps it. Does not touch
 // the rescuer's status. location_updated_at is always the server time of this
 // contact (the online rule); the position fields only move forward in fix
 // time, so a late fix never replaces a newer one.
@@ -2121,6 +2203,15 @@ app.post('/api/rescuers/me/location', requireRescuer, async (req, res) => {
   if (!heading.ok) return res.status(400).json({ message: 'heading must be a number from 0 to below 360 (degrees).' });
   const speed = optionalNumber(body.speed, 0, 200);
   if (!speed.ok) return res.status(400).json({ message: 'speed must be a number from 0 to 200 (m/s).' });
+  // undefined: keep the stored pick (older apps never send it).
+  let targetSosId;
+  if (body.targetSosId === null) targetSosId = null;
+  else if (body.targetSosId !== undefined) {
+    if (typeof body.targetSosId !== 'string' || body.targetSosId.trim().length > TARGET_SOS_ID_MAX_LEN) {
+      return res.status(400).json({ message: 'targetSosId must be a string of up to 64 characters, or null.' });
+    }
+    targetSosId = body.targetSosId.trim() || null;
+  }
 
   const nowMs = Date.now();
   let recordedMs = nowMs;
@@ -2146,19 +2237,22 @@ app.post('/api/rescuers/me/location', requireRescuer, async (req, res) => {
   const recordedAt = new Date(recordedMs).toISOString();
   const updatedAt = new Date(nowMs).toISOString();
   const email = req.mobileUser.email || '';
+  // The SOS pick is written by both updates below (a late fix still carries the current pick).
+  const targetSet = targetSosId === undefined ? '' : ', target_sos_id=?, target_sos_at=?';
+  const targetParams = targetSosId === undefined ? [] : [targetSosId, targetSosId === null ? null : updatedAt];
   try {
     // ISO strings of the same format compare correctly as text.
     const stored = await dbRun(
       `UPDATE rescuers SET latitude=?, longitude=?, location_accuracy=?, location_heading=?, location_speed=?,
-         location_recorded_at=?, location_updated_at=?
+         location_recorded_at=?, location_updated_at=?${targetSet}
        WHERE LOWER(TRIM(email))=LOWER(TRIM(?)) AND (location_recorded_at IS NULL OR location_recorded_at <= ?)`,
-      [body.lat, body.lng, accuracy.value, heading.value, speed.value, recordedAt, updatedAt, email, recordedAt]
+      [body.lat, body.lng, accuracy.value, heading.value, speed.value, recordedAt, updatedAt, ...targetParams, email, recordedAt]
     );
     if (stored.changes > 0) return res.json({ message: 'Location updated.', updatedAt, stored: true });
     // Either no rescuer row, or it already holds a newer fix: only note the contact.
     const touched = await dbRun(
-      'UPDATE rescuers SET location_updated_at=? WHERE LOWER(TRIM(email))=LOWER(TRIM(?))',
-      [updatedAt, email]
+      `UPDATE rescuers SET location_updated_at=?${targetSet} WHERE LOWER(TRIM(email))=LOWER(TRIM(?))`,
+      [updatedAt, ...targetParams, email]
     );
     if (touched.changes === 0) return res.status(404).json({ message: 'Rescuer profile not found.' });
     return res.json({ message: 'A newer location is already stored.', updatedAt, stored: false });

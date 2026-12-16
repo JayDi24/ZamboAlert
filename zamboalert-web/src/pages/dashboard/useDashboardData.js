@@ -32,7 +32,8 @@ function rescuerPositionFields(latitude, longitude) {
 
 const LOCATION_KEYS = ["lat", "lng", "latNum", "lngNum", "locationUpdatedAt"];
 // Only GET /api/rescuers/locations sends these; the 12 s full list keeps them.
-const LIVE_KEYS = ["accuracy", "heading", "speed", "online", "recordedAt"];
+// targetSosId: the SOS the rescuer picked on the phone (null unless online and fresh).
+const LIVE_KEYS = ["accuracy", "heading", "speed", "online", "recordedAt", "targetSosId"];
 
 /** True when ISO time `a` is strictly older than ISO time `b` (missing/invalid times never count as older). */
 function isOlderIso(a, b) {
@@ -272,6 +273,7 @@ export function useDashboardData() {
                 }),
             online: typeof loc.online === "boolean" ? loc.online : undefined,
             podId: loc.pod_id === undefined ? r.podId ?? null : loc.pod_id || null,
+            targetSosId: loc.target_sos_id == null || loc.target_sos_id === "" ? null : String(loc.target_sos_id),
           };
           if (Object.keys(update).every((k) => r[k] === update[k])) return r;
           changed = true;

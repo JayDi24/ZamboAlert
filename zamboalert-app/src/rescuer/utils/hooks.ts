@@ -12,6 +12,7 @@ import {
   createRescuerGpsWatch,
   locationUploadDecision,
   postRescuerLocation,
+  normalizeTargetSosId,
   uploadFixFrom,
 } from '../services/rescuerLocation';
 import { FilterFix, acceptFix } from '../services/fixFilter';
@@ -315,15 +316,21 @@ const LOCATION_NO_PROFILE_RETRY_MS = 30000;
  * once; with none, the last fix is sent again every 15 s so the rescuer stays
  * online. A fix over 9 min old, the phone's cached position, and a fix the
  * server refused (400) are never sent.
+ * `targetSosId` (the server SOS the rescuer picked and has a route to, else
+ * null) goes with every upload; a change is sent on the next 3 s check. It is
+ * read through a ref, so a change never restarts the loop.
  * Never overlaps requests. A token that gets a 401 is not retried (logged once).
  */
 export function useRescuerLocationSync(
   token: string | null | undefined,
   coords: RescuerCoords | null,
   onUnauthorized?: () => void,
+  targetSosId: string | null = null,
 ) {
   const coordsRef = useRef(coords);
   coordsRef.current = coords;
+  const targetSosIdRef = useRef(targetSosId);
+  targetSosIdRef.current = targetSosId;
   const onUnauthorizedRef = useRef(onUnauthorized);
   onUnauthorizedRef.current = onUnauthorized;
 
@@ -336,7 +343,7 @@ export function useRescuerLocationSync(
     let tokenRejected = false;
     let noProfileLogged = false;
     let noProfileUntil = 0;
-    let lastSent: { receivedAt: number; at: number } | null = null;
+    let lastSent: { receivedAt: number; at: number; targetSosId: string | null } | null = null;
     // receivedAt of the newest fix the server refused (400).
     let rejectedAt: number | null = null;
 
@@ -345,14 +352,15 @@ export function useRescuerLocationSync(
       const now = Date.now();
       if (now < noProfileUntil) return;
       const fix = uploadFixFrom(coordsRef.current);
-      if (!fix || locationUploadDecision(fix, lastSent, now, rejectedAt) !== 'send') return;
+      const target = normalizeTargetSosId(targetSosIdRef.current);
+      if (!fix || locationUploadDecision(fix, lastSent, now, rejectedAt, target) !== 'send') return;
 
       inFlight = true;
       try {
-        const result = await postRescuerLocation(token, fix);
+        const result = await postRescuerLocation(token, fix, target);
         if (!active) return;
         if (result === 'ok') {
-          lastSent = { receivedAt: fix.receivedAt, at: Date.now() };
+          lastSent = { receivedAt: fix.receivedAt, at: Date.now(), targetSosId: target };
         } else if (result === 'rejected') {
           rejectedAt = fix.receivedAt;
         } else if (result === 'unauthorized') {

@@ -13,6 +13,7 @@
     "web": "expo start --web",
     "test": "node --import ./test/support/register-ts.mjs --test \"test/*.test.mjs\"",
     "inline-leaflet": "node scripts/inline-leaflet.mjs",
+    "pack:walk-graph": "node scripts/pack-walk-graph.mjs",
     "postinstall": "patch-package"
   },
   "dependencies": {

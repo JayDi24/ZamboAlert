@@ -2,6 +2,7 @@
 import React from 'react';
 import {
   View, Text, StyleSheet, ScrollView, Pressable, Image, Animated, Dimensions, Modal,
+  KeyboardAvoidingView, Keyboard, Platform,
 } from 'react-native';
 import type { ImageSourcePropType } from 'react-native';
 import { Ionicons } from '@expo/vector-icons';
@@ -15,6 +16,7 @@ import Header from '../../components/Header';
 import AlertBanner from '../../components/AlertBanner';
 import Card from '../../components/Card';
 import SosStatusBanner from '../../components/SosStatusBanner';
+import SosDetailsCard from '../../components/SosDetailsCard';
 import { helpStage, stageSummary } from '../../services/helpProgress';
 import DeviceWarningBanner from '../../components/DeviceWarningBanner';
 import { useAppState, SosPhotoStatus } from '../../context/AppStateContext';
@@ -72,10 +74,25 @@ export default function SOSScreen({ navigation }: any) {
     startBeacon, stopBeacon, attachSosPhoto,
     sosServerStatus, sosRescuerName, sosRescuerPosition, dismissSosStatus,
     sosPhotoStatus, sosPhotoUri, coords,
+    sosDetails, sendSosDetails,
   } = useAppState();
   const [pendingDisaster, setPendingDisaster] = React.useState<Disaster | null>(null);
   const { scale } = useFontScale();
   const styles = React.useMemo(() => createStyles(scale), [scale]);
+
+  // Android: the window may not resize for the keyboard (edge-to-edge), so the
+  // details text box and its buttons could stay hidden behind it. Add the
+  // keyboard height as scroll padding so they can scroll into view.
+  const [keyboardHeight, setKeyboardHeight] = React.useState(0);
+  React.useEffect(() => {
+    if (Platform.OS !== 'android') return;
+    const show = Keyboard.addListener('keyboardDidShow', (e) => setKeyboardHeight(e.endCoordinates.height));
+    const hide = Keyboard.addListener('keyboardDidHide', () => setKeyboardHeight(0));
+    return () => {
+      show.remove();
+      hide.remove();
+    };
+  }, []);
 
   const activeDisaster = DISASTERS.find((d) => d.id === disasterType);
 
@@ -169,9 +186,14 @@ export default function SOSScreen({ navigation }: any) {
         />
       )}
 
+      <KeyboardAvoidingView
+        style={styles.keyboardAvoid}
+        behavior={Platform.OS === 'ios' ? 'padding' : undefined}
+      >
       <ScrollView
-        contentContainerStyle={styles.content}
+        contentContainerStyle={[styles.content, keyboardHeight > 0 && { paddingBottom: 32 + keyboardHeight }]}
         showsVerticalScrollIndicator={false}
+        keyboardShouldPersistTaps="handled"
       >
         <DeviceWarningBanner />
 
@@ -215,6 +237,15 @@ export default function SOSScreen({ navigation }: any) {
           detailOverride={helpDetail}
           onShowMap={help.stage ? () => navigation.navigate('Status') : undefined}
         />
+
+        {/* ── What the citizen needs (optional, after the SOS was sent) ──── */}
+        {sosActive && (
+          <SosDetailsCard
+            disasterType={disasterType}
+            details={sosDetails}
+            onSend={sendSosDetails}
+          />
+        )}
 
         <Modal
           visible={Boolean(pendingDisaster) && !sosActive}
@@ -268,6 +299,7 @@ export default function SOSScreen({ navigation }: any) {
           <StatusRow icon="radio-outline" label="SOS beacon" value={sosActive ? 'Broadcasting' : 'Standby'} ok={sosActive} isLast />
         </Card>
       </ScrollView>
+      </KeyboardAvoidingView>
     </View>
   );
 }
@@ -439,6 +471,7 @@ function createStyles(scale: number) {
   const type = scaleTypography(typography, scale);
   return StyleSheet.create({
     screen: { flex: 1, backgroundColor: colors.background },
+    keyboardAvoid: { flex: 1 },
     meta: type.meta,
     body: type.body,
     eyebrow: type.eyebrow,

@@ -1,9 +1,18 @@
 // Rescuer GPS map: MapLibre Native with the Zamboanga City street map saved on
 // the phone (offlineMapPack), so streets, pins and routes all draw offline.
-import React, { useEffect, useMemo, useRef, useState } from 'react';
-import { Animated, Image, StyleSheet, Text, TouchableOpacity, View } from 'react-native';
+import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import {
+  AccessibilityInfo,
+  Animated,
+  Image,
+  StyleSheet,
+  Text,
+  TouchableOpacity,
+  View,
+  type NativeSyntheticEvent,
+} from 'react-native';
 import Svg, { Defs, LinearGradient, Polygon, Stop } from 'react-native-svg';
-import { Minus, Plus, X } from 'lucide-react-native';
+import { Crosshair, Minus, Plus, X } from 'lucide-react-native';
 import {
   Camera,
   GeoJSONSource,
@@ -14,9 +23,19 @@ import {
   type CircleLayerSpecification,
   type MapRef,
   type StyleSpecification,
+  type ViewStateChangeEvent,
 } from '@maplibre/maplibre-react-native';
 import { DISASTERS, disasterKey } from '../../theme/disasters';
-import { distanceM } from '../services/navigation';
+import { buildRouteLine, distanceM, isTargetFixStale, isValidLatLng } from '../services/navigation';
+import {
+  FOLLOW_EASE_MS,
+  FOLLOW_RESUME_MS,
+  ROUTE_FIT_MS,
+  approachZoom,
+  followDecision,
+  nextConeAngle,
+  type FollowMove,
+} from '../services/mapFollow';
 import type { MapOwnPod, MapPodEntry } from '../services/podOwnership';
 import { subscribeOfflineMap } from '../services/offlineMapPack';
 import {
@@ -30,6 +49,7 @@ import {
   radiusAtZoom0,
   type OfflineMapState,
 } from '../services/offlineMapRegion';
+import { closeRingRadiusExpression } from '../services/closeRange';
 
 /** One SOS pin, as MapView builds it. */
 export interface GpsMapVictim {
@@ -62,7 +82,21 @@ export interface GpsMapRoute {
   target: { lat: number; lng: number };
   /** Road route as [lat, lng] points. */
   route: [number, number][] | null;
-  mode: 'road' | 'straight';
+  /** road / direct: solid line; straight: dashed (no road route). */
+  mode: 'road' | 'direct' | 'straight';
+  /** When the target's position was fixed (ms); older than 60 s draws the line faded. */
+  fixAt?: number | null;
+}
+
+/**
+ * Close-range ring around the rescuer for a selected SOS heard only over
+ * Bluetooth with no GPS (closeRange.ts): approximate radius from the signal
+ * band, colour from the trend, pulse period (null = no pulse).
+ */
+export interface GpsMapCloseRing {
+  radiusM: number;
+  color: string;
+  pulseMs: number | null;
 }
 
 /** What the header shows: the saved street map, and whether streets draw now. */
@@ -204,16 +238,54 @@ function PodBadge({ left, top }: { left: number; top: number }) {
   );
 }
 
+const CONE_TURN_MS = 250;
+
+/**
+ * Angle the heading cone is drawn at, turning smoothly the short way round
+ * (never spinning back across 359 -> 0) and ignoring changes under 5 degrees.
+ * Null while there is no heading (plain dot).
+ */
+function useConeRotation(heading: number | null): { shown: boolean; rotate: Animated.AnimatedInterpolation<string> } {
+  const initial = nextConeAngle(null, heading);
+  const angle = useRef<number | null>(initial);
+  const value = useRef(new Animated.Value(initial ?? 0)).current;
+  const anim = useRef<Animated.CompositeAnimation | null>(null);
+  const rotate = useMemo(
+    () => value.interpolate({ inputRange: [0, 360], outputRange: ['0deg', '360deg'] }),
+    [value],
+  );
+
+  // Layout effect: a cone that reappears is set to its angle before it paints.
+  useLayoutEffect(() => {
+    const prev = angle.current;
+    const next = nextConeAngle(prev, heading);
+    angle.current = next;
+    if (next === null || next === prev) return;
+    anim.current?.stop();
+    if (prev === null) {
+      value.setValue(next);
+      return;
+    }
+    anim.current = Animated.timing(value, { toValue: next, duration: CONE_TURN_MS, useNativeDriver: true });
+    anim.current.start();
+  }, [heading, value]);
+
+  useEffect(() => () => anim.current?.stop(), []);
+
+  return { shown: initial !== null, rotate };
+}
+
 /** Blue dot with heading cone, pulse, and the own pod's badge / SOS ring. */
 function RescuerPin({ heading, ownPod }: { heading: number | null; ownPod: MapOwnPod | null }) {
   const t = useLoop(1800);
+  const cone = useConeRotation(heading);
   return (
     <View style={pinStyles.rescuerBox}>
       {ownPod?.isAlert ? <SosRing left={-7.5} top={-7.5} /> : null}
-      {heading !== null ? (
+      {cone.shown ? (
         // 46 x 84 box centred on the dot; the wedge fills its top half, tip on
         // the dot, so rotating the box turns the wedge about the dot.
-        <View pointerEvents="none" style={[pinStyles.coneBox, { transform: [{ rotate: `${heading}deg` }] }]}>
+        <Animated.View pointerEvents="none" style={[pinStyles.coneBox, { transform: [{ rotate: cone.rotate }] }]}>
           <Svg width={46} height={42}>
             <Defs>
               <LinearGradient id="cone" x1="0" y1="1" x2="0" y2="0">
@@ -223,7 +295,7 @@ function RescuerPin({ heading, ownPod }: { heading: number | null; ownPod: MapOw
             </Defs>
             <Polygon points="23,42 0,0 46,0" fill="url(#cone)" />
           </Svg>
-        </View>
+        </Animated.View>
       ) : null}
       <Animated.View
         pointerEvents="none"
@@ -286,6 +358,76 @@ function VictimPin({ v }: { v: GpsMapVictim }) {
   );
 }
 
+const CLOSE_RING_RADIUS = closeRingRadiusExpression();
+
+/**
+ * Close-range ring (source `close-ring`) centred on the rescuer's glided dot.
+ * Its own component, so the pulse re-renders only this layer. The pulse
+ * alternates a bright and a faint ring every half period; none when the
+ * period is null or Reduce Motion is on.
+ */
+function CloseRangeRing({ center, ring }: { center: LatLng; ring: GpsMapCloseRing }) {
+  const [reduceMotion, setReduceMotion] = useState(false);
+  useEffect(() => {
+    let alive = true;
+    AccessibilityInfo.isReduceMotionEnabled()
+      .then((on) => {
+        if (alive) setReduceMotion(on);
+      })
+      .catch(() => undefined);
+    const sub = AccessibilityInfo.addEventListener('reduceMotionChanged', setReduceMotion);
+    return () => {
+      alive = false;
+      sub.remove();
+    };
+  }, []);
+
+  const period = reduceMotion ? null : ring.pulseMs;
+  const [bright, setBright] = useState(false);
+  useEffect(() => {
+    if (period === null || !(period > 0)) {
+      setBright(false);
+      return;
+    }
+    const timer = setInterval(() => setBright((b) => !b), period / 2);
+    return () => clearInterval(timer);
+  }, [period]);
+
+  const data = useMemo<GeoJSON.FeatureCollection>(
+    () => ({
+      type: 'FeatureCollection',
+      features: [
+        {
+          type: 'Feature',
+          properties: { r0: radiusAtZoom0(ring.radiusM, center.lat) },
+          geometry: { type: 'Point', coordinates: lngLat(center) },
+        },
+      ],
+    }),
+    [ring.radiusM, center],
+  );
+
+  return (
+    <GeoJSONSource id="close-ring" data={data}>
+      <Layer
+        id="close-ring-fill"
+        type="circle"
+        paint={
+          {
+            'circle-radius': CLOSE_RING_RADIUS,
+            'circle-color': ring.color,
+            'circle-opacity': bright ? 0.2 : 0.1,
+            'circle-stroke-color': ring.color,
+            'circle-stroke-width': bright ? 4 : 2.5,
+            'circle-stroke-opacity': bright ? 1 : 0.75,
+            'circle-pitch-alignment': 'map',
+          } as unknown as CircleLayerSpecification['paint']
+        }
+      />
+    </GeoJSONSource>
+  );
+}
+
 function victimLocationNote(v: GpsMapVictim): string | null {
   if (!v.isLive) return null;
   if (v.fixSource) {
@@ -308,6 +450,7 @@ export function GpsMap({
   hasSelectedVictim,
   onSelectVictim,
   onStatusChange,
+  closeRing = null,
 }: {
   victims: GpsMapVictim[];
   pods: MapPodEntry[];
@@ -317,6 +460,8 @@ export function GpsMap({
   hasSelectedVictim: boolean;
   onSelectVictim: (id: string) => void;
   onStatusChange?: (status: GpsMapStatus) => void;
+  /** Close-range ring around the rescuer (selected SOS with no GPS); null = none. */
+  closeRing?: GpsMapCloseRing | null;
 }) {
   const mapRef = useRef<MapRef>(null);
   const cameraRef = useRef<CameraRef>(null);
@@ -378,6 +523,26 @@ export function GpsMap({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [mapReady, victims]);
 
+  // ── Follow (while a route is up) ──────────────────────────────────────
+  // The camera keeps the rescuer centred as they walk; a hand gesture pauses
+  // it (recenter button, or 10 s quiet, resumes). Bookkeeping lives in refs so
+  // camera moves never re-render the map; only the button's visibility is state.
+  const [followPaused, setFollowPaused] = useState(false);
+  const follow = useRef({
+    paused: false,
+    lastMove: null as FollowMove | null,
+    /** No follow move before this time (route fit or zoom button animating). */
+    notBefore: 0,
+    /** This approach's zoom-in to 17 is used up. */
+    approachApplied: false,
+    /** Last zoom the map reported. */
+    zoom: DEFAULT_ZOOM as number,
+    waitTimer: null as ReturnType<typeof setTimeout> | null,
+    resumeTimer: null as ReturnType<typeof setTimeout> | null,
+  });
+  const mounted = useRef(true);
+  const reduceMotion = useRef(false);
+
   // Once per selection: fit the rescuer and the target together.
   const routeFitId = useRef<number | null>(null);
   const dot = rescuerDrawn ?? rescuerTarget;
@@ -386,6 +551,8 @@ export function GpsMap({
   useEffect(() => {
     if (!mapReady || !route || !dot || routeFitId.current === route.id) return;
     routeFitId.current = route.id;
+    // Follow starts once the fit below has finished animating.
+    follow.current.notBefore = Date.now() + ROUTE_FIT_MS + 100;
     const bounds = boundsAround(dot, route.target);
     camera((cam) =>
       cam.fitBounds(bounds, {
@@ -397,9 +564,138 @@ export function GpsMap({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [mapReady, routeId, hasDot]);
 
+  // Follow effects are declared after the fit above: effects run in order, so
+  // a new route's fit sets `notBefore` before the first follow tick reads it.
+  const clearFollowTimers = () => {
+    const f = follow.current;
+    if (f.waitTimer !== null) clearTimeout(f.waitTimer);
+    if (f.resumeTimer !== null) clearTimeout(f.resumeTimer);
+    f.waitTimer = null;
+    f.resumeTimer = null;
+  };
+
+  useEffect(() => {
+    mounted.current = true;
+    let alive = true;
+    AccessibilityInfo.isReduceMotionEnabled()
+      .then((on) => {
+        if (alive) reduceMotion.current = on;
+      })
+      .catch(() => undefined);
+    const sub = AccessibilityInfo.addEventListener('reduceMotionChanged', (on) => {
+      reduceMotion.current = on;
+    });
+    return () => {
+      alive = false;
+      mounted.current = false;
+      sub.remove();
+      clearFollowTimers();
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  // Each new route session starts following; no route: timers cleared, no follow.
+  useEffect(() => {
+    const f = follow.current;
+    clearFollowTimers();
+    f.paused = false;
+    f.lastMove = null;
+    f.approachApplied = false;
+    setFollowPaused(false);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [routeId]);
+
+  /** Ease the camera centre to the dot, keeping the zoom (zoom >= 17 once near the target). */
+  const followMoveTo = (pos: LatLng, target: LatLng | null) => {
+    const f = follow.current;
+    const toTarget = target && isValidLatLng(target) ? distanceM(pos, target) : null;
+    const approach = approachZoom(toTarget, f.zoom, f.approachApplied);
+    f.approachApplied = approach.applied;
+    f.lastMove = { at: Date.now(), pos };
+    const duration = reduceMotion.current ? 0 : FOLLOW_EASE_MS;
+    camera((cam) =>
+      cam.easeTo({
+        center: lngLat(pos),
+        ...(approach.zoom !== null ? { zoom: approach.zoom } : {}),
+        duration,
+        easing: 'linear',
+      }),
+    );
+  };
+
+  // Timers call the latest render's tick (current dot, route, map state);
+  // the refs are pointed at this render's functions in a layout effect below.
+  const followTick = useRef<() => void>(() => undefined);
+  const tickNow = () => {
+    const f = follow.current;
+    if (!mounted.current || f.waitTimer !== null) return;
+    if (!mapReady || !route || f.paused || !dot || !isValidLatLng(dot)) return;
+    const decision = followDecision({ now: Date.now(), pos: dot, lastMove: f.lastMove, notBefore: f.notBefore });
+    if (decision.kind === 'move') {
+      followMoveTo(dot, route.target);
+    } else if (decision.kind === 'wait') {
+      f.waitTimer = setTimeout(() => {
+        follow.current.waitTimer = null;
+        followTick.current();
+      }, decision.ms);
+    }
+  };
+
+  /** Follow again now (recenter button, or 10 s without a gesture). */
+  const resumeFollow = useRef<() => void>(() => undefined);
+  const resumeNow = () => {
+    const f = follow.current;
+    clearFollowTimers();
+    if (!mounted.current) return;
+    f.paused = false;
+    setFollowPaused(false);
+    if (mapReady && route && dot && isValidLatLng(dot)) followMoveTo(dot, route.target);
+  };
+
+  /** A hand gesture on the map (not an app camera move): pause, resume after 10 s quiet. */
+  const onUserGesture = () => {
+    if (!route) return;
+    const f = follow.current;
+    if (f.waitTimer !== null) clearTimeout(f.waitTimer);
+    f.waitTimer = null;
+    if (f.resumeTimer !== null) clearTimeout(f.resumeTimer);
+    f.resumeTimer = setTimeout(() => {
+      follow.current.resumeTimer = null;
+      resumeFollow.current();
+    }, FOLLOW_RESUME_MS);
+    if (!f.paused) {
+      f.paused = true;
+      setFollowPaused(true);
+    }
+  };
+
+  // The library flags camera changes from touch gestures with
+  // `userInteraction`; the app's own easeTo / fitBounds / zoomTo report false.
+  const onRegionWillChange = (e: NativeSyntheticEvent<ViewStateChangeEvent>) => {
+    if (e.nativeEvent?.userInteraction) onUserGesture();
+  };
+  const onRegionDidChange = (e: NativeSyntheticEvent<ViewStateChangeEvent>) => {
+    const zoom = e.nativeEvent?.zoom;
+    if (typeof zoom === 'number' && Number.isFinite(zoom)) follow.current.zoom = zoom;
+    if (e.nativeEvent?.userInteraction) onUserGesture();
+  };
+
+  useLayoutEffect(() => {
+    followTick.current = tickNow;
+    resumeFollow.current = resumeNow;
+  });
+
+  const dotLat = dot?.lat;
+  const dotLng = dot?.lng;
+  useEffect(() => {
+    followTick.current();
+  }, [dotLat, dotLng, routeId, mapReady, followPaused]);
+
   const zoomBy = (delta: number) =>
     camera(async (cam) => {
       const zoom = (await mapRef.current?.getZoom().catch(() => null)) ?? DEFAULT_ZOOM;
+      // Let the zoom finish before the next follow move (follow keeps this zoom).
+      follow.current.notBefore = Math.max(follow.current.notBefore, Date.now() + 300);
       cam.zoomTo(zoom + delta, { duration: 250 });
     });
 
@@ -436,27 +732,35 @@ export function GpsMap({
     [rescuerDrawn, rescuerAccuracy],
   );
 
+  // Solid line (road route, or direct when close): redrawn from the glided
+  // dot on every position, trimmed to what is left, ending at the pin. No
+  // network call here.
   const roadRoute = route && route.mode === 'road' && route.route && route.route.length > 1 ? route.route : null;
+  const solidMode = route !== null && (roadRoute !== null || route.mode === 'direct');
+  const routeTarget = route ? route.target : null;
   const roadLine = useMemo<GeoJSON.FeatureCollection>(
     () =>
-      roadRoute
+      solidMode && dot && routeTarget
         ? {
             type: 'FeatureCollection',
             features: [
               {
                 type: 'Feature',
                 properties: {},
-                geometry: { type: 'LineString', coordinates: roadRoute.map(([lat, lng]) => [lng, lat]) },
+                geometry: {
+                  type: 'LineString',
+                  coordinates: buildRouteLine(dot, roadRoute, routeTarget).map(([lat, lng]) => [lng, lat]),
+                },
               },
             ],
           }
         : EMPTY,
-    [roadRoute],
+    [solidMode, roadRoute, dot, routeTarget],
   );
 
   const straightLine = useMemo<GeoJSON.FeatureCollection>(
     () =>
-      route && !roadRoute && dot
+      route && !solidMode && dot
         ? {
             type: 'FeatureCollection',
             features: [
@@ -468,8 +772,11 @@ export function GpsMap({
             ],
           }
         : EMPTY,
-    [route, roadRoute, dot],
+    [route, solidMode, dot],
   );
+
+  // A target position older than 60 s: the line is drawn faded.
+  const routeOpacity = route && isTargetFixStale(route.fixAt, Date.now()) ? 0.45 : 1;
 
   const targetPoint = useMemo<GeoJSON.FeatureCollection>(
     () =>
@@ -549,6 +856,8 @@ export function GpsMap({
           setStyleFailed(true);
         }}
         onPress={() => setPopup(null)}
+        onRegionWillChange={onRegionWillChange}
+        onRegionDidChange={onRegionDidChange}
         touchRotate={false}
         touchPitch={false}
         compass={false}
@@ -574,20 +883,25 @@ export function GpsMap({
             id="route-road-casing"
             type="line"
             layout={{ 'line-cap': 'round', 'line-join': 'round' }}
-            paint={{ 'line-color': '#ffffff', 'line-width': 9 }}
+            paint={{ 'line-color': '#ffffff', 'line-width': 9, 'line-opacity': routeOpacity }}
           />
           <Layer
             id="route-road-line"
             type="line"
             layout={{ 'line-cap': 'round', 'line-join': 'round' }}
-            paint={{ 'line-color': BLUE, 'line-width': 5 }}
+            paint={{ 'line-color': BLUE, 'line-width': 5, 'line-opacity': routeOpacity }}
           />
         </GeoJSONSource>
         <GeoJSONSource id="route-straight" data={straightLine}>
           <Layer
             id="route-straight-line"
             type="line"
-            paint={{ 'line-color': BLUE, 'line-width': 4, 'line-opacity': 0.9, 'line-dasharray': [2, 2.5] }}
+            paint={{
+              'line-color': BLUE,
+              'line-width': 4,
+              'line-opacity': routeOpacity < 1 ? routeOpacity : 0.9,
+              'line-dasharray': [2, 2.5],
+            }}
           />
         </GeoJSONSource>
         <GeoJSONSource id="route-target" data={targetPoint}>
@@ -604,6 +918,7 @@ export function GpsMap({
             }}
           />
         </GeoJSONSource>
+        {closeRing && rescuerDrawn ? <CloseRangeRing center={rescuerDrawn} ring={closeRing} /> : null}
 
         {plainPods.map((p) => (
           <Marker
@@ -663,6 +978,17 @@ export function GpsMap({
           <Minus size={18} color="#111827" />
         </TouchableOpacity>
       </View>
+
+      {route && followPaused ? (
+        <TouchableOpacity
+          style={pinStyles.recenterBtn}
+          onPress={() => resumeFollow.current()}
+          accessibilityRole="button"
+          accessibilityLabel="Follow my position"
+        >
+          <Crosshair size={20} color="#111827" />
+        </TouchableOpacity>
+      ) : null}
 
       {popupContent ? (
         <View style={pinStyles.popup}>
@@ -838,6 +1164,24 @@ const pinStyles = StyleSheet.create({
   },
   zoomBtnLast: {
     borderBottomWidth: 0,
+  },
+  // Under the zoom column (top 56 + 2 x 36 + 1 border, then a 11 dp gap),
+  // centred on it: 44 dp wide, so 4 dp further right than the 36 dp column.
+  recenterBtn: {
+    position: 'absolute',
+    right: 12,
+    top: 140,
+    width: 44,
+    height: 44,
+    borderRadius: 22,
+    backgroundColor: '#ffffff',
+    alignItems: 'center',
+    justifyContent: 'center',
+    elevation: 3,
+    shadowColor: '#000',
+    shadowOffset: { width: 0, height: 1 },
+    shadowOpacity: 0.2,
+    shadowRadius: 2,
   },
   popup: {
     position: 'absolute',

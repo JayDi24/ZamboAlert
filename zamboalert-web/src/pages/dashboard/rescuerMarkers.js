@@ -8,8 +8,13 @@
 // rescuer id: it updates the icon and popup only when they change and glides
 // the marker to each new position. It also draws the accuracy circles and the
 // dispatch route lines, so both follow the marker as it moves.
+//
+// A dispatch line follows a walking route (routeService.js) from the marker's
+// drawn position to the target, a direct line at close range, and a dashed
+// straight line when no route could be fetched.
 import mapboxgl from "mapbox-gl";
 import { distanceM } from "./loraRange";
+import { RouteCache, liveRouteLine, nextRouteMode } from "./routeService";
 
 // Rescuer GPS older than this is drawn greyed out as possibly stale (used when
 // the server does not say whether the rescuer is online).
@@ -21,6 +26,10 @@ const POPUP_REFRESH_MS = 1000; // "last update Ns ago" ticks while nothing moves
 
 export const ACCURACY_SOURCE_ID = "rescuer-accuracy-src";
 export const ROUTES_SOURCE_ID = "rescuer-routes-src";
+// Dispatch line paint. Route features keep their own `color` property for
+// other readers; the line layers use these.
+export const ROUTE_LINE_COLOR = "#2563eb";
+export const ROUTE_CASING_COLOR = "#ffffff";
 
 const EMPTY_COLLECTION = { type: "FeatureCollection", features: [] };
 
@@ -53,9 +62,11 @@ function latestIso(a, b) {
  * Units to draw: one per rescuer with a position, plus one per online pod
  * owner. A rescuer carrying their online pod is a single unit with `pod` set.
  * Positions are the full-precision numbers (latNum/lngNum), never the
- * rounded display strings.
+ * rounded display strings. `pickedSos` (rescuerTargets.js pickedSosTargets)
+ * maps a rescuer key to the SOS they picked on the phone; its label goes in
+ * the popup as `headingTo`.
  */
-export function buildRescuerUnits(rescuers, pods) {
+export function buildRescuerUnits(rescuers, pods, pickedSos = new Map()) {
   const podByOwner = new Map();
   pods.forEach((pod) => {
     if (podIsCombined(pod)) podByOwner.set(String(pod.owner.rescuerId), pod);
@@ -82,6 +93,7 @@ export function buildRescuerUnits(rescuers, pods) {
         online: true,
         locationUpdatedAt: latestIso(r.locationUpdatedAt, o.locationUpdatedAt),
         pod,
+        headingTo: pickedSos.get(key)?.label ?? null,
       });
     } else if (hasOwn) {
       units.push({
@@ -95,6 +107,7 @@ export function buildRescuerUnits(rescuers, pods) {
         online: typeof r.online === "boolean" ? r.online : undefined,
         locationUpdatedAt: r.locationUpdatedAt || null,
         pod: null,
+        headingTo: pickedSos.get(key)?.label ?? null,
       });
     }
   });
@@ -246,6 +259,8 @@ function popupLines(unit, view) {
           style: small,
         },
   ];
+  // The SOS the rescuer picked on the phone (shown only while the map knows it).
+  if (unit.headingTo) lines.push({ text: `Heading to SOS ${unit.headingTo}`, style: small });
   const pod = unit.pod;
   if (pod) {
     const sats = Number.isFinite(pod.sats) ? ` · ${pod.sats} satellites` : "";
@@ -279,6 +294,10 @@ export class RescuerMarkerLayer {
     this.entries = new Map(); // unit key -> entry
     this.units = [];
     this.routes = [];
+    // Road route per dispatched rescuer, and whether each is on the direct
+    // (close range) or road line; a new route redraws the lines.
+    this.routeCache = new RouteCache({ onChange: () => this.pushSources() });
+    this.routeModes = new Map();
     this.frame = null;
     // Bumped whenever the tab is hidden: the next update after that jumps
     // instead of gliding across everything that happened meanwhile.
@@ -302,6 +321,8 @@ export class RescuerMarkerLayer {
     this.entries.clear();
     this.units = [];
     this.routes = [];
+    this.routeCache.destroy();
+    this.routeModes.clear();
   }
 
   /** Bring the markers in line with `units` (see buildRescuerUnits). Cheap when nothing changed. */
@@ -339,16 +360,51 @@ export class RescuerMarkerLayer {
 
       entry.accuracy = view.showAccuracy ? Number(unit.accuracy) : null;
       entry.color = view.style.hex;
+      entry.offline = view.offline;
       this.moveTo(entry, unit.lat, unit.lng);
     });
 
+    this.refreshRoutes();
     this.pushSources();
   }
 
   /** Dispatch lines: [{ key: rescuer unit key, lat, lng, color }] from the rescuer to its target. */
   setRoutes(routes) {
     this.routes = routes;
+    this.refreshRoutes();
     this.pushSources();
+  }
+
+  /**
+   * Picks direct or road line per dispatch (from the rescuer's latest fix)
+   * and asks the route cache for stale road routes. Runs on every sync
+   * (each poll and once a second), so the 30 s refresh needs no timer of its own.
+   */
+  refreshRoutes() {
+    const requests = [];
+    const live = new Set();
+    this.routes.forEach((route) => {
+      const entry = this.entries.get(route.key);
+      if (!entry) return;
+      live.add(route.key);
+      const to = { lat: route.lat, lng: route.lng };
+      const mode = nextRouteMode(
+        this.routeModes.get(route.key),
+        distanceM(entry.target.lat, entry.target.lng, to.lat, to.lng)
+      );
+      this.routeModes.set(route.key, mode);
+      requests.push({
+        key: route.key,
+        from: { ...entry.target },
+        to,
+        // Never for an offline rescuer (old position) or at close range.
+        fetch: mode === "road" && !entry.offline,
+      });
+    });
+    [...this.routeModes.keys()].forEach((key) => {
+      if (!live.has(key)) this.routeModes.delete(key);
+    });
+    this.routeCache.update(requests);
   }
 
   createEntry(unit) {
@@ -464,21 +520,34 @@ export class RescuerMarkerLayer {
     return { type: "FeatureCollection", features };
   }
 
+  /**
+   * Dispatch lines starting at each rescuer marker's drawn position, so they
+   * follow the glide. `kind`: "road" (along the fetched route, the part
+   * already walked dropped), "direct" (close range) or "straight" (no route
+   * yet or none could be fetched; drawn dashed).
+   */
   routeData() {
     const features = [];
     this.routes.forEach((route) => {
       const entry = this.entries.get(route.key);
       if (!entry) return;
+      const pos = entry.shown;
+      const target = { lat: route.lat, lng: route.lng };
+      const mode =
+        this.routeModes.get(route.key) ??
+        nextRouteMode(undefined, distanceM(entry.target.lat, entry.target.lng, target.lat, target.lng));
+      const cached = mode === "road" ? this.routeCache.get(route.key) : null;
+      const coordinates = cached
+        ? liveRouteLine(pos, cached.coords, target)
+        : [
+            [pos.lng, pos.lat],
+            [route.lng, route.lat],
+          ];
+      const kind = cached ? "road" : mode === "direct" ? "direct" : "straight";
       features.push({
         type: "Feature",
-        geometry: {
-          type: "LineString",
-          coordinates: [
-            [entry.shown.lng, entry.shown.lat],
-            [route.lng, route.lat],
-          ],
-        },
-        properties: { color: route.color },
+        geometry: { type: "LineString", coordinates },
+        properties: { color: route.color, kind },
       });
     });
     return features.length ? { type: "FeatureCollection", features } : EMPTY_COLLECTION;
