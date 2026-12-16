@@ -49,8 +49,6 @@ export const TARGET_STALE_MS = 60_000;
 export const LAST_LEG_MIN_M = 2;
 /** Arrival counts within this distance (or the GPS accuracy, if larger). */
 export const ARRIVAL_RADIUS_M = 20;
-/** Tapping an SOS pin this close (or within the GPS accuracy) opens its status. */
-export const STATUS_REACH_M = 30;
 
 export function isValidLatLng(p: unknown): p is LatLng {
   if (!p || typeof p !== 'object') return false;

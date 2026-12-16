@@ -28,11 +28,10 @@ import { Mono, PulsingDot } from "../components/SharedUI";
 import { useRescuerStyles } from "../theme/styles";
 import { RadarView } from "../components/RadarView";
 import { MapView } from "../components/MapView";
-import { VictimStatusModal } from "../components/VictimStatusModal";
 import { BackupCard } from "../components/BackupCard";
 import { BackupListSheet } from "../components/BackupListSheet";
 import { BackupSheet } from "../components/BackupSheet";
-import { STATUS_REACH_M, distanceM, hasArrived, isNavigableVictim } from "../services/navigation";
+import { isNavigableVictim } from "../services/navigation";
 import { liveVictims as podVictimsInRange } from "../services/podVictims";
 import { SosRouteTarget, useSosRoute } from "../utils/useSosRoute";
 import { preloadWalkGraph } from "../services/offlineRouter";
@@ -192,8 +191,6 @@ export function MainTabNavigator() {
   const [backupSheet, setBackupSheet] = useState<"own" | "list" | null>(null);
 
   const [victimsList, setVictimsList] = useState<any[]>([]);
-  // Victim whose status modal is open.
-  const [statusModalVictimId, setStatusModalVictimId] = useState<string | null>(null);
   const [logs, setLogs] = useState<any[]>([]);
   const [gatewayTelemetry, setGatewayTelemetry] = useState<PodTelemetry[]>([]);
   const [citizenSosList, setCitizenSosList] = useState<CitizenSosReport[]>([]);
@@ -921,29 +918,10 @@ export function MainTabNavigator() {
     setTab("radar");
   };
 
-  // Tapping a pin on the map: a pin already selected, or one the rescuer has
-  // reached (30 m, or the GPS accuracy), opens its status; otherwise it is
-  // selected and its route shown.
+  // Tapping a pin on the map selects it and shows its route.
   const handleMapPinTap = (id: string) => {
-    const victim = allMapVictims.find((v) => v.id === id);
-    if (!victim) return;
-    if (id === selectedVictim) {
-      setStatusModalVictimId(id);
-      return;
-    }
-    const reached =
-      rescuerCoords !== null &&
-      Number.isFinite(victim.lat) &&
-      Number.isFinite(victim.lng) &&
-      hasArrived(
-        distanceM(rescuerCoords, { lat: victim.lat, lng: victim.lng }),
-        // A poor fix widens the reach, but never past 50 m: a rescuer that far
-        // away tapping a pin wants its route, not the status sheet.
-        rescuerCoords.accuracy !== null ? Math.min(rescuerCoords.accuracy, 50) : null,
-        STATUS_REACH_M,
-      );
-    selectVictim(id);
-    if (reached) setStatusModalVictimId(id);
+    if (id === selectedVictim) return;
+    if (allMapVictims.some((v) => v.id === id)) selectVictim(id);
   };
 
   // "Show route" on the assignment card: its SOS pin when it has one, else
@@ -1051,7 +1029,7 @@ export function MainTabNavigator() {
     setRouteNavigating(routeShown);
   }, [routeShown]);
 
-  // ── Victim status (status modal and Log tab) ───────────────────────────
+  // ── Victim status (Log tab) ───────────────────────────
   /**
    * Records how a victim is: one victim_update log (sent now or once online),
    * an activity line, and the change on this phone. For a live SOS, Safe
@@ -1277,7 +1255,6 @@ export function MainTabNavigator() {
             isNavigating={isNavigating}
             setIsNavigating={setIsNavigating}
             toast={toast}
-            onUpdateSituation={setStatusModalVictimId}
             backupState={backupButtonState(backup.state)}
             onOpenBackup={() => setBackupSheet("own")}
             backupPins={backupPins(backup.state.calls, backup.selectedId)}
@@ -1436,24 +1413,6 @@ export function MainTabNavigator() {
           );
         })}
       </View>
-
-      {statusModalVictimId && (() => {
-        const victim = allMapVictims.find((v) => v.id === statusModalVictimId);
-        if (!victim) return null;
-        return (
-          <VictimStatusModal
-            key={victim.id}
-            name={victim.matchName || victim.label}
-            situation={victim.situation}
-            isSos={Boolean(victim.isLive)}
-            onClose={() => setStatusModalVictimId(null)}
-            onPick={(status) => {
-              setStatusModalVictimId(null);
-              void recordVictimStatus(victim, status);
-            }}
-          />
-        );
-      })()}
 
       {backupSheet === "own" && (
         <BackupSheet

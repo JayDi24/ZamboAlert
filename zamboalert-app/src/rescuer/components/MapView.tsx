@@ -52,7 +52,6 @@ export function MapView({
   isNavigating,
   setIsNavigating,
   toast,
-  onUpdateSituation,
   backupState,
   onOpenBackup,
   backupPins = [],
@@ -90,8 +89,6 @@ export function MapView({
   isNavigating: boolean;
   setIsNavigating: (val: boolean) => void;
   toast: any;
-  /** Opens the status modal for a victim. */
-  onUpdateSituation: (id: string) => void;
   /** This rescuer's own backup call, on the BACKUP button. */
   backupState: BackupButtonState;
   onOpenBackup: () => void;
@@ -651,16 +648,6 @@ export function MapView({
               >
                 <Text style={localStyles.navStopText}>Clear</Text>
               </TouchableOpacity>
-              {selectedMapVictim && (
-                <TouchableOpacity
-                  onPress={() => onUpdateSituation(selectedMapVictim.id)}
-                  style={[styles.navBtnPrimary, styles.navBtnInactive]}
-                  accessibilityRole="button"
-                  accessibilityLabel={`Set status of ${selectedMapVictim.matchName || selectedMapVictim.label}`}
-                >
-                  <Text style={styles.navBtnText}>Set status</Text>
-                </TouchableOpacity>
-              )}
             </View>
           </View>
         )}
@@ -729,13 +716,6 @@ export function MapView({
                 </Text>
               </TouchableOpacity>
             )}
-
-            <TouchableOpacity
-              onPress={() => onUpdateSituation(selectedV.id)}
-              style={styles.navBtnUpdate}
-            >
-              <Text style={styles.navBtnUpdateText}>Update Status</Text>
-            </TouchableOpacity>
 
             <TouchableOpacity
               onPress={() => {

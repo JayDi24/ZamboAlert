@@ -1063,23 +1063,6 @@ function buildStyles(scale: number) {
       width: 1.5,
       height: 8,
     },
-    navBtnUpdate: {
-      paddingHorizontal: 12,
-      minHeight: 40,
-      paddingVertical: 6,
-      borderRadius: 10,
-      backgroundColor: "#eff6ff",
-      borderWidth: 1,
-      borderColor: "#bfdbfe",
-      alignItems: "center",
-      justifyContent: "center",
-      marginRight: 8,
-    },
-    navBtnUpdateText: {
-      fontSize: f(12),
-      fontWeight: "600",
-      color: "#2563eb",
-    },
     modalOverlay: {
       position: "absolute",
       top: 0,

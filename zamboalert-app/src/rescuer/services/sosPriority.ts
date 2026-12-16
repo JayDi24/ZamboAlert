@@ -70,7 +70,7 @@ const LEVEL_ORDER: Record<SosLevel, number> = { critical: 0, high: 1, normal: 2 
 
 /**
  * Every situation the app can give a live SOS, and its level. 'SOS' is
- * `UNCHECKED_SOS`; the rest are the status choices of VictimStatusModal and
+ * `UNCHECKED_SOS`; the rest are the status choices of the Log tab and
  * the pod's victimStatus (2 injured, 3 trapped, 4 lost or unable to move).
  * 'safe' is not here: a safe SOS is left out of the queue.
  */
