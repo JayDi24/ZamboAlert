@@ -12,7 +12,7 @@ import {
   type NativeSyntheticEvent,
 } from 'react-native';
 import Svg, { Defs, LinearGradient, Polygon, Stop } from 'react-native-svg';
-import { Crosshair, Minus, Plus, X } from 'lucide-react-native';
+import { Crosshair, LifeBuoy, Minus, Plus, X } from 'lucide-react-native';
 import {
   Camera,
   GeoJSONSource,
@@ -50,6 +50,8 @@ import {
   type OfflineMapState,
 } from '../services/offlineMapRegion';
 import { closeRingRadiusExpression } from '../services/closeRange';
+import type { BackupPin } from '../services/backupRules';
+import { BACKUP_COLORS } from '../theme/backup';
 
 /** One SOS pin, as MapView builds it. */
 export interface GpsMapVictim {
@@ -338,6 +340,28 @@ function OwnerMarker({ pod, onPress }: { pod: MapPodEntry; onPress: (id: string)
   );
 }
 
+/**
+ * Another rescuer's backup call: an amber label with their name, its tip at
+ * their position, gliding as they move. A label, so it is not taken for an SOS
+ * (round and numbered), also without seeing the colour.
+ */
+function BackupMarker({ pin, onPress }: { pin: BackupPin; onPress: (id: string) => void }) {
+  const drawn = useGlidedPosition({ lat: pin.lat, lng: pin.lng }) ?? { lat: pin.lat, lng: pin.lng };
+  return (
+    <Marker id={`backup-${pin.id}`} lngLat={lngLat(drawn)} anchor="bottom" onPress={() => onPress(pin.id)}>
+      <View style={pinStyles.backupBox} accessible accessibilityRole="button" accessibilityLabel={pin.label}>
+        <View style={[pinStyles.backupLabel, pin.selected ? pinStyles.backupLabelSelected : null]}>
+          <LifeBuoy size={14} color={BACKUP_COLORS.ink} />
+          <Text style={pinStyles.backupText} numberOfLines={1}>
+            {pin.name}
+          </Text>
+        </View>
+        <View style={pinStyles.backupStem} />
+      </View>
+    </Marker>
+  );
+}
+
 function VictimPin({ v }: { v: GpsMapVictim }) {
   const disaster = disasterOf(v.disasterType);
   return (
@@ -451,6 +475,8 @@ export function GpsMap({
   onSelectVictim,
   onStatusChange,
   closeRing = null,
+  backups = [],
+  onSelectBackup,
 }: {
   victims: GpsMapVictim[];
   pods: MapPodEntry[];
@@ -462,6 +488,9 @@ export function GpsMap({
   onStatusChange?: (status: GpsMapStatus) => void;
   /** Close-range ring around the rescuer (selected SOS with no GPS); null = none. */
   closeRing?: GpsMapCloseRing | null;
+  /** Other rescuers who called for backup. */
+  backups?: BackupPin[];
+  onSelectBackup?: (id: string) => void;
 }) {
   const mapRef = useRef<MapRef>(null);
   const cameraRef = useRef<CameraRef>(null);
@@ -953,6 +982,17 @@ export function GpsMap({
           />
         ))}
 
+        {backups.map((b) => (
+          <BackupMarker
+            key={`backup-${b.id}`}
+            pin={b}
+            onPress={(id) => {
+              setPopup(null);
+              onSelectBackup?.(id);
+            }}
+          />
+        ))}
+
         {rescuerDrawn ? (
           <Marker id="rescuer-me" lngLat={lngLat(rescuerDrawn)} onPress={() => setPopup({ kind: 'me', id: 'me' })}>
             <RescuerPin heading={rescuer?.heading ?? null} ownPod={ownPod} />
@@ -1076,6 +1116,40 @@ const pinStyles = StyleSheet.create({
     width: 22,
     height: 22,
     overflow: 'visible',
+  },
+  // At least 48 dp to tap; the tip is at the bottom, on the caller.
+  backupBox: {
+    minWidth: 48,
+    minHeight: 48,
+    alignItems: 'center',
+    justifyContent: 'flex-end',
+  },
+  backupLabel: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 4,
+    maxWidth: 150,
+    paddingHorizontal: 8,
+    paddingVertical: 5,
+    borderRadius: 8,
+    borderWidth: 2,
+    borderColor: '#ffffff',
+    backgroundColor: BACKUP_COLORS.amber,
+    elevation: 4,
+  },
+  backupLabelSelected: {
+    borderColor: '#000000',
+  },
+  backupText: {
+    flexShrink: 1,
+    color: BACKUP_COLORS.ink,
+    fontSize: 11,
+    fontWeight: 'bold',
+  },
+  backupStem: {
+    width: 3,
+    height: 10,
+    backgroundColor: BACKUP_COLORS.ink,
   },
   podBadge: {
     position: 'absolute',

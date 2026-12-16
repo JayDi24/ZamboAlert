@@ -18,6 +18,7 @@ import { AppStateProvider } from './src/context/AppStateContext';
 import { FontScaleProvider } from './src/context/FontScaleContext';
 import RootNavigator from './src/navigation/RootNavigator';
 import BroadcastListener from './src/components/BroadcastListener';
+import NotificationSetup from './src/components/NotificationSetup';
 
 function AmbientBackground() {
   return (
@@ -52,6 +53,7 @@ export default function App() {
           <FontScaleProvider>
             <AppStateProvider>
               <StatusBar style="dark" />
+              <NotificationSetup />
               <BroadcastListener />
               <View style={styles.appBackground}>
                 <AmbientBackground />

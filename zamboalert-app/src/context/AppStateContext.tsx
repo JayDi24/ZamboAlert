@@ -15,6 +15,16 @@ import { loadJson, removeJson, saveJson } from '../services/localStore';
 import { parseSavedSos, SAVED_SOS_KEY, SavedSos } from '../services/savedSos';
 import { GpsStatus, LAST_KNOWN_MAX_AGE_MS, quickFix } from '../services/phoneLocation';
 import { parseRescuerPosition, RescuerPosition } from '../services/helpProgress';
+import { createRescueAlerts, RESCUE_TOLD_KEY } from '../services/rescueAlerts';
+import {
+  dismissNotification,
+  isInFront,
+  onPush,
+  postNotification,
+  pushAcceptedFor,
+  shownByPush,
+  wasPushHeldBack,
+} from '../services/notifications';
 import {
   BEACON_REFRESH_MIN_MS,
   BeaconFix,
@@ -158,6 +168,8 @@ export type SosPhotoStatus = 'none' | 'sending' | 'sent' | 'retrying' | 'failed'
 type SosStatusPayload = {
   status: SosServerStatus;
   rescuerName: string | null;
+  /** When that rescuer was assigned (ISO), when the server reports it. */
+  assignedAt: string | null;
   /** The assigned rescuer's live position, when the server has a recent one. */
   rescuer: RescuerPosition | null;
 };
@@ -209,7 +221,7 @@ function createClientId() {
 
 function parseStatusPayload(data: unknown): SosStatusPayload | null {
   if (!data || typeof data !== 'object') return null;
-  const raw = data as { status?: unknown; rescuerName?: unknown; rescuer?: unknown };
+  const raw = data as { status?: unknown; rescuerName?: unknown; assignedAt?: unknown; rescuer?: unknown };
   if (typeof raw.status !== 'string' || !SOS_STATUSES.includes(raw.status as SosServerStatus)) {
     return null;
   }
@@ -219,6 +231,7 @@ function parseStatusPayload(data: unknown): SosStatusPayload | null {
   return {
     status: raw.status as SosServerStatus,
     rescuerName: name,
+    assignedAt: typeof raw.assignedAt === 'string' && raw.assignedAt ? raw.assignedAt : null,
     rescuer: parseRescuerPosition(raw.rescuer),
   };
 }
@@ -264,6 +277,9 @@ export function AppStateProvider({ children }: { children: ReactNode }) {
   // Kept on the phone while the SOS is on, so an app restart resumes it.
   const sosTypeRef           = useRef<string | null>(null);
   const sosStartedAtRef      = useRef(0);
+  // Who pressed this SOS: its rescue updates are never shown to anyone who
+  // signs in on this phone after them.
+  const sosOwnerIdRef        = useRef<string | null>(null);
   // Beacon session byte of this SOS: rescuers tell a new SOS from this one by it.
   const beaconSessionRef     = useRef<number | null>(null);
   // BLE beacon operations (start, restart with a new position) run one at a
@@ -304,8 +320,25 @@ export function AppStateProvider({ children }: { children: ReactNode }) {
     save: (value) => saveJson(SOS_DETAILS_KEY, value),
     clear: () => removeJson(SOS_DETAILS_KEY),
   }));
+  // Notifications about the rescuer (see rescueAlerts).
+  const rescueAlertsRef      = useRef(createRescueAlerts({
+    load: () => loadJson<unknown>(RESCUE_TOLD_KEY),
+    save: (told) => saveJson(RESCUE_TOLD_KEY, told),
+    clear: () => removeJson(RESCUE_TOLD_KEY),
+    post: postNotification,
+    dismiss: dismissNotification,
+    inFront: isInFront,
+    pushAccepted: async () => {
+      const ownerId = sosOwnerIdRef.current;
+      return ownerId !== null && pushAcceptedFor(ownerId);
+    },
+    pushHeldBack: wasPushHeldBack,
+    shownByPush,
+  }));
   const pollTimerRef         = useRef<ReturnType<typeof setInterval> | null>(null);
   const pollInFlightRef      = useRef(false);
+  // A push said the SOS changed: the next poll runs whatever the interval.
+  const pollWantedRef        = useRef(false);
   const lastStatusAtRef      = useRef(0);
   const lastPollAtRef        = useRef(0);
   const sosServerStatusRef   = useRef<SosServerStatus | null>(null);
@@ -526,50 +559,65 @@ export function AppStateProvider({ children }: { children: ReactNode }) {
   function startStatusPolling(generation: number) {
     stopStatusPolling();
     lastPollAtRef.current = Date.now();
-    const timer = setInterval(async () => {
+    const timer = setInterval(() => {
       if (sosGenerationRef.current !== generation) {
         // Only ever clear this timer, never a newer SOS's one.
         clearInterval(timer);
         if (pollTimerRef.current === timer) pollTimerRef.current = null;
         return;
       }
-      const id = sosIdRef.current;
-      const key = sosOwnerKeyRef.current;
-      if (!id || !key) return;
-      // Never overlap with another status request or a heartbeat.
-      if (pollInFlightRef.current || heartbeatInFlightRef.current) return;
+      void pollServerStatus(generation);
+    }, SOS_STATUS_POLL_FAST_MS);
+    pollTimerRef.current = timer;
+  }
+
+  /** One status request, when one is due (or a push asked for it). */
+  async function pollServerStatus(generation: number) {
+    const id = sosIdRef.current;
+    const key = sosOwnerKeyRef.current;
+    if (!id || !key) return;
+    // Never overlap with another status request or a heartbeat.
+    if (pollInFlightRef.current || heartbeatInFlightRef.current) return;
+    if (!pollWantedRef.current) {
       const fast = sosServerStatusRef.current === 'assigned' || sosServerStatusRef.current === 'accepted';
       const interval = fast ? SOS_STATUS_POLL_FAST_MS : SOS_STATUS_POLL_MS;
       // Polled, or a heartbeat already brought a fresh status, within this interval
       // (1 s slack so timer jitter doesn't skip every other poll).
       if (Date.now() - lastPollAtRef.current < interval - 1000) return;
       if (Date.now() - lastStatusAtRef.current < interval - 1000) return;
+    }
 
-      pollInFlightRef.current = true;
-      lastPollAtRef.current = Date.now();
-      try {
-        const response = await fetchWithTimeout(
-          `${API_BASE_URL}/api/sos/${encodeURIComponent(id)}/status`,
-          { headers: { 'X-SOS-Key': key } },
-        );
-        if (sosGenerationRef.current !== generation || sosIdRef.current !== id) return;
-        if (response.status === 403 || response.status === 404) {
-          // Server no longer knows this SOS; the next heartbeat re-creates it.
-          clearSosCredentials();
-          return;
-        }
-        if (!response.ok) return;
-        const payload = parseStatusPayload(await readJson(response));
-        if (payload) applyServerStatus(payload, generation);
-      } catch (error) {
-        // Network hiccup; the heartbeat path reports connectivity problems.
-        console.warn('SOS status poll failed', error);
-      } finally {
-        pollInFlightRef.current = false;
+    pollWantedRef.current = false;
+    pollInFlightRef.current = true;
+    lastPollAtRef.current = Date.now();
+    try {
+      const response = await fetchWithTimeout(
+        `${API_BASE_URL}/api/sos/${encodeURIComponent(id)}/status`,
+        { headers: { 'X-SOS-Key': key } },
+      );
+      if (sosGenerationRef.current !== generation || sosIdRef.current !== id) return;
+      if (response.status === 403 || response.status === 404) {
+        // Server no longer knows this SOS; the next heartbeat re-creates it.
+        clearSosCredentials();
+        return;
       }
-    }, SOS_STATUS_POLL_FAST_MS);
-    pollTimerRef.current = timer;
+      if (!response.ok) return;
+      const payload = parseStatusPayload(await readJson(response));
+      if (payload) applyServerStatus(payload, generation);
+    } catch (error) {
+      // Network hiccup; the heartbeat path reports connectivity problems.
+      console.warn('SOS status poll failed', error);
+    } finally {
+      pollInFlightRef.current = false;
+    }
   }
+
+  // A push about the SOS (arrived while the app is open, or tapped): ask the
+  // server now. With a request already running, the next timer tick asks again.
+  useEffect(() => onPush('sos', () => {
+    pollWantedRef.current = true;
+    void pollServerStatus(sosGenerationRef.current);
+  }), []);
 
   /** Apply a status object from the server (heartbeat, poll or 409). */
   function applyServerStatus(payload: SosStatusPayload, generation: number) {
@@ -591,6 +639,7 @@ export function AppStateProvider({ children }: { children: ReactNode }) {
       // Stop syncing; the local Bluetooth beacon keeps running.
       clearSosCredentials();
       stopHeartbeat();
+      void rescueAlertsRef.current.end();
       // The details can no longer reach this SOS.
       detailsQueueRef.current.drop();
       // With no server SOS left, a photo that never arrived can't be delivered.
@@ -605,6 +654,20 @@ export function AppStateProvider({ children }: { children: ReactNode }) {
     setSosServerStatus(payload.status);
     setSosRescuerName(payload.rescuerName);
     setSosRescuerPosition(hasRescuerOnTheWay(payload.status) ? payload.rescuer : null);
+
+    const sosId = sosIdRef.current;
+    const ownerId = sosOwnerIdRef.current;
+    if (!sosId || !ownerId) return;
+    void rescueAlertsRef.current.update({
+      sosId,
+      status: payload.status,
+      rescuer: payload.rescuerName,
+      assignedAt: payload.assignedAt,
+      startedAt: sosStartedAtRef.current,
+      isCurrent: () => sosGenerationRef.current === generation
+        && sosIdRef.current === sosId
+        && userIdRef.current === ownerId,
+    });
   }
 
   // ─── SOS photo ────────────────────────────────────────────────────────────
@@ -913,7 +976,7 @@ export function AppStateProvider({ children }: { children: ReactNode }) {
       reportSendSuccess(mode, position);
       noteDetailsSend(details, true);
       applyServerStatus(
-        parseStatusPayload(data) ?? { status: 'active', rescuerName: null, rescuer: null },
+        parseStatusPayload(data) ?? { status: 'active', rescuerName: null, assignedAt: null, rescuer: null },
         generation,
       );
       startStatusPolling(generation);
@@ -961,7 +1024,10 @@ export function AppStateProvider({ children }: { children: ReactNode }) {
         // did not reach it are dropped quietly.
         detailsQueueRef.current.drop();
         const payload = parseStatusPayload(await readJson(response));
-        applyServerStatus(payload ?? { status: 'cancelled', rescuerName: null, rescuer: null }, generation);
+        applyServerStatus(
+          payload ?? { status: 'cancelled', rescuerName: null, assignedAt: null, rescuer: null },
+          generation,
+        );
         return;
       }
       if (response.status === 403 || response.status === 404) {
@@ -1195,6 +1261,7 @@ export function AppStateProvider({ children }: { children: ReactNode }) {
     clearSosPhoto();
     setDisasterType(type as DisasterType);
     sosTypeRef.current = type;
+    sosOwnerIdRef.current = userIdRef.current;
     // The beacon of this SOS has not started yet.
     beaconFixRef.current = null;
     beaconGpsRefusedRef.current = false;
@@ -1319,6 +1386,7 @@ export function AppStateProvider({ children }: { children: ReactNode }) {
     void removeJson(SAVED_SOS_KEY);
     stopHeartbeat();
     clearSosPhoto();
+    void rescueAlertsRef.current.end();
     // The SOS ended: details still waiting are dropped.
     detailsQueueRef.current.end();
     setSosRescuerPosition(null);

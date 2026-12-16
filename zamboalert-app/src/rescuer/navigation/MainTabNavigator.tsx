@@ -19,7 +19,6 @@ import {
   Activity,
   Crosshair,
   Settings,
-  LifeBuoy,
 } from "lucide-react-native";
 
 import { useAuth } from "../../context/AuthContext";
@@ -30,6 +29,9 @@ import { useRescuerStyles } from "../theme/styles";
 import { RadarView } from "../components/RadarView";
 import { MapView } from "../components/MapView";
 import { VictimStatusModal } from "../components/VictimStatusModal";
+import { BackupCard } from "../components/BackupCard";
+import { BackupListSheet } from "../components/BackupListSheet";
+import { BackupSheet } from "../components/BackupSheet";
 import { STATUS_REACH_M, distanceM, hasArrived, isNavigableVictim } from "../services/navigation";
 import { liveVictims as podVictimsInRange } from "../services/podVictims";
 import { SosRouteTarget, useSosRoute } from "../utils/useSosRoute";
@@ -64,6 +66,20 @@ import {
 } from "../services/telemetry";
 import { useRescuerBleOffline } from "../services/bleOffline";
 import { useMyPod } from "../services/useMyPod";
+import { useBackupCalls } from "../services/useBackupCalls";
+import type { BackupCall } from "../services/backupCalls";
+import {
+  type CardButton,
+  type JoinSituation,
+  backupButtonState,
+  backupPins,
+  backupRouteTarget,
+  chooseCard,
+  goingCall,
+  newestFirst,
+  staleText,
+} from "../services/backupRules";
+import { uploadFixFrom } from "../services/rescuerLocation";
 import { connectedPodId, hardwarePods, mergePodReports, myPodLink, podVictimAnchor } from "../services/podOwnership";
 import { silentSosWarning, sosSignal } from "../services/sosSignal";
 import { podStoppedHearing, recordPodHearing, type PodHearing } from "../services/podHearing";
@@ -72,6 +88,7 @@ import { sameSosCitizen } from "../../services/sosBeacon";
 import { FIX_RANK, betterFix, fixFields, sameBeaconSession, toMs, validFix } from "../services/sosFix";
 import { storeKeyFor } from "../services/logOutbox";
 import { loadJson, saveJson } from "../../services/localStore";
+import { onNotificationTap } from "../../services/notifications";
 import { rankSosQueue } from "../services/sosPriority";
 import {
   type SeenTimes,
@@ -149,6 +166,16 @@ export function MainTabNavigator() {
 
   const [showSettings, setShowSettings] = useState(false);
   const [tab, setTab] = useState("radar");
+  // A tapped backup notification opens the Map tab, also when the tap opened the app.
+  useEffect(
+    () =>
+      onNotificationTap("backup", (push) => {
+        setShowSettings(false);
+        setTab("map");
+        if (push.type === "backup") selectBackup(push.callId);
+      }),
+    [],
+  );
   const [selectedFloor, setSelectedFloor] = useState("-1");
   const [userPos, setUserPos] = useState({ x: 47, y: 48 });
   const [isNavigating, setIsNavigating] = useState(false);
@@ -159,12 +186,15 @@ export function MainTabNavigator() {
   const [routeSession, setRouteSession] = useState(0);
   // Route to the current assignment when its target has no pin on the map.
   const [assignmentRouteKey, setAssignmentRouteKey] = useState<string | null>(null);
+  // Route to the caller of this backup call, while this rescuer is going there.
+  const [backupRouteId, setBackupRouteId] = useState<string | null>(null);
+  // "Call for backup" (the form or the own call), or the list behind "+2 more".
+  const [backupSheet, setBackupSheet] = useState<"own" | "list" | null>(null);
 
   const [victimsList, setVictimsList] = useState<any[]>([]);
   // Victim whose status modal is open.
   const [statusModalVictimId, setStatusModalVictimId] = useState<string | null>(null);
   const [logs, setLogs] = useState<any[]>([]);
-  const [rescuerEmergency, setRescuerEmergency] = useState<"trapped" | "injured" | null>(null);
   const [gatewayTelemetry, setGatewayTelemetry] = useState<PodTelemetry[]>([]);
   const [citizenSosList, setCitizenSosList] = useState<CitizenSosReport[]>([]);
   const [gatewayStatus, setGatewayStatus] = useState<"connecting" | "online" | "offline">("connecting");
@@ -311,6 +341,13 @@ export function MainTabNavigator() {
     setAssignmentEnRoute(enRoute);
   }, [enRoute]);
 
+  // Backup calls between rescuers. They are never part of the SOS lists below.
+  const backup = useBackupCalls(sessionToken, rescuerUserId, rescuerCoords, assignment !== null, {
+    onNotice: ({ tone, title, description }) => toast[tone](title, { description }),
+    onUnauthorized: () => handleSessionRevoked(),
+  });
+  const selectBackup = backup.select;
+
   useEffect(() => {
     // Telemetry and SOS reads need the rescuer token; offline sessions can never read them.
     if (!sessionToken || sessionToken.startsWith("offline-")) {
@@ -392,22 +429,6 @@ export function MainTabNavigator() {
     setLogs((prev) => [newLog, ...prev]);
     if (showToast) {
       toast.success(toastTitle, { description: toastDesc });
-    }
-  };
-
-  const handleUpdateRescuerEmergency = (status: "trapped" | "injured" | null) => {
-    setRescuerEmergency(status);
-    const rescuerName = currentUser ? currentUser.name : "Rescuer";
-    if (status) {
-      addLog("alert", `RESCUER EMERGENCY: ${rescuerName} is ${status} on Floor ${selectedFloor}`, false);
-      toast.error("Status set", {
-        description: "Shown on this phone only — not sent to command.",
-      });
-    } else {
-      addLog("system", `RESCUER SOS RESOLVED: ${rescuerName} is safe`, false);
-      toast.info("SOS Resolved", {
-        description: "Your emergency alert has been resolved.",
-      });
     }
   };
 
@@ -862,12 +883,14 @@ export function MainTabNavigator() {
   const clearSelection = () => {
     setSelectedVictim("");
     setAssignmentRouteKey(null);
+    setBackupRouteId(null);
   };
 
   /** Selects a pin; a live SOS with a GPS fix gets a route (fitted once). */
   const selectVictim = (id: string) => {
     setSelectedVictim(id);
     setAssignmentRouteKey(null);
+    setBackupRouteId(null);
     setRouteSession((n) => n + 1);
   };
 
@@ -938,9 +961,47 @@ export function MainTabNavigator() {
       return;
     }
     setSelectedVictim("");
+    setBackupRouteId(null);
     setAssignmentRouteKey(assignmentKey(assignment));
     setRouteSession((n) => n + 1);
     setTab("map");
+  };
+
+  // ── Backup calls ───────────────────────────────────────────────────────
+  const goingBackup = goingCall(backup.state.calls);
+  const goingBackupId = goingBackup?.id ?? null;
+  const backupCard = chooseCard(backup.state.calls, backup.state.hidden, backup.selectedId);
+  const backupStale = staleText(backup.state.online, backup.state.syncedAt, marksNow);
+  const backupSituation: JoinSituation = {
+    assigned: assignment !== null,
+    ownOpen: Boolean(backup.state.own?.call),
+    goingId: goingBackupId,
+  };
+  // The route ends when the call closes or this rescuer no longer goes there.
+  useEffect(() => {
+    setBackupRouteId((id) => (id === goingBackupId ? id : null));
+  }, [goingBackupId]);
+
+  // The list behind "+2 more" closes with the last of those calls.
+  const hasMoreBackups = backupCard !== null && backupCard.others.length > 0;
+  useEffect(() => {
+    if (!hasMoreBackups) setBackupSheet((sheet) => (sheet === "list" ? null : sheet));
+  }, [hasMoreBackups]);
+
+  const showBackupRoute = (callId: string) => {
+    clearSelection();
+    setBackupRouteId(callId);
+    setRouteSession((n) => n + 1);
+    setTab("map");
+  };
+
+  const handleBackupButton = async (button: CardButton, call: BackupCall) => {
+    if (button === "join") {
+      if (await backup.join(call.id)) showBackupRoute(call.id);
+    } else if (button === "route") showBackupRoute(call.id);
+    else if (button === "arrived") backup.arrived(call.id);
+    else if (button === "leave") backup.leave(call.id);
+    else backup.notNow(call.id);
   };
 
   // ── Route to the selected SOS ──────────────────────────────────────────
@@ -960,6 +1021,8 @@ export function MainTabNavigator() {
       disasterType: typeof t.disasterType === "string" ? t.disasterType : null,
     };
   })();
+  // It follows the caller as their position comes in.
+  const backupTarget = goingBackupId === backupRouteId ? backupRouteTarget(goingBackup) : null;
   const routeTarget: SosRouteTarget | null =
     selectedEntry && selectedEntry.isLive && isNavigableVictim(selectedEntry)
       ? {
@@ -968,6 +1031,8 @@ export function MainTabNavigator() {
           lng: selectedEntry.lng as number,
           fixAt: typeof selectedEntry.fixAt === "number" ? selectedEntry.fixAt : null,
         }
+      : !selectedEntry && backupTarget
+      ? { session: routeSession, lat: backupTarget.lat, lng: backupTarget.lng, fixAt: backupTarget.fixAt }
       : !selectedEntry && assignmentRouteTarget
       ? { session: routeSession, lat: assignmentRouteTarget.lat, lng: assignmentRouteTarget.lng }
       : null;
@@ -1112,15 +1177,6 @@ export function MainTabNavigator() {
 
       <DeviceWarningBanner style={{ paddingHorizontal: 16, paddingTop: 8 }} />
 
-      {rescuerEmergency && (
-        <View style={styles.emergencyBanner}>
-          <AlertTriangle size={16} color="#ffffff" />
-          <Text style={styles.emergencyBannerText}>
-            RESCUER EMERGENCY: {rescuerEmergency.toUpperCase()} ON FLOOR {selectedFloor}
-          </Text>
-        </View>
-      )}
-
       {/* The #1 of the rescue queue; tapping it only selects it, as before. */}
       {nextSos && (() => {
         const next = nextSos.entry;
@@ -1192,6 +1248,19 @@ export function MainTabNavigator() {
         </TouchableOpacity>
       )}
 
+      {backupCard && (
+        <BackupCard
+          call={backupCard.call}
+          moreCount={backupCard.others.length}
+          me={rescuerCoords}
+          situation={backupSituation}
+          busy={backup.state.busy}
+          stale={backupStale}
+          onButton={handleBackupButton}
+          onShowMore={() => setBackupSheet("list")}
+        />
+      )}
+
       {tab === "map" ? (
         <View style={{ flex: 1 }}>
           <MapView
@@ -1209,11 +1278,15 @@ export function MainTabNavigator() {
             setIsNavigating={setIsNavigating}
             toast={toast}
             onUpdateSituation={setStatusModalVictimId}
-            rescuerEmergency={rescuerEmergency}
-            onUpdateRescuerEmergency={handleUpdateRescuerEmergency}
+            backupState={backupButtonState(backup.state)}
+            onOpenBackup={() => setBackupSheet("own")}
+            backupPins={backupPins(backup.state.calls, backup.selectedId)}
+            onSelectBackup={backup.select}
             route={sosRoute}
             routeTargetCard={
-              assignmentRouteTarget
+              backupTarget
+                ? { name: `Backup: ${backupTarget.name}`, disasterType: null, isBackup: true }
+                : assignmentRouteTarget
                 ? { name: assignmentRouteTarget.name, disasterType: assignmentRouteTarget.disasterType }
                 : null
             }
@@ -1381,6 +1454,40 @@ export function MainTabNavigator() {
           />
         );
       })()}
+
+      {backupSheet === "own" && (
+        <BackupSheet
+          view={backup.state}
+          me={uploadFixFrom(rescuerCoords)}
+          stale={backupStale}
+          onSend={(draft) =>
+            backup.call({
+              ...draft,
+              // The SOS it is about: the assigned one, else the one selected.
+              sosId:
+                assignment && assignment.targetType === "alert"
+                  ? String(assignment.targetId)
+                  : selectedEntry?.serverSosId ?? null,
+            })
+          }
+          onEnd={() => {
+            setBackupSheet(null);
+            backup.cancelOwn();
+          }}
+          onClose={() => setBackupSheet(null)}
+        />
+      )}
+      {backupSheet === "list" && backupCard && (
+        <BackupListSheet
+          calls={newestFirst([backupCard.call, ...backupCard.others])}
+          me={rescuerCoords}
+          onPick={(id) => {
+            backup.select(id);
+            setBackupSheet(null);
+          }}
+          onClose={() => setBackupSheet(null)}
+        />
+      )}
 
       <RescuerSettingsModal
         visible={showSettings}

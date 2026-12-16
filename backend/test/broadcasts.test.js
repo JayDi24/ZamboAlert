@@ -98,3 +98,33 @@ test('the inbox refuses dashboard tokens and missing tokens', async () => {
   assert.equal((await h.api('GET', '/api/broadcasts/inbox', undefined, officialAuth())).status, 403);
   assert.equal((await h.api('GET', '/api/broadcasts/inbox')).status, 401);
 });
+
+// ── Hazard ────────────────────────────────────────────────────────────────────
+const HAZARDS = ['earthquake', 'flood', 'landslide', 'typhoon', 'tsunami', 'fire'];
+
+test('a broadcast can name its hazard; the POST, the log and the inbox return it', async () => {
+  for (const hazard of HAZARDS) {
+    const r = await send({ message: `hazard ${hazard}`, audience: 'all', hazard });
+    assert.equal(r.status, 201, r.text);
+    assert.equal(r.body.broadcast.hazard, hazard);
+    const log = (await h.api('GET', '/api/broadcasts', undefined, officialAuth())).body.broadcasts;
+    assert.equal(log.find(b => b.id === r.body.broadcast.id).hazard, hazard);
+    for (const token of [citizen.token, rescuer]) {
+      const items = (await h.api('GET', '/api/broadcasts/inbox', undefined, bearer(token))).body.broadcasts;
+      assert.equal(items.find(b => b.id === r.body.broadcast.id).hazard, hazard);
+    }
+  }
+});
+
+test('an absent, null or empty hazard is a general message; anything else is refused', async () => {
+  for (const body of [{}, { hazard: null }, { hazard: '' }]) {
+    const r = await send({ message: 'general', audience: 'all', ...body });
+    assert.equal(r.status, 201, r.text);
+    assert.equal(r.body.broadcast.hazard, null);
+  }
+  const before = (await h.dbGet('SELECT COUNT(*) AS n FROM broadcasts')).n;
+  for (const hazard of ['volcano', 'FLOOD', ' ', 0, false, 5, ['flood'], {}]) {
+    assert.equal((await send({ message: 'bad hazard', audience: 'all', hazard })).status, 400, JSON.stringify(hazard));
+  }
+  assert.equal((await h.dbGet('SELECT COUNT(*) AS n FROM broadcasts')).n, before, 'nothing stored');
+});

@@ -1,72 +1,88 @@
-import { useEffect, useRef } from 'react';
-import { Alert } from 'react-native';
+import { useEffect } from 'react';
+import { Alert, AppState } from 'react-native';
 import { useAuth } from '../context/AuthContext';
-import { Broadcast, broadcastTime, fetchBroadcastInbox } from '../services/broadcastInbox';
+import { createBroadcastAlerts } from '../services/broadcastAlerts';
+import { fetchBroadcastInbox } from '../services/broadcastInbox';
+import { loadJson, saveJson } from '../services/localStore';
+import { broadcastTitle } from '../services/notificationRules';
+import {
+  isInFront,
+  onPush,
+  postNotification,
+  pushAcceptedFor,
+  wasPushHeldBack,
+} from '../services/notifications';
+import { storeKeyFor } from '../rescuer/services/logOutbox';
 
 const POLL_MS = 30_000;
-// On the first check after opening the app, only broadcasts from this recent
-// window pop up; older ones are marked as seen silently.
-const CATCH_UP_MS = 30 * 60 * 1000;
-
-const TITLES: Record<Broadcast['priority'], string> = {
-  emergency: 'EMERGENCY BROADCAST',
-  advisory: 'Advisory',
-  info: 'Information',
-};
 
 /**
  * Renders nothing. While a citizen or rescuer is signed in, polls the
- * broadcast inbox and shows an alert for each new broadcast.
+ * broadcast inbox and shows each new broadcast as a popup and a notification
+ * (the rules are in broadcastAlerts).
  */
 export default function BroadcastListener() {
   const { user, session } = useAuth();
   const token = session?.token ?? null;
   const role = user?.role;
-  const seenRef = useRef<Set<number>>(new Set());
-  const primedRef = useRef(false);
+  const userId = user?.id ?? null;
 
   useEffect(() => {
     const eligible = role === 'citizen' || role === 'rescuer';
-    if (!eligible || !token || token.startsWith('offline-')) return;
+    if (!eligible || !userId || !token || token.startsWith('offline-')) return;
 
-    seenRef.current = new Set();
-    primedRef.current = false;
+    const notifiedKey = storeKeyFor('zamboalert_notified_broadcasts', userId);
+    const alerts = createBroadcastAlerts({
+      load: () => loadJson<unknown>(notifiedKey),
+      save: (keys) => saveJson(notifiedKey, keys),
+      popup: (b) => Alert.alert(broadcastTitle(b), b.message),
+      post: postNotification,
+      inFront: isInFront,
+      pushAccepted: () => pushAcceptedFor(userId),
+      pushHeldBack: wasPushHeldBack,
+    });
     let cancelled = false;
     let inFlight = false;
+    // Asked for during a check: that check may have missed what was asked about.
+    let again = false;
 
     async function poll() {
       if (inFlight) return;
       inFlight = true;
       try {
-        const items = await fetchBroadcastInbox(token as string);
-        if (cancelled || !items) return;
-
-        const isFirstCheck = !primedRef.current;
-        primedRef.current = true;
-        const now = Date.now();
-
-        // Oldest first, so several new broadcasts read in order.
-        const unseen = items
-          .filter(b => !seenRef.current.has(b.id))
-          .sort((a, b) => a.id - b.id);
-
-        for (const b of unseen) {
-          seenRef.current.add(b.id);
-          if (isFirstCheck && now - broadcastTime(b.created_at) > CATCH_UP_MS) continue;
-          Alert.alert(TITLES[b.priority] ?? 'Broadcast', b.message);
-        }
+        do {
+          again = false;
+          const check = alerts.startCheck();
+          const items = await fetchBroadcastInbox(token as string);
+          if (cancelled) return;
+          if (items) await alerts.handle(items, check);
+        } while (again && !cancelled);
       } finally {
         inFlight = false;
       }
     }
 
+    function checkNow() {
+      again = inFlight;
+      void poll();
+    }
+
     poll();
     const timer = setInterval(poll, POLL_MS);
+    const stopPushes = onPush('broadcast', checkNow);
+    const appStateSub = AppState.addEventListener('change', (state) => {
+      if (state !== 'active') return;
+      alerts.cameToFront();
+      checkNow();
+    });
     return () => {
       cancelled = true;
+      alerts.stop();
       clearInterval(timer);
+      stopPushes();
+      appStateSub.remove();
     };
-  }, [role, token]);
+  }, [role, userId, token]);
 
   return null;
 }

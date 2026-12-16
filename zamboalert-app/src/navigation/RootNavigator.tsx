@@ -1,6 +1,6 @@
 import React, { useEffect, useState } from 'react';
 import { View, Text, StyleSheet, ActivityIndicator } from 'react-native';
-import { NavigationContainer } from '@react-navigation/native';
+import { NavigationContainer, createNavigationContainerRef } from '@react-navigation/native';
 import { createBottomTabNavigator } from '@react-navigation/bottom-tabs';
 import { createNativeStackNavigator } from '@react-navigation/native-stack';
 import { Ionicons } from '@expo/vector-icons';
@@ -16,6 +16,8 @@ import {
   loadPermissionsOnboarded,
   savePermissionsOnboarded,
 } from '../services/permissionOnboarding';
+import { useNotificationPrompt } from '../services/notificationPrompt';
+import { onNotificationTap } from '../services/notifications';
 
 import WelcomeScreen  from '../screens/auth/WelcomeScreen';
 import LoginScreen    from '../screens/auth/LoginScreen';
@@ -32,6 +34,7 @@ import { ToastProvider } from '../rescuer/context/ToastContext';
 import { MainTabNavigator as RescuerTabNavigator } from '../rescuer/navigation/MainTabNavigator';
 const Tab   = createBottomTabNavigator();
 const Stack = createNativeStackNavigator();
+const navigationRef = createNavigationContainerRef<{ Status: undefined }>();
 
 const TAB_ICONS: Record<string, { active: keyof typeof Ionicons.glyphMap; inactive: keyof typeof Ionicons.glyphMap }> = {
   SOS:      { active: 'warning',   inactive: 'warning-outline' },
@@ -46,6 +49,12 @@ function CitizenTabs() {
   const type = useScaledTypography();
   // Extra bar height for labels above the default size (0 at Default/Small).
   const labelGrowth = Math.max(0, scaleFont(14, scale) - 14);
+
+  // A tapped rescue update opens the Status tab, also when the tap opened the app.
+  useEffect(() => onNotificationTap('sos', () => {
+    if (navigationRef.isReady()) navigationRef.navigate('Status');
+  }), []);
+
   return (
     <Tab.Navigator
       id="citizen-tabs"
@@ -111,7 +120,7 @@ function AuthStack() {
  * Whether the signed-in user must first go through the Bluetooth + Location
  * setup (once per install). A citizen whose SOS is on, or is about to be
  * resumed from the phone, goes straight to the tabs: the setup never stands in
- * front of an SOS.
+ * front of an SOS. `onboarded` is true only once the setup itself is done.
  */
 function usePermissionOnboardingGate(userId: string | null, role: string | null) {
   const { sosActive } = useAppState();
@@ -160,15 +169,22 @@ function usePermissionOnboardingGate(userId: string | null, role: string | null)
     void savePermissionsOnboarded();
   };
 
-  if (!userId || onboarded === true) return { state: 'tabs' as const, finish };
-  if (isCitizen && (sosActive || sosBypassFor === userId)) return { state: 'tabs' as const, finish };
-  if (onboarded === null || (isCitizen && sosCheckedFor !== userId)) return { state: 'loading' as const, finish };
-  return { state: 'onboarding' as const, finish };
+  const base = { onboarded: onboarded === true, finish };
+  if (!userId || onboarded === true) return { state: 'tabs' as const, ...base };
+  if (isCitizen && (sosActive || sosBypassFor === userId)) return { state: 'tabs' as const, ...base };
+  if (onboarded === null || (isCitizen && sosCheckedFor !== userId)) return { state: 'loading' as const, ...base };
+  return { state: 'onboarding' as const, ...base };
 }
 
 export default function RootNavigator() {
   const { user, restoring } = useAuth();
+  const { sosActive } = useAppState();
   const gate = usePermissionOnboardingGate(user?.id ?? null, user?.role ?? null);
+  useNotificationPrompt({
+    userId: user && gate.onboarded ? user.id : null,
+    isCitizen: user?.role === 'citizen',
+    sosActive,
+  });
   // Don't flash the Welcome screen while the saved login (or the setup flag)
   // is still being read.
   if (restoring || (user && gate.state === 'loading')) {
@@ -183,7 +199,7 @@ export default function RootNavigator() {
   }
   return (
     <ToastProvider>
-      <NavigationContainer>
+      <NavigationContainer ref={navigationRef}>
         {!user ? (
           <AuthStack />
         ) : user.role === 'rescuer' ? (

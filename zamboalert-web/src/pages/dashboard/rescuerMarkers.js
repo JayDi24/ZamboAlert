@@ -294,6 +294,7 @@ export class RescuerMarkerLayer {
     this.entries = new Map(); // unit key -> entry
     this.units = [];
     this.routes = [];
+    this.followers = new Map(); // unit key -> marker drawn around that rescuer (backup call ring)
     // Road route per dispatched rescuer, and whether each is on the direct
     // (close range) or road line; a new route redraws the lines.
     this.routeCache = new RouteCache({ onChange: () => this.pushSources() });
@@ -321,6 +322,7 @@ export class RescuerMarkerLayer {
     this.entries.clear();
     this.units = [];
     this.routes = [];
+    this.followers = new Map();
     this.routeCache.destroy();
     this.routeModes.clear();
   }
@@ -407,6 +409,15 @@ export class RescuerMarkerLayer {
     this.routeCache.update(requests);
   }
 
+  /** Markers that go where a rescuer's marker goes: Map of unit key to Mapbox marker. */
+  setFollowers(followers) {
+    this.followers = followers;
+    followers.forEach((marker, key) => {
+      const entry = this.entries.get(key);
+      if (entry) marker.setLngLat([entry.shown.lng, entry.shown.lat]);
+    });
+  }
+
   createEntry(unit) {
     const el = document.createElement("div");
     el.className = "relative flex flex-col items-center justify-center cursor-pointer";
@@ -430,6 +441,7 @@ export class RescuerMarkerLayer {
     });
 
     const entry = {
+      key: unit.key,
       marker,
       el,
       popupContent,
@@ -477,6 +489,7 @@ export class RescuerMarkerLayer {
   place(entry, lat, lng) {
     entry.shown = { lat, lng };
     entry.marker.setLngLat([lng, lat]);
+    this.followers.get(entry.key)?.setLngLat([lng, lat]);
   }
 
   tick(now) {

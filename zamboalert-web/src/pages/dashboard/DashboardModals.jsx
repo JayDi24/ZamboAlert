@@ -12,6 +12,7 @@ import {
 } from "lucide-react";
 import { formatAlertLocation } from "./dashboardData";
 import { apiFetch } from "./dashboardApi";
+import { BROADCAST_HAZARDS } from "./broadcastHazards";
 
 export const BROADCAST_AUDIENCES = [
   { value: "all", label: "Everyone" },
@@ -23,6 +24,7 @@ const BROADCAST_PRIORITIES = ["emergency", "advisory", "info"];
 
 export function BroadcastModal({ onClose, onSent }) {
   const [msg, setMsg] = useState("");
+  const [hazard, setHazard] = useState(null);
   const [priority, setPriority] = useState("emergency");
   const [audience, setAudience] = useState("all");
   const [sending, setSending] = useState(false);
@@ -37,7 +39,7 @@ export function BroadcastModal({ onClose, onSent }) {
     try {
       const response = await apiFetch("/api/broadcasts", {
         method: "POST",
-        body: JSON.stringify({ message: text, priority, audience }),
+        body: JSON.stringify({ message: text, priority, audience, hazard }),
       });
       const data = await response.json().catch(() => ({}));
       if (!response.ok) {
@@ -64,7 +66,7 @@ export function BroadcastModal({ onClose, onSent }) {
             </div>
             <div>
               <h3 className="text-sm font-bold text-slate-900 uppercase tracking-wide font-mono">Send Broadcast</h3>
-              <p className="text-[11px] text-slate-500">Appears in the rescuer and citizen apps when they are open and online</p>
+              <p className="text-[11px] text-slate-500">Sent to the rescuer and citizen apps as a notification</p>
             </div>
           </div>
           <button onClick={onClose} className="text-slate-400 hover:text-slate-700 p-1 rounded-lg transition-colors cursor-pointer">
@@ -96,6 +98,24 @@ export function BroadcastModal({ onClose, onSent }) {
                       }`}
                     >
                       {a.label}
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              <div className="flex flex-col gap-1.5">
+                <span className="text-[11px] font-bold text-slate-600 uppercase tracking-wider">Disaster type</span>
+                <div className="grid grid-cols-3 sm:grid-cols-4 gap-1 p-1 bg-slate-100 rounded-xl">
+                  {BROADCAST_HAZARDS.map((h) => (
+                    <button
+                      key={h.label}
+                      type="button"
+                      onClick={() => setHazard(h.value)}
+                      className={`py-2 text-xs font-bold uppercase tracking-wider rounded-lg transition-all cursor-pointer ${
+                        hazard === h.value ? "bg-white text-red-700 shadow-sm font-black" : "text-slate-500 hover:text-slate-800"
+                      }`}
+                    >
+                      {h.label}
                     </button>
                   ))}
                 </div>

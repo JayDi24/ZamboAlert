@@ -1,7 +1,7 @@
 import React, { useState, useEffect, useMemo, useRef, useCallback } from 'react';
 import { View, Text, TouchableOpacity, ScrollView, StyleSheet, Platform, Animated, Image } from 'react-native';
 import Svg, { Line, Rect, G } from 'react-native-svg';
-import { Navigation, MapPin, X, Layers, LifeBuoy, AlertTriangle } from 'lucide-react-native';
+import { Navigation, MapPin, Layers } from 'lucide-react-native';
 import { Mono, PulsingDot } from './SharedUI';
 import { situationColors } from '../assets/displayConfig';
 import { useRescuerStyles } from '../theme/styles';
@@ -28,6 +28,9 @@ import { offlineMapBadge } from '../services/offlineMapRegion';
 import { CitizenNeeds, LevelBadge, reasonsLine, type SosQueueInfo } from './SosQueueBadges';
 import { closeRangeGuide, isCloseRangeTarget } from '../services/closeRange';
 import { OFFLINE_ROUTE_CREDIT } from '../services/offlineRouter';
+import type { BackupButtonState, BackupPin } from '../services/backupRules';
+import { BACKUP_COLORS } from '../theme/backup';
+import { BackupButton } from './BackupButton';
 
 
 function situationChipColors(situation: string | null | undefined) {
@@ -50,8 +53,10 @@ export function MapView({
   setIsNavigating,
   toast,
   onUpdateSituation,
-  rescuerEmergency,
-  onUpdateRescuerEmergency,
+  backupState,
+  onOpenBackup,
+  backupPins = [],
+  onSelectBackup,
   route = null,
   routeTargetCard = null,
   onClearSelection,
@@ -67,8 +72,8 @@ export function MapView({
   onTogglePin?: (id: string) => void;
   /** Route to the selected SOS (GPS map only); null when none is selected. */
   route?: SosRouteView | null;
-  /** Card for a route to an assignment with no pin on the map. */
-  routeTargetCard?: { name: string; disasterType: string | null } | null;
+  /** Card for a route to an assignment with no pin on the map, or to a backup caller. */
+  routeTargetCard?: { name: string; disasterType: string | null; isBackup?: boolean } | null;
   /** Deselects the pin and removes its route. */
   onClearSelection?: () => void;
   victims: any[];
@@ -87,8 +92,12 @@ export function MapView({
   toast: any;
   /** Opens the status modal for a victim. */
   onUpdateSituation: (id: string) => void;
-  rescuerEmergency: "trapped" | "injured" | null;
-  onUpdateRescuerEmergency: (status: "trapped" | "injured" | null) => void;
+  /** This rescuer's own backup call, on the BACKUP button. */
+  backupState: BackupButtonState;
+  onOpenBackup: () => void;
+  /** Other rescuers who called for backup (GPS map only). */
+  backupPins?: BackupPin[];
+  onSelectBackup?: (id: string) => void;
 }) {
   // React Native text around the map follows the Text size setting; the
   // map's marker labels stay a fixed size.
@@ -97,7 +106,6 @@ export function MapView({
   const localStyles = useMemo(() => createLocalStyles(scale), [scale]);
   const gridCells = 12;
   const [mapLayout, setMapLayout] = useState({ width: 0, height: 0 });
-  const [showSosModal, setShowSosModal] = useState(false);
 
   // Rescuer node blinking animation
   const rescuerScale = useRef(new Animated.Value(1)).current;
@@ -288,7 +296,7 @@ export function MapView({
     !closeRange && route !== null && route.mode === 'road' && route.source === 'offline' && route.route !== null;
 
   const renderDistanceLine = (fromMe: { distance: number; bearing: number } | null) => (
-    <Mono style={localStyles.cardDistance}>
+    <Mono style={[localStyles.cardDistance, assignmentCard?.isBackup ? { color: BACKUP_COLORS.text } : null]}>
       {fromMe
         ? `${formatDistance(fromMe.distance)} · ${Math.round(fromMe.bearing)}° ${compassLabel(fromMe.bearing)} from you`
         : '—'}
@@ -392,11 +400,7 @@ export function MapView({
               <View style={styles.userIconWrapper}>
                 <Animated.View
                   style={[
-                    rescuerEmergency === "trapped"
-                      ? styles.userIconPingTrapped
-                      : rescuerEmergency === "injured"
-                      ? styles.userIconPingInjured
-                      : styles.userIconPing,
+                    styles.userIconPing,
                     {
                       transform: [{ scale: rescuerScale }],
                       opacity: rescuerOpacity,
@@ -405,30 +409,14 @@ export function MapView({
                 />
                 <Animated.View
                   style={[
-                    rescuerEmergency === "trapped"
-                      ? styles.userIconPulseTrapped
-                      : rescuerEmergency === "injured"
-                      ? styles.userIconPulseInjured
-                      : styles.userIconPulse,
+                    styles.userIconPulse,
                     {
                       transform: [{ scale: Animated.multiply(rescuerScale, 0.7) }],
                       opacity: rescuerOpacity,
                     }
                   ]}
                 />
-                <View
-                  style={
-                    rescuerEmergency === "trapped"
-                      ? styles.userIconCenterTrapped
-                      : rescuerEmergency === "injured"
-                      ? styles.userIconCenterInjured
-                      : styles.userIconCenter
-                  }
-                >
-                  {rescuerEmergency && (
-                    <AlertTriangle size={8} color="#ffffff" />
-                  )}
-                </View>
+                <View style={styles.userIconCenter} />
               </View>
             </View>
 
@@ -503,13 +491,7 @@ export function MapView({
               );
             })}
 
-            <TouchableOpacity
-              onPress={() => setShowSosModal(true)}
-              style={styles.mapSosHud}
-            >
-              <LifeBuoy size={16} color="#ffffff" />
-              <Text style={styles.mapSosHudText}>SOS</Text>
-            </TouchableOpacity>
+            <BackupButton state={backupState} onPress={onOpenBackup} />
 
             <View style={styles.mapCompassHud}>
               <Mono style={styles.mapCompassText}>N</Mono>
@@ -538,21 +520,17 @@ export function MapView({
               onSelectVictim={onSelectVictim}
               onStatusChange={handleGpsStatus}
               closeRing={closeRing}
+              backups={backupPins}
+              onSelectBackup={onSelectBackup}
             />
 
             {/* HUD over the map */}
-            <TouchableOpacity
-              onPress={() => setShowSosModal(true)}
-              style={styles.mapSosHud}
-            >
-              <LifeBuoy size={16} color="#ffffff" />
-              <Text style={styles.mapSosHudText}>SOS</Text>
-            </TouchableOpacity>
+            <BackupButton state={backupState} onPress={onOpenBackup} />
 
             <View style={styles.mapCompassHud}>
               <Mono style={styles.mapCompassText}>N</Mono>
             </View>
-            {victimGpsList.length === 0 && (
+            {victimGpsList.length === 0 && backupPins.length === 0 && (
               <View
                 pointerEvents="none"
                 style={{
@@ -773,111 +751,6 @@ export function MapView({
         </View>
         )}
       </View>
-
-      {showSosModal && (
-        <View style={styles.modalOverlay}>
-          <View style={styles.modalContent}>
-            <View style={{ flexDirection: "row", justifyContent: "space-between", alignItems: "center", gap: 12, marginBottom: 16 }}>
-              <Text style={styles.modalTitle}>Rescuer Emergency (SOS)</Text>
-              <TouchableOpacity onPress={() => setShowSosModal(false)}>
-                <X size={20} color="#6b7280" />
-              </TouchableOpacity>
-            </View>
-            <Text style={styles.modalSubtitle}>
-              Marks your status on this phone only. It is not sent to command or other rescuers yet.
-            </Text>
-
-            {/* Trapped Option */}
-            <TouchableOpacity
-              onPress={() => {
-                onUpdateRescuerEmergency("trapped");
-                setShowSosModal(false);
-              }}
-              style={[
-                styles.modalOptionRow,
-                {
-                  backgroundColor: rescuerEmergency === "trapped" ? "#dc2626" : "#ffffff",
-                  borderColor: "#dc2626",
-                },
-              ]}
-            >
-              <View
-                style={[
-                  styles.modalOptionDot,
-                  { backgroundColor: rescuerEmergency === "trapped" ? "#ffffff" : "#dc2626" },
-                ]}
-              />
-              <Text
-                style={[
-                  styles.modalOptionText,
-                  { color: rescuerEmergency === "trapped" ? "#ffffff" : "#dc2626" },
-                ]}
-              >
-                TRAPPED
-              </Text>
-            </TouchableOpacity>
-
-            {/* Injured Option */}
-            <TouchableOpacity
-              onPress={() => {
-                onUpdateRescuerEmergency("injured");
-                setShowSosModal(false);
-              }}
-              style={[
-                styles.modalOptionRow,
-                {
-                  backgroundColor: rescuerEmergency === "injured" ? "#d97706" : "#ffffff",
-                  borderColor: "#d97706",
-                },
-              ]}
-            >
-              <View
-                style={[
-                  styles.modalOptionDot,
-                  { backgroundColor: rescuerEmergency === "injured" ? "#ffffff" : "#d97706" },
-                ]}
-              />
-              <Text
-                style={[
-                  styles.modalOptionText,
-                  { color: rescuerEmergency === "injured" ? "#ffffff" : "#d97706" },
-                ]}
-              >
-                INJURED
-              </Text>
-            </TouchableOpacity>
-
-            {/* Safe / Clear Option */}
-            {rescuerEmergency !== null && (
-              <TouchableOpacity
-                onPress={() => {
-                  onUpdateRescuerEmergency(null);
-                  setShowSosModal(false);
-                }}
-                style={[
-                  styles.modalOptionRow,
-                  {
-                    backgroundColor: "#15803d",
-                    borderColor: "#15803d",
-                  },
-                ]}
-              >
-                <View style={[styles.modalOptionDot, { backgroundColor: "#ffffff" }]} />
-                <Text style={[styles.modalOptionText, { color: "#ffffff" }]}>
-                  RESOLVE / I'M SAFE
-                </Text>
-              </TouchableOpacity>
-            )}
-
-            <TouchableOpacity
-              onPress={() => setShowSosModal(false)}
-              style={styles.modalCancelBtn}
-            >
-              <Text style={styles.modalCancelBtnText}>Cancel</Text>
-            </TouchableOpacity>
-          </View>
-        </View>
-      )}
     </View>
   );
 }

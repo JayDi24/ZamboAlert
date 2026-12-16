@@ -23,6 +23,7 @@ const jwt = require('jsonwebtoken');
 require('dotenv').config();
 
 const { db, ready: dbReady, podTelemetry } = require('./database');
+const { PUSH_TOKEN_RE, pushToUser, pushToAudience, sentPush } = require('./push');
 
 const app = express();
 const PORT = Number(process.env.PORT || 3000);
@@ -71,6 +72,10 @@ const SOS_PHONE_SILENT_MS     = 3 * 60 * 1000;     // 3 min
 // A gateway asks GET /api/gateway/config every 15 s; three missed checks = offline.
 const GATEWAY_ONLINE_WINDOW_MS = 45 * 1000;
 const DISASTER_TYPES = new Set(['earthquake', 'flood', 'landslide']);
+// Backup calls: closed by themselves after this long; a call made without
+// signal may reach the server this much later (its `ageMs`).
+const BACKUP_CALL_TTL_MS      = 12 * 60 * 60 * 1000; // 12 h
+const BACKUP_MAX_AGE_MS       = 24 * 60 * 60 * 1000; // 24 h
 
 // ── Middleware ────────────────────────────────────────────────────────────────
 app.use(express.json({ limit: '10mb' }));
@@ -1211,29 +1216,55 @@ function releaseRescuerFromSos(sos) {
   );
 }
 
+// Notification texts for the citizen of an SOS. They pass through Expo and
+// Google: no names, positions or phone numbers.
+const SOS_PUSH_TEXTS = {
+  assigned: { title: 'Help is coming', body: 'A rescuer has been sent to you. Stay where you are if it is safe.' },
+  arrived: { title: 'Your rescuer has arrived', body: 'Look around and call out so they can find you.' },
+  unassigned: { title: 'Looking for another rescuer', body: 'Your rescuer can no longer come. Your SOS is still active.' },
+};
+
 /**
- * Put an SOS back in the queue (active, no rescuer) when its rescuer is recalled
- * or sent elsewhere. Only if it is still open and still assigned to that rescuer.
+ * Notify the citizens of the SOS rows that an UPDATE really changed (its
+ * `RETURNING id, user_id` rows; none = nothing is sent).
  */
-const SOS_BACK_TO_QUEUE_SET = "status='active', assigned_rescuer_id=NULL, assigned_at=NULL, accepted_at=NULL, arrived_at=NULL";
-function returnSosToQueue(sosId, rescuerId) {
-  return dbRun(
-    `UPDATE citizen_sos SET ${SOS_BACK_TO_QUEUE_SET}
-     WHERE id=? AND assigned_rescuer_id=? AND status IN ('assigned','accepted','arrived')`,
-    [sosId, rescuerId]
-  );
+function pushSosEvent(rows, event) {
+  for (const sos of rows) {
+    pushToUser(sos.user_id, {
+      ...SOS_PUSH_TEXTS[event], channelId: 'rescue', data: { type: 'sos', sosId: sos.id, event },
+    });
+  }
 }
 
 /**
- * Put every open SOS assigned to this rescuer back in the queue — used when the
- * rescuer is deleted or loses approval and can no longer respond.
+ * Put an SOS back in the queue (active, no rescuer) when its rescuer is recalled
+ * or sent elsewhere, and tell the citizen. Only if it is still open and still
+ * assigned to that rescuer.
  */
-function returnRescuerSosToQueue(rescuerId) {
-  return dbRun(
+const SOS_BACK_TO_QUEUE_SET = "status='active', assigned_rescuer_id=NULL, assigned_at=NULL, accepted_at=NULL, arrived_at=NULL";
+async function returnSosToQueue(sosId, rescuerId) {
+  const rows = await dbAll(
     `UPDATE citizen_sos SET ${SOS_BACK_TO_QUEUE_SET}
-     WHERE assigned_rescuer_id=? AND status IN ('assigned','accepted','arrived')`,
+     WHERE id=? AND assigned_rescuer_id=? AND status IN ('assigned','accepted','arrived')
+     RETURNING id, user_id`,
+    [sosId, rescuerId]
+  );
+  pushSosEvent(rows, 'unassigned');
+}
+
+/**
+ * Put every open SOS assigned to this rescuer back in the queue and tell the
+ * citizens — used when the rescuer is deleted or loses approval and can no
+ * longer respond.
+ */
+async function returnRescuerSosToQueue(rescuerId) {
+  const rows = await dbAll(
+    `UPDATE citizen_sos SET ${SOS_BACK_TO_QUEUE_SET}
+     WHERE assigned_rescuer_id=? AND status IN ('assigned','accepted','arrived')
+     RETURNING id, user_id`,
     [rescuerId]
   );
+  pushSosEvent(rows, 'unassigned');
 }
 
 /**
@@ -2432,11 +2463,13 @@ app.post('/api/rescuers/me/assignment/arrived', requireRescuer, async (req, res)
       );
       if (!r.changes) return res.status(409).json({ message: NO_ASSIGNMENT_MSG });
       if (rescuer.assigned_target_type === 'alert') {
-        await dbRun(
+        const arrived = await dbAll(
           `UPDATE citizen_sos SET status='arrived', accepted_at=COALESCE(accepted_at, ?), arrived_at=?
-           WHERE id=? AND assigned_rescuer_id=? AND status IN ('assigned','accepted')`,
+           WHERE id=? AND assigned_rescuer_id=? AND status IN ('assigned','accepted')
+           RETURNING id, user_id`,
           [now, now, rescuer.assigned_target_id, rescuer.id]
         );
+        pushSosEvent(arrived, 'arrived');
       }
     }
     const fresh = await dbGet('SELECT * FROM rescuers WHERE id=?', [rescuer.id]);
@@ -2575,8 +2608,13 @@ app.delete('/api/rescuers/:id', requireOfficial, async (req, res) => {
     // An SOS this rescuer was on goes back to the queue for someone else.
     await returnRescuerSosToQueue(row.id);
     await dbRun('DELETE FROM rescuers WHERE id=?', [req.params.id]);
+    await removeFromBackup(row.id);
     let accountDeleted = false;
     if (row.email) {
+      await dbRun(
+        "DELETE FROM push_tokens WHERE user_id IN (SELECT id FROM users WHERE LOWER(TRIM(email))=LOWER(TRIM(?)) AND role='rescuer')",
+        [row.email]
+      );
       const result = await dbRun(
         "DELETE FROM users WHERE LOWER(TRIM(email))=LOWER(TRIM(?)) AND role='rescuer'",
         [row.email]
@@ -2597,7 +2635,19 @@ app.delete('/api/rescuers/:id', requireOfficial, async (req, res) => {
 // consistent: the rescuer's previous SOS goes back to the queue, and a rescuer
 // previously on this SOS is released.
 const DISPATCH_TARGET_TYPES = new Set(['alert', 'victim']);
-app.post('/api/rescuers/dispatch', requireOfficial, async (req, res) => {
+
+// Dispatching a rescuer and sending one as backup each take several writes and
+// undo what the other does, so they run one at a time, in the order received.
+let dispatchQueue = Promise.resolve();
+function oneDispatchAtATime(handler) {
+  return (req, res) => {
+    const run = dispatchQueue.then(() => handler(req, res));
+    dispatchQueue = run.catch(() => {});
+    return run;
+  };
+}
+
+app.post('/api/rescuers/dispatch', requireOfficial, oneDispatchAtATime(async (req, res) => {
   const { rescuerId, targetType, targetId, targetName } = req.body || {};
   if (!rescuerId || !targetType) return res.status(400).json({ message: 'Rescuer ID and Target Type are required.' });
   if (!DISPATCH_TARGET_TYPES.has(targetType)) {
@@ -2641,22 +2691,38 @@ app.post('/api/rescuers/dispatch', requireOfficial, async (req, res) => {
       [targetType, tId, targetName || (sos && sos.name) || null, now, rescuer.id]
     );
     if (sos) {
-      const r = await dbRun(
+      // First as a new rescuer for this SOS (the citizen is told), else as the
+      // rescuer it already has, sent again (progress restarts, nobody is told).
+      const assign = sameRescuer => dbAll(
         `UPDATE citizen_sos SET status='assigned', assigned_rescuer_id=?, assigned_at=?, accepted_at=NULL, arrived_at=NULL
-         WHERE id=? AND status IN ${OPEN_SOS_SQL}`,
-        [rescuer.id, now, sos.id]
+         WHERE id=? AND status IN ${OPEN_SOS_SQL} AND assigned_rescuer_id ${sameRescuer ? 'IS' : 'IS NOT'} ?
+         RETURNING id, user_id`,
+        [rescuer.id, now, sos.id, rescuer.id]
       );
-      if (!r.changes) {
+      const assigned = await assign(false);
+      pushSosEvent(assigned, 'assigned');
+      if (!assigned.length && !(await assign(true)).length) {
         // The SOS was closed while we were dispatching: do not leave the rescuer en route.
         await dbRun(`UPDATE rescuers SET ${RELEASE_RESCUER_SET} WHERE id=?`, [rescuer.id]);
         return res.status(409).json({ message: 'This SOS is already closed.' });
       }
     }
+    // Only now that the dispatch stands: they no longer go to a backup call.
+    await leaveBackupCalls(rescuer.id);
     res.json({ message: 'Rescuer dispatched successfully.', rescuerId: rescuer.id });
   } catch (err) {
     res.status(500).json({ message: 'Failed to dispatch rescuer', error: err.message });
   }
-});
+}));
+
+/**
+ * Take a rescuer (id, assigned_target_type, assigned_target_id) off their
+ * assignment. An open SOS they were on goes back to the queue.
+ */
+async function recallRescuer(r) {
+  if (r.assigned_target_type === 'alert' && r.assigned_target_id) await returnSosToQueue(r.assigned_target_id, r.id);
+  await dbRun(`UPDATE rescuers SET ${RELEASE_RESCUER_SET} WHERE id=?`, [r.id]);
+}
 
 // POST /api/rescuers/resolve/:id — recall: releases the rescuer. An open SOS it
 // was on goes back to the queue so another rescuer can be sent.
@@ -2665,15 +2731,423 @@ app.post('/api/rescuers/resolve/:id', requireOfficial, async (req, res) => {
   try {
     const rows = await dbAll(
       'SELECT id, assigned_target_type, assigned_target_id FROM rescuers WHERE id=? OR id_number=?', [id, id]);
-    for (const r of rows) {
-      if (r.assigned_target_type === 'alert' && r.assigned_target_id) await returnSosToQueue(r.assigned_target_id, r.id);
-      await dbRun(`UPDATE rescuers SET ${RELEASE_RESCUER_SET} WHERE id=?`, [r.id]);
-    }
+    for (const r of rows) await recallRescuer(r);
     res.json({ message: 'Rescuer dispatch resolved successfully.' });
   } catch (err) {
     res.status(500).json({ message: 'Failed to resolve rescuer dispatch', error: err.message });
   }
 });
+
+// ── Backup calls ──────────────────────────────────────────────────────────────
+// A rescuer whose job is too big asks other rescuers to come. Who called and who
+// is coming lives only in backup_calls / backup_responders: none of these routes
+// touches rescuers.status or assigned_*, except the recall inside /send.
+
+const BACKUP_REASONS = new Map([
+  ['people', 'More people'],
+  ['medical', 'Medical help'],
+  ['equipment', 'Equipment'],
+  ['transport', 'Transport'],
+]);
+const BACKUP_ID_RE = /^[A-Za-z0-9-]{8,64}$/;
+const BACKUP_CALL_NOT_FOUND_MSG = 'Backup call not found.';
+// Refusals (409): `code` for the app, `message` for the person.
+const BACKUP_REFUSALS = {
+  id_taken: 'This backup call id is already used by another rescuer.',
+  already_open: 'You already have an open backup call.',
+  own_call: 'This is your own backup call.',
+  closed: 'This backup call is already closed.',
+  assigned: 'You are assigned to a citizen. The barangay can reassign you.',
+  has_open_call: 'You have an open backup call. Close it before going to another one.',
+  other_call: 'You are already going to another backup call.',
+  full: 'Enough rescuers are already coming.',
+  not_responding: 'You are not going to this backup call.',
+  not_approved: 'This rescuer is not approved yet.',
+};
+// The same refusals when an official sends somebody else.
+const BACKUP_SEND_REFUSALS = {
+  own_call: 'This rescuer made this backup call.',
+  has_open_call: 'This rescuer has an open backup call of their own.',
+};
+function refuseBackup(res, code, extra = {}) {
+  return res.status(409).json({ code, message: BACKUP_REFUSALS[code], ...extra });
+}
+
+const OPEN_BACKUP_IDS_SQL = "(SELECT id FROM backup_calls WHERE status='open')";
+
+/**
+ * Everything that decides whether a rescuer may go to a call, as one row
+ * (parameters: call id, rescuers.id). The writes below use it as the condition
+ * of their single INSERT / UPDATE. SQLite runs one writing statement at a time,
+ * so nothing can change between that check and the write: the last place goes to
+ * one rescuer and nobody ends up on two open calls. Read on its own it tells why
+ * a write was refused.
+ */
+const BACKUP_FACTS_SQL = `
+  SELECT q.call_id, q.rescuer_id, c.status AS call_status, r.id IS NOT NULL AS rescuer_found,
+    c.rescuer_id IS q.rescuer_id AS own,
+    r.is_verified IS 1 AS approved,
+    EXISTS (SELECT 1 FROM users u WHERE LOWER(TRIM(u.email))=LOWER(TRIM(r.email))
+      AND u.role='rescuer' AND u.is_rescuer_verified=1) AS can_sign_in,
+    r.assigned_target_type IS NOT NULL AS assigned,
+    EXISTS (SELECT 1 FROM backup_calls o WHERE o.rescuer_id=q.rescuer_id AND o.status='open') AS has_open_call,
+    EXISTS (SELECT 1 FROM backup_responders o WHERE o.rescuer_id=q.rescuer_id AND o.call_id<>q.call_id
+      AND o.call_id IN ${OPEN_BACKUP_IDS_SQL}) AS on_other_call,
+    (SELECT COUNT(*) FROM backup_responders o WHERE o.call_id=q.call_id) >= c.people_needed AS full,
+    (SELECT o.state FROM backup_responders o WHERE o.call_id=q.call_id AND o.rescuer_id=q.rescuer_id) AS my_state
+  FROM (SELECT ? AS call_id, ? AS rescuer_id) q
+  LEFT JOIN backup_calls c ON c.id=q.call_id
+  LEFT JOIN rescuers r ON r.id=q.rescuer_id`;
+const BACKUP_JOIN_OK = `call_status='open' AND NOT own AND can_sign_in AND NOT assigned
+  AND NOT has_open_call AND NOT on_other_call AND NOT full AND my_state IS NULL`;
+const BACKUP_SEND_OK = "call_status='open' AND NOT own AND approved AND NOT has_open_call";
+
+function backupFacts(callId, rescuerId) {
+  return dbGet(BACKUP_FACTS_SQL, [callId, rescuerId]);
+}
+
+/** Puts a rescuer on a call if `condition` holds. Returns whether a row was added. */
+async function addBackupResponder(callId, rescuerId, condition, sentBy) {
+  const r = await dbRun(
+    `INSERT INTO backup_responders (call_id, rescuer_id, state, sent_by, joined_at)
+     SELECT call_id, rescuer_id, 'coming', ?, ? FROM (${BACKUP_FACTS_SQL}) WHERE ${condition}`,
+    [sentBy, new Date().toISOString(), callId, rescuerId]
+  );
+  return r.changes > 0;
+}
+
+/** Takes a rescuer off the open call they were going to. Their own call stays open. */
+function leaveBackupCalls(rescuerId) {
+  return dbRun(`DELETE FROM backup_responders WHERE rescuer_id=? AND call_id IN ${OPEN_BACKUP_IDS_SQL}`, [rescuerId]);
+}
+
+/** Closes a call if it is still open. */
+function closeBackupCall(callId, closedBy) {
+  return dbRun("UPDATE backup_calls SET status='closed', closed_at=?, closed_by=? WHERE id=? AND status='open'",
+    [new Date().toISOString(), closedBy, callId]);
+}
+
+/**
+ * A deleted or un-approved rescuer: closes their open call and takes them off
+ * the one they were going to. Call it after the account change is written: from
+ * then on they cannot open or join a call again.
+ */
+async function removeFromBackup(rescuerId) {
+  await dbRun("UPDATE backup_calls SET status='closed', closed_at=?, closed_by='removed' WHERE rescuer_id=? AND status='open'",
+    [new Date().toISOString(), rescuerId]);
+  await leaveBackupCalls(rescuerId);
+}
+
+/** Closes calls older than BACKUP_CALL_TTL_MS. Every route runs it first. */
+function expireBackupCalls() {
+  const now = Date.now();
+  return dbRun("UPDATE backup_calls SET status='closed', closed_at=?, closed_by='expired' WHERE status='open' AND created_at < ?",
+    [new Date(now).toISOString(), new Date(now - BACKUP_CALL_TTL_MS).toISOString()]);
+}
+
+// Columns of rescuer `r` that a call shows (all null when the rescuer was deleted).
+const BACKUP_RESCUER_COLS = `r.first_name AS rescuer_first_name, r.last_name AS rescuer_last_name,
+  r.latitude, r.longitude, r.location_accuracy, r.location_recorded_at, r.location_updated_at`;
+
+/**
+ * Where the caller is: the newer of the fix sent with the call and their live
+ * location. It stays after they go offline; locatedAt says how old it is.
+ */
+function backupCallerPosition(row) {
+  const none = { lat: null, lng: null, accuracy: null, locatedAt: null };
+  const own = Number.isFinite(row.lat) && Number.isFinite(row.lng)
+    ? { lat: row.lat, lng: row.lng, accuracy: null, locatedAt: row.located_at } : null;
+  // A position set from the dashboard, or from before location_recorded_at
+  // existed, has only the contact time.
+  const live = Number.isFinite(row.latitude) && Number.isFinite(row.longitude)
+    ? { lat: row.latitude, lng: row.longitude, accuracy: row.location_accuracy ?? null,
+        locatedAt: row.location_recorded_at || row.location_updated_at || null } : null;
+  if (!own || !live) return live || own || none;
+  return Date.parse(live.locatedAt || '') >= Date.parse(own.locatedAt) ? live : own;
+}
+
+function backupResponderObject(row, now) {
+  const online = rescuerOnline(row.location_updated_at, now);
+  const located = online && Number.isFinite(row.latitude) && Number.isFinite(row.longitude);
+  return {
+    rescuerId: row.rescuer_id,
+    name: sosRescuerName(row) || 'Rescuer',
+    state: row.state,
+    sentByOfficial: Boolean(row.sent_by),
+    online,
+    lat: located ? row.latitude : null,
+    lng: located ? row.longitude : null,
+    joinedAt: row.joined_at,
+    arrivedAt: row.arrived_at || null,
+  };
+}
+
+/**
+ * Calls matching `where` (on backup_calls `c`), newest first, as the API shows
+ * them. `viewerId` is the asking rescuer's rescuers.id, null for an official.
+ */
+async function listBackupCalls(where, params, viewerId) {
+  const calls = await dbAll(
+    `SELECT c.*, ${BACKUP_RESCUER_COLS} FROM backup_calls c LEFT JOIN rescuers r ON r.id=c.rescuer_id
+     WHERE ${where} ORDER BY c.created_at DESC, c.rowid DESC`, params);
+  const responders = await dbAll(
+    `SELECT b.*, ${BACKUP_RESCUER_COLS} FROM backup_responders b LEFT JOIN rescuers r ON r.id=b.rescuer_id
+     WHERE b.call_id IN (SELECT c.id FROM backup_calls c WHERE ${where}) ORDER BY b.joined_at, b.rowid`, params);
+  const now = Date.now();
+  return calls.map(c => {
+    const going = responders.filter(b => b.call_id === c.id).map(b => backupResponderObject(b, now));
+    const me = viewerId === null ? undefined : going.find(b => b.rescuerId === viewerId);
+    return {
+      id: c.id,
+      reason: c.reason,
+      peopleNeeded: c.people_needed,
+      note: c.note || null,
+      sosId: c.sos_id || null,
+      status: c.status,
+      createdAt: c.created_at,
+      closedAt: c.closed_at || null,
+      caller: {
+        rescuerId: c.rescuer_id,
+        name: sosRescuerName(c) || 'Rescuer',
+        ...backupCallerPosition(c),
+        online: rescuerOnline(c.location_updated_at, now),
+      },
+      responders: going,
+      mine: viewerId !== null && c.rescuer_id === viewerId,
+      myState: me ? me.state : null,
+    };
+  });
+}
+
+/** One call as the API shows it, or null. */
+async function getBackupCall(id, viewerId) {
+  return (await listBackupCalls('c.id=?', [id], viewerId))[0] || null;
+}
+
+// POST /api/backup-calls — a rescuer asks for backup. Body { id, reason,
+// peopleNeeded, note?, sosId?, lat?, lng?, ageMs? }. The phone makes the id, so
+// re-sending after a lost answer gives the stored call (200) and notifies nobody
+// again. sosId is only shown, not checked against citizen_sos.
+app.post('/api/backup-calls', requireRescuer, async (req, res) => {
+  const body = req.body || {};
+  if (typeof body.id !== 'string' || !BACKUP_ID_RE.test(body.id)) {
+    return res.status(400).json({ message: 'id must be 8 to 64 letters, digits or dashes.' });
+  }
+  if (!BACKUP_REASONS.has(body.reason)) return res.status(400).json({ message: 'Invalid backup reason.' });
+  if (!Number.isInteger(body.peopleNeeded) || !validNumber(body.peopleNeeded, 1, 10)) {
+    return res.status(400).json({ message: 'peopleNeeded must be a whole number from 1 to 10.' });
+  }
+  let sosId = null;
+  if (body.sosId !== undefined && body.sosId !== null) {
+    if (typeof body.sosId !== 'string' || body.sosId.trim().length > TARGET_SOS_ID_MAX_LEN) {
+      return res.status(400).json({ message: 'sosId must be a string of up to 64 characters, or null.' });
+    }
+    sosId = body.sosId.trim() || null;
+  }
+  const loc = parseSosLocation(body);
+  if (!loc) return res.status(400).json({ message: 'lat (-90..90) and lng (-180..180) must be sent together.' });
+  const ageMs = optionalNumber(body.ageMs, 0, BACKUP_MAX_AGE_MS);
+  if (!ageMs.ok) return res.status(400).json({ message: 'ageMs must be a number from 0 to 86400000.' });
+  const note = sanitizeDescription(body.note) || null;
+
+  try {
+    const rescuer = await findRescuerRowByEmail(req.mobileUser.email);
+    if (!rescuer) return res.status(404).json({ message: 'Rescuer profile not found.' });
+    await expireBackupCalls();
+    // More than one try only if the rescuer's other open call closes in between.
+    for (let attempt = 0; attempt < 3; attempt++) {
+      const now = Date.now();
+      const locatedAt = loc.lat === null ? null : new Date(now - (ageMs.value ?? 0)).toISOString();
+      // Nothing is stored when the id exists, the rescuer has an open call
+      // (unique index), or the account was removed a moment ago.
+      const created = await dbRun(
+        `INSERT INTO backup_calls (id, rescuer_id, reason, people_needed, note, sos_id, lat, lng, located_at, status, created_at)
+         SELECT ?, r.id, ?, ?, ?, ?, ?, ?, ?, 'open', ? FROM rescuers r
+         WHERE r.id=? AND EXISTS (SELECT 1 FROM users u WHERE u.id=? AND u.is_rescuer_verified=1)
+         ON CONFLICT DO NOTHING`,
+        [body.id, body.reason, body.peopleNeeded, note, sosId, loc.lat, loc.lng, locatedAt, new Date(now).toISOString(),
+          rescuer.id, String(req.mobileUser.userId)]
+      );
+      if (created.changes) {
+        // With the call stored they cannot join another, so this is final.
+        await leaveBackupCalls(rescuer.id);
+        pushToAudience('rescuer', {
+          title: 'Backup needed',
+          body: `A rescuer needs help: ${BACKUP_REASONS.get(body.reason)}.`,
+          channelId: 'backup',
+          data: { type: 'backup', callId: body.id },
+        }, { exceptUserId: req.mobileUser.userId });
+        return res.status(201).json({ call: await getBackupCall(body.id, rescuer.id) });
+      }
+      const same = await getBackupCall(body.id, rescuer.id);
+      if (same) return same.mine ? res.json({ call: same }) : refuseBackup(res, 'id_taken');
+      const [open] = await listBackupCalls("c.rescuer_id=? AND c.status='open'", [rescuer.id], rescuer.id);
+      if (open) return refuseBackup(res, 'already_open', { call: open });
+      if (!(await backupFacts(body.id, rescuer.id)).can_sign_in) return res.status(401).json({ message: RESCUER_PENDING_MSG });
+    }
+    return res.status(500).json({ message: 'Could not save the backup call.' });
+  } catch (err) {
+    return res.status(500).json({ message: 'Could not save the backup call.' });
+  }
+});
+
+// GET /api/backup-calls — officials and rescuers: the open calls, newest first.
+app.get('/api/backup-calls', requireReader, async (req, res) => {
+  try {
+    const rescuer = req.mobileUser ? await findRescuerRowByEmail(req.mobileUser.email) : null;
+    await expireBackupCalls();
+    res.json({ calls: await listBackupCalls("c.status='open'", [], rescuer ? rescuer.id : null) });
+  } catch (err) {
+    res.status(500).json({ message: 'Database error.' });
+  }
+});
+
+// POST /api/backup-calls/:id/join — "I'm coming". Idempotent.
+app.post('/api/backup-calls/:id/join', requireRescuer, async (req, res) => {
+  const id = String(req.params.id);
+  try {
+    const rescuer = await findRescuerRowByEmail(req.mobileUser.email);
+    if (!rescuer) return res.status(404).json({ message: 'Rescuer profile not found.' });
+    await expireBackupCalls();
+    // More than one try only if the reason for the refusal is gone when we look.
+    for (let attempt = 0; attempt < 3; attempt++) {
+      if (await addBackupResponder(id, rescuer.id, BACKUP_JOIN_OK, null)) {
+        return res.json({ call: await getBackupCall(id, rescuer.id) });
+      }
+      const facts = await backupFacts(id, rescuer.id);
+      if (!facts.call_status) return res.status(404).json({ message: BACKUP_CALL_NOT_FOUND_MSG });
+      if (facts.own) return refuseBackup(res, 'own_call');
+      if (facts.call_status !== 'open') return refuseBackup(res, 'closed');
+      if (facts.my_state) return res.json({ call: await getBackupCall(id, rescuer.id) });
+      if (facts.assigned) return refuseBackup(res, 'assigned');
+      if (facts.has_open_call) return refuseBackup(res, 'has_open_call');
+      if (facts.on_other_call) return refuseBackup(res, 'other_call');
+      if (facts.full) return refuseBackup(res, 'full');
+      if (!facts.can_sign_in) return res.status(401).json({ message: RESCUER_PENDING_MSG });
+    }
+    return res.status(500).json({ message: 'Could not join the backup call.' });
+  } catch (err) {
+    return res.status(500).json({ message: 'Database error.' });
+  }
+});
+
+// POST /api/backup-calls/:id/arrived — a responder reached the caller. Idempotent.
+app.post('/api/backup-calls/:id/arrived', requireRescuer, async (req, res) => {
+  const id = String(req.params.id);
+  try {
+    const rescuer = await findRescuerRowByEmail(req.mobileUser.email);
+    if (!rescuer) return res.status(404).json({ message: 'Rescuer profile not found.' });
+    await expireBackupCalls();
+    const r = await dbRun(
+      `UPDATE backup_responders SET state='arrived', arrived_at=?
+       WHERE call_id=? AND rescuer_id=? AND state='coming' AND call_id IN ${OPEN_BACKUP_IDS_SQL}`,
+      [new Date().toISOString(), id, rescuer.id]
+    );
+    const call = await getBackupCall(id, rescuer.id);
+    if (!call) return res.status(404).json({ message: BACKUP_CALL_NOT_FOUND_MSG });
+    if (!r.changes && call.myState !== 'arrived') {
+      return refuseBackup(res, call.myState && call.status !== 'open' ? 'closed' : 'not_responding');
+    }
+    return res.json({ call });
+  } catch (err) {
+    return res.status(500).json({ message: 'Database error.' });
+  }
+});
+
+// POST /api/backup-calls/:id/leave — a responder can no longer go. Idempotent;
+// a closed call keeps its list of responders.
+app.post('/api/backup-calls/:id/leave', requireRescuer, async (req, res) => {
+  const id = String(req.params.id);
+  try {
+    const rescuer = await findRescuerRowByEmail(req.mobileUser.email);
+    if (!rescuer) return res.status(404).json({ message: 'Rescuer profile not found.' });
+    await expireBackupCalls();
+    await dbRun(`DELETE FROM backup_responders WHERE call_id=? AND rescuer_id=? AND call_id IN ${OPEN_BACKUP_IDS_SQL}`,
+      [id, rescuer.id]);
+    const call = await getBackupCall(id, rescuer.id);
+    if (!call) return res.status(404).json({ message: BACKUP_CALL_NOT_FOUND_MSG });
+    return res.json({ call });
+  } catch (err) {
+    return res.status(500).json({ message: 'Database error.' });
+  }
+});
+
+// POST /api/backup-calls/:id/close — backup no longer needed: the rescuer who
+// called, or an official. Idempotent.
+app.post('/api/backup-calls/:id/close', requireReader, async (req, res) => {
+  const id = String(req.params.id);
+  try {
+    const rescuer = req.mobileUser ? await findRescuerRowByEmail(req.mobileUser.email) : null;
+    if (req.mobileUser && !rescuer) return res.status(404).json({ message: 'Rescuer profile not found.' });
+    await expireBackupCalls();
+    const row = await dbGet('SELECT rescuer_id FROM backup_calls WHERE id=?', [id]);
+    if (!row) return res.status(404).json({ message: BACKUP_CALL_NOT_FOUND_MSG });
+    if (rescuer && row.rescuer_id !== rescuer.id) {
+      return res.status(403).json({ message: 'Only the rescuer who called, or the barangay, can close this backup call.' });
+    }
+    await closeBackupCall(id, rescuer ? 'caller' : req.official.email || req.official.sub || 'official');
+    return res.json({ call: await getBackupCall(id, rescuer ? rescuer.id : null) });
+  } catch (err) {
+    return res.status(500).json({ message: 'Database error.' });
+  }
+});
+
+// POST /api/backup-calls/:id/send — an official sends a rescuer (body
+// { rescuerId }: rescuers.id) to a call, also past peopleNeeded. They leave the
+// call they were going to, and an SOS or victim assignment is recalled.
+// Already on this call: nothing changes and nobody is notified.
+app.post('/api/backup-calls/:id/send', requireOfficial, oneDispatchAtATime(async (req, res) => {
+  const id = String(req.params.id);
+  const raw = (req.body || {}).rescuerId;
+  const rescuerId = typeof raw === 'string' && /^\d+$/.test(raw.trim()) ? Number(raw) : raw;
+  if (!Number.isSafeInteger(rescuerId) || rescuerId < 1) {
+    return res.status(400).json({ message: 'Rescuer ID is required.' });
+  }
+  const sentBy = req.official.email || req.official.sub || 'official';
+  try {
+    await expireBackupCalls();
+    // More than one try only if the rescuer joins or leaves a call in between.
+    for (let attempt = 0; attempt < 3; attempt++) {
+      // From another open call to this one in a single write, else as a new
+      // responder. Either write decides by itself whether the send is allowed.
+      const moved = await dbRun(
+        `UPDATE backup_responders SET call_id=?, state='coming', sent_by=?, joined_at=?, arrived_at=NULL
+         WHERE rescuer_id=? AND call_id<>? AND call_id IN ${OPEN_BACKUP_IDS_SQL}
+           AND EXISTS (SELECT 1 FROM (${BACKUP_FACTS_SQL}) WHERE ${BACKUP_SEND_OK})`,
+        [id, sentBy, new Date().toISOString(), rescuerId, id, id, rescuerId]
+      );
+      if (moved.changes
+        || await addBackupResponder(id, rescuerId, `${BACKUP_SEND_OK} AND NOT on_other_call AND my_state IS NULL`, sentBy)) {
+        // The send stands: only now take them off their assignment.
+        const rescuer = await dbGet(
+          `SELECT r.id, r.assigned_target_type, r.assigned_target_id,
+             (SELECT u.id FROM users u WHERE LOWER(TRIM(u.email))=LOWER(TRIM(r.email)) AND u.role='rescuer') AS user_id
+           FROM rescuers r WHERE r.id=?`, [rescuerId]);
+        if (rescuer && rescuer.assigned_target_type) await recallRescuer(rescuer);
+        if (rescuer) {
+          pushToUser(rescuer.user_id, {
+            title: 'You were sent as backup',
+            body: 'Open ZamboAlert to see where to go.',
+            channelId: 'backup',
+            data: { type: 'backup', callId: id },
+          });
+        }
+        return res.json({ call: await getBackupCall(id, null) });
+      }
+      const facts = await backupFacts(id, rescuerId);
+      if (!facts.call_status) return res.status(404).json({ message: BACKUP_CALL_NOT_FOUND_MSG });
+      if (!facts.rescuer_found) return res.status(404).json({ message: 'Rescuer not found.' });
+      if (facts.own) return refuseBackup(res, 'own_call', { message: BACKUP_SEND_REFUSALS.own_call });
+      if (facts.call_status !== 'open') return refuseBackup(res, 'closed');
+      if (facts.my_state) return res.json({ call: await getBackupCall(id, null) });
+      if (!facts.approved) return refuseBackup(res, 'not_approved');
+      if (facts.has_open_call) return refuseBackup(res, 'has_open_call', { message: BACKUP_SEND_REFUSALS.has_open_call });
+    }
+    return res.status(500).json({ message: 'Could not send the rescuer.' });
+  } catch (err) {
+    return res.status(500).json({ message: 'Database error.' });
+  }
+}));
 
 // POST /api/rescuers/location
 app.post('/api/rescuers/location', requireOfficial, (req, res) => {
@@ -2741,6 +3215,10 @@ async function setRescuerApproval(userRow, approved) {
     'UPDATE rescuers SET is_verified=?, status=? WHERE LOWER(TRIM(email))=LOWER(TRIM(?))',
     [approved ? 1 : 0, approved ? 'available' : 'offline', userRow.email]
   );
+  if (!approved) {
+    const row = await findRescuerRowByEmail(userRow.email);
+    if (row) await removeFromBackup(row.id);
+  }
   if (approved) await sendRescuerApprovalCode(userRow);
 }
 
@@ -3571,24 +4049,35 @@ app.post('/api/logs/victims/clear', requireOfficial, async (req, res) => {
 // ══════════════════════════════════════════════════════════════════════════════
 const BROADCAST_PRIORITIES = new Set(['emergency', 'advisory', 'info']);
 const BROADCAST_AUDIENCES = new Set(['all', 'rescuer', 'citizen']);
+const BROADCAST_HAZARDS = new Set(['earthquake', 'flood', 'landslide', 'typhoon', 'tsunami', 'fire']);
+const BROADCAST_PUSH_TITLES = { emergency: 'EMERGENCY BROADCAST', advisory: 'Advisory', info: 'Information' };
 const BROADCAST_INBOX_WINDOW = "datetime('now', '-1 day')";
 
 // POST /api/broadcasts — a dashboard official sends a message to the chosen
-// audience: 'all', 'rescuer', or 'citizen'. Phones pick it up from the inbox.
+// audience: 'all', 'rescuer', or 'citizen'. Optional `hazard` names the disaster
+// it warns about. Phones get a notification and pick it up from the inbox.
 app.post('/api/broadcasts', requireOfficial, async (req, res) => {
   const message = typeof req.body?.message === 'string' ? req.body.message.trim() : '';
   const priority = req.body?.priority || 'emergency';
   const audience = req.body?.audience || 'all';
+  const hazard = req.body?.hazard === undefined || req.body.hazard === '' ? null : req.body.hazard;
   if (!message) return res.status(400).json({ message: 'Broadcast message is required.' });
   if (message.length > 280) return res.status(400).json({ message: 'Broadcast message must be 280 characters or fewer.' });
   if (!BROADCAST_PRIORITIES.has(priority)) return res.status(400).json({ message: 'Invalid broadcast priority.' });
   if (!BROADCAST_AUDIENCES.has(audience)) return res.status(400).json({ message: 'Invalid broadcast audience.' });
+  if (hazard !== null && !BROADCAST_HAZARDS.has(hazard)) return res.status(400).json({ message: 'Invalid broadcast hazard.' });
   try {
     const result = await dbRun(
-      'INSERT INTO broadcasts (message, priority, audience, created_by) VALUES (?,?,?,?)',
-      [message, priority, audience, req.official.email || req.official.sub || null]
+      'INSERT INTO broadcasts (message, priority, audience, hazard, created_by) VALUES (?,?,?,?,?)',
+      [message, priority, audience, hazard, req.official.email || req.official.sub || null]
     );
-    const row = await dbGet('SELECT id, message, priority, audience, created_at FROM broadcasts WHERE id=?', [result.lastID]);
+    const row = await dbGet('SELECT id, message, priority, audience, hazard, created_at FROM broadcasts WHERE id=?', [result.lastID]);
+    pushToAudience(audience, {
+      title: hazard ? `${hazard.toUpperCase()} ALERT` : BROADCAST_PUSH_TITLES[priority],
+      body: message,
+      channelId: 'alerts',
+      data: { type: 'broadcast', id: result.lastID },
+    });
     res.status(201).json({ message: 'Broadcast sent.', broadcast: row });
   } catch (e) {
     res.status(500).json({ message: 'Failed to send broadcast.' });
@@ -3601,7 +4090,7 @@ app.post('/api/broadcasts', requireOfficial, async (req, res) => {
 app.get('/api/broadcasts', requireOfficial, async (req, res) => {
   try {
     const rows = await dbAll(
-      `SELECT id, message, priority, audience, created_by, created_at FROM broadcasts
+      `SELECT id, message, priority, audience, hazard, created_by, created_at FROM broadcasts
        ORDER BY id DESC LIMIT 500`
     );
     res.json({ broadcasts: rows });
@@ -3616,12 +4105,49 @@ app.get('/api/broadcasts/inbox', requireBroadcastInbox, async (req, res) => {
   const audience = req.mobileUser.role === 'rescuer' ? 'rescuer' : 'citizen';
   try {
     const rows = await dbAll(
-      `SELECT id, message, priority, audience, created_at FROM broadcasts
+      `SELECT id, message, priority, audience, hazard, created_at FROM broadcasts
        WHERE audience IN ('all', ?) AND created_at >= ${BROADCAST_INBOX_WINDOW}
        ORDER BY id DESC LIMIT 20`,
       [audience]
     );
     res.json({ broadcasts: rows });
+  } catch (e) {
+    res.status(500).json({ message: 'Database error.' });
+  }
+});
+
+// ══════════════════════════════════════════════════════════════════════════════
+// SECTION 7c: Phone notifications (sent by push.js)
+// ══════════════════════════════════════════════════════════════════════════════
+
+// PUT /api/push-token — the citizen or rescuer phone registers for notifications.
+// A phone last used by another account moves to this one.
+app.put('/api/push-token', requireBroadcastInbox, async (req, res) => {
+  const token = req.body?.token;
+  if (typeof token !== 'string' || !PUSH_TOKEN_RE.test(token)) {
+    return res.status(400).json({ message: 'Invalid push token.' });
+  }
+  const platform = typeof req.body.platform === 'string' ? req.body.platform.trim().slice(0, 20) || null : null;
+  const now = new Date().toISOString();
+  try {
+    await dbRun(
+      `INSERT INTO push_tokens (token, user_id, platform, created_at, updated_at) VALUES (?, ?, ?, ?, ?)
+       ON CONFLICT(token) DO UPDATE SET user_id=excluded.user_id, platform=excluded.platform, updated_at=excluded.updated_at`,
+      [token, String(req.mobileUser.userId), platform, now, now]
+    );
+    res.json({ registered: true });
+  } catch (e) {
+    res.status(500).json({ message: 'Database error.' });
+  }
+});
+
+// DELETE /api/push-token — sign-out: this phone gets no more notifications for
+// this account. Idempotent; a token that now belongs to another account stays.
+app.delete('/api/push-token', requireBroadcastInbox, async (req, res) => {
+  const token = typeof req.body?.token === 'string' ? req.body.token : '';
+  try {
+    await dbRun('DELETE FROM push_tokens WHERE token=? AND user_id=?', [token, String(req.mobileUser.userId)]);
+    res.json({ registered: false });
   } catch (e) {
     res.status(500).json({ message: 'Database error.' });
   }
@@ -3708,6 +4234,7 @@ if (require.main === module) {
 
 module.exports = app;
 module.exports.sentMail = sentMail;  // NODE_ENV=test mail capture
+module.exports.sentPush = sentPush;  // NODE_ENV=test push capture
 module.exports.dbReady = dbReady;    // resolves when schema migrations are done
 module.exports.db = db;
 module.exports.podTelemetry = podTelemetry;

@@ -28,6 +28,9 @@ import {
 } from "./DashboardModals";
 import { apiFetch, downloadFile } from "./dashboardApi";
 import MeshNetworkPanel from "./MeshNetworkPanel";
+import { hazardLabel } from "./broadcastHazards";
+import { positionOf } from "./backupCalls";
+import { BackupCallsTab, BackupMapPanel, CloseBackupCallModal, SendRescuerModal } from "./BackupCallsView";
 
 // Phones list a broadcast for 24 hours (GET /api/broadcasts/inbox).
 const BROADCAST_INBOX_MS = 24 * 60 * 60 * 1000;
@@ -55,6 +58,10 @@ export default function DashboardContent({
   broadcasts = [],
   incidents,
   pods = [],
+  backupCalls = [],
+  fetchBackupCalls,
+  handleSendBackup,
+  handleCloseBackup,
   meshState,
   selectedAlert,
   setSelectedAlert,
@@ -88,6 +95,7 @@ export default function DashboardContent({
     map: "Tactical Command Map",
     mesh: "Mesh Network",
     alerts: "SOS Emergency Stream",
+    backup: "Backup Calls",
     broadcasts: "Broadcast Log",
     units: "Units & Barangay Tanods",
     reports: "BDRRMO Incident Reports & Analytics",
@@ -100,6 +108,25 @@ export default function DashboardContent({
   const ActiveTabIcon = activeTabMeta?.icon;
   const [reviewRescuer, setReviewRescuer] = useState(null);
   const [showBroadcast, setShowBroadcast] = useState(false);
+
+  // Backup calls: where the map should fly to, and the call being sent to or closed.
+  const [backupFocus, setBackupFocus] = useState(null);
+  const [sendBackupCall, setSendBackupCall] = useState(null);
+  const [closeBackupCall, setCloseBackupCall] = useState(null);
+
+  const showBackupOnMap = (call) => {
+    const at = positionOf(call.caller);
+    if (!at) return;
+    setSelectedAlert(null);
+    setSelectedCasualtyId(null);
+    setBackupFocus(at);
+    setActiveTab("map");
+  };
+
+  const openSendBackup = (call) => {
+    fetchRescuers(); // assignments and positions as they are now
+    setSendBackupCall(call);
+  };
 
   const handleApproveRescuer = async (dbId) => {
     await apiFetch(`/api/rescuers/verify/${dbId}`, { method: "POST" });
@@ -195,8 +222,16 @@ export default function DashboardContent({
           onDispatchToTarget={handleDispatch}
           onRequestDispatch={setDispatchTarget}
           onResolve={handleResolve}
+          backupCalls={backupCalls}
+          backupFocus={backupFocus}
+          onBackupFocused={() => setBackupFocus(null)}
           statusSlot={renderMapStatus()}
           actionSlot={renderQuickOperations()}
+          backupSlot={
+            backupCalls.length > 0 && (
+              <BackupMapPanel calls={backupCalls} onShowOnMap={showBackupOnMap} onOpenTab={() => setActiveTab("backup")} />
+            )
+          }
         />
       </div>
     </main>
@@ -278,6 +313,7 @@ export default function DashboardContent({
             <thead className="bg-slate-50 border-b border-slate-200 text-slate-600 uppercase font-mono font-bold text-[10px]">
               <tr>
                 <th className="p-3.5 pl-4">Sent</th>
+                <th className="p-3.5">Type</th>
                 <th className="p-3.5">Priority</th>
                 <th className="p-3.5">Audience</th>
                 <th className="p-3.5">Message</th>
@@ -287,7 +323,7 @@ export default function DashboardContent({
             </thead>
             <tbody className="divide-y divide-slate-100">
               {broadcasts.length === 0 ? (
-                <tr><td colSpan="6" className="p-8 text-center text-slate-400 italic">No broadcasts sent yet. Use New Broadcast to send one.</td></tr>
+                <tr><td colSpan="7" className="p-8 text-center text-slate-400 italic">No broadcasts sent yet. Use New Broadcast to send one.</td></tr>
               ) : (
                 broadcasts.map((b) => {
                   const sentAt = parseServerTime(b.created_at);
@@ -297,6 +333,7 @@ export default function DashboardContent({
                       <td className="p-3.5 pl-4 font-mono text-slate-700 whitespace-nowrap">
                         {sentAt ? sentAt.toLocaleString("en-PH", { month: "short", day: "numeric", hour: "2-digit", minute: "2-digit", hour12: false }) : "--"}
                       </td>
+                      <td className="p-3.5 font-semibold text-slate-700 whitespace-nowrap">{hazardLabel(b.hazard)}</td>
                       <td className="p-3.5">
                         <span className={`px-2.5 py-0.5 rounded-full text-[10px] font-bold uppercase border ${PRIORITY_BADGE[b.priority] || PRIORITY_BADGE.info}`}>{b.priority}</span>
                       </td>
@@ -684,6 +721,18 @@ export default function DashboardContent({
     if (activeTab === "map") return renderMapTab();
     if (activeTab === "mesh") return <MeshNetworkPanel pods={pods} meshState={meshState} />;
     if (activeTab === "alerts") return renderAlertsTab();
+    if (activeTab === "backup") {
+      return (
+        <BackupCallsTab
+          calls={backupCalls}
+          now={now}
+          onShowOnMap={showBackupOnMap}
+          onSend={openSendBackup}
+          onClose={setCloseBackupCall}
+          onOpenMap={() => setActiveTab("map")}
+        />
+      );
+    }
     if (activeTab === "broadcasts") return renderBroadcastsTab();
     if (activeTab === "units") return renderUnitsTab();
     if (activeTab === "reports") return renderReportsTab();
@@ -726,7 +775,7 @@ export default function DashboardContent({
 
           <div>
             <h1 className="text-base font-extrabold text-slate-900 tracking-tight flex items-center gap-2">
-              {ActiveTabIcon ? <ActiveTabIcon size={18} className="text-red-600" /> : null}
+              {ActiveTabIcon ? <ActiveTabIcon size={18} className={activeTabMeta.badgeTone === "amber" ? "text-amber-600" : "text-red-600"} /> : null}
               <span>{currentTitle}</span>
             </h1>
             <p className="text-[11px] text-slate-500 font-medium">Barangay Tumaga Operations Portal · Zamboanga City</p>
@@ -768,6 +817,32 @@ export default function DashboardContent({
           rescuers={rescuers}
           onDispatch={handleDispatch}
           onClose={() => setDispatchTarget(null)}
+        />
+      )}
+      {sendBackupCall && (
+        <SendRescuerModal
+          call={backupCalls.find((c) => c.id === sendBackupCall.id) || null}
+          calls={backupCalls}
+          rescuers={rescuers}
+          onRefresh={async () => {
+            const [freshRescuers, freshCalls] = await Promise.all([fetchRescuers(), fetchBackupCalls()]);
+            return freshRescuers && freshCalls ? { rescuers: freshRescuers, calls: freshCalls } : null;
+          }}
+          onSend={async (rescuer) => {
+            await handleSendBackup(sendBackupCall.id, rescuer.dbId);
+            setSendBackupCall(null);
+          }}
+          onClose={() => setSendBackupCall(null)}
+        />
+      )}
+      {closeBackupCall && (
+        <CloseBackupCallModal
+          call={closeBackupCall}
+          onCancel={() => setCloseBackupCall(null)}
+          onConfirm={async () => {
+            await handleCloseBackup(closeBackupCall.id);
+            setCloseBackupCall(null);
+          }}
         />
       )}
       {showCallRescuerModal && (

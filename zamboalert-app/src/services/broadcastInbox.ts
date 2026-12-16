@@ -7,6 +7,8 @@ export type Broadcast = {
   message: string;
   priority: BroadcastPriority;
   audience: 'all' | 'rescuer' | 'citizen';
+  /** Disaster type of a warning ('earthquake', 'flood', ...); null = general message. */
+  hazard?: string | null;
   /** SQLite UTC timestamp: "YYYY-MM-DD HH:MM:SS". */
   created_at: string;
 };

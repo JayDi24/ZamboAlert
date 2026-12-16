@@ -14,6 +14,9 @@ ios/
 .env.local
 .env.*.local
 
+# Firebase (push notifications); each build machine has its own copy
+google-services.json
+
 # Logs
 npm-debug.log*
 yarn-debug.log*

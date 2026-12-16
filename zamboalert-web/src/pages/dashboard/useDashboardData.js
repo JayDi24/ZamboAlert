@@ -1,9 +1,10 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import {
   AlertTriangle,
   BarChart2,
   ClipboardList,
   Compass,
+  LifeBuoy,
   Megaphone,
   Network,
   Settings,
@@ -14,6 +15,10 @@ import { useNavigate } from "react-router-dom";
 import { CITIZEN_APP_GATEWAY_ID, INITIAL_ALERTS, INITIAL_RESCUERS, useNow } from "./dashboardData";
 import { SESSION_USER_EVENT, apiFetch, fetchCitizenSos, fetchTelemetry } from "./dashboardApi";
 import { initialMeshState, updateMeshLog } from "./meshRelay";
+import { backupErrorText, callsAfterAction, callsAfterPoll, openCalls } from "./backupCalls";
+
+// A backend without backup calls answers 404: ask it again only this often.
+const BACKUP_MISSING_RETRY_MS = 30000;
 
 const formatLat = (value) =>
   typeof value === "number" && Number.isFinite(value) ? `${value.toFixed(4)}° N` : null;
@@ -107,6 +112,10 @@ export function useDashboardData() {
   const [incidents, setIncidents] = useState([]);
   const [isFetchingIncidents, setIsFetchingIncidents] = useState(false);
   const [pods, setPods] = useState([]);
+  const [backupCalls, setBackupCalls] = useState([]); // open calls, newest first
+  // sent/applied number the polls: one answered after a newer one, or sent
+  // before an action (send, close) was answered, is out of date and dropped.
+  const backupPollRef = useRef({ sent: 0, applied: 0, retryAt: 0 });
   // Mesh packet log lives here (not in the panel) so it survives tab switches.
   const [meshState, setMeshState] = useState(initialMeshState);
 
@@ -189,6 +198,7 @@ export function useDashboardData() {
     }
   };
 
+  // Resolves to the list as the server has it now, or null when it could not be read.
   const fetchRescuers = async () => {
     setIsFetchingRescuers(true);
     try {
@@ -238,9 +248,12 @@ export function useDashboardData() {
             return merged;
           });
         });
+        return mapped;
       }
+      return null;
     } catch (error) {
       console.error(error);
+      return null;
     } finally {
       setIsFetchingRescuers(false);
     }
@@ -345,6 +358,56 @@ export function useDashboardData() {
     }
   };
 
+  // Quiet on failure: it runs every 3 s, and the last list stays on screen.
+  // Resolves to the open calls as the server has them now, or null.
+  const fetchBackupCalls = async () => {
+    const poll = backupPollRef.current;
+    if (Date.now() < poll.retryAt) return null;
+    poll.sent += 1;
+    const number = poll.sent;
+    let result = null;
+    try {
+      const response = await apiFetch("/api/backup-calls");
+      result = { status: response.status, body: response.ok ? await response.json() : null };
+    } catch {
+      // Unreachable, or not JSON: keep the last list.
+    }
+    const calls = result?.status === 200 && Array.isArray(result.body?.calls) ? openCalls(result.body.calls) : null;
+    if (number <= poll.applied) return calls;
+    poll.applied = number;
+    if (result?.status === 404) poll.retryAt = Date.now() + BACKUP_MISSING_RETRY_MS;
+    setBackupCalls((previous) => callsAfterPoll(previous, result));
+    return calls;
+  };
+
+  /** POST /api/backup-calls/:id/<action>; throws an Error with the reason when it was not done. */
+  const postBackupAction = async (callId, action, body, failure) => {
+    let response;
+    try {
+      response = await apiFetch(`/api/backup-calls/${encodeURIComponent(callId)}/${action}`, {
+        method: "POST",
+        ...(body ? { body: JSON.stringify(body) } : {}),
+      });
+    } catch {
+      throw new Error(`Cannot reach the server. ${failure}.`);
+    }
+    const data = await response.json().catch(() => ({}));
+    const poll = backupPollRef.current;
+    poll.applied = poll.sent;
+    fetchBackupCalls();
+    if (!response.ok) throw new Error(backupErrorText(response.status, data, failure));
+    setBackupCalls((previous) => callsAfterAction(previous, data.call));
+  };
+
+  const handleSendBackup = async (callId, rescuerDbId) => {
+    await postBackupAction(callId, "send", { rescuerId: rescuerDbId }, "The rescuer was not sent");
+    // An assigned rescuer was released: their SOS is back in the queue.
+    fetchLiveCitizenSos();
+    fetchRescuers();
+  };
+
+  const handleCloseBackup = (callId) => postBackupAction(callId, "close", null, "The call was not closed");
+
   useEffect(() => {
     fetchCasualtyLogs();
     fetchRescuerReports();
@@ -353,6 +416,7 @@ export function useDashboardData() {
     fetchIncidents();
     fetchPods();
     fetchLiveCitizenSos();
+    fetchBackupCalls();
 
     const interval = setInterval(() => {
       fetchCasualtyLogs();
@@ -375,6 +439,7 @@ export function useDashboardData() {
     const interval = setInterval(() => {
       fetchPods();
       fetchLiveCitizenSos();
+      fetchBackupCalls();
     }, 3000);
     return () => clearInterval(interval);
   }, []);
@@ -436,6 +501,7 @@ export function useDashboardData() {
           { id: "map", label: "Tactical Map", icon: Compass },
           { id: "mesh", label: "Mesh Network", icon: Network },
           { id: "alerts", label: "SOS Stream", icon: AlertTriangle, badge: unassignedAlerts.length },
+          { id: "backup", label: "Backup Calls", icon: LifeBuoy, badge: backupCalls.length, badgeTone: "amber" },
           { id: "victims", label: "Victims DB", icon: ClipboardList, count: victimUpdateCount + casualtyLogs.length },
         ],
       },
@@ -455,7 +521,7 @@ export function useDashboardData() {
         ],
       },
     ],
-    [broadcasts.length, casualtyLogs.length, pendingApprovals.length, unassignedAlerts.length, victimUpdateCount],
+    [backupCalls.length, broadcasts.length, casualtyLogs.length, pendingApprovals.length, unassignedAlerts.length, victimUpdateCount],
   );
 
   return {
@@ -472,6 +538,10 @@ export function useDashboardData() {
     incidents,
     setIncidents,
     pods,
+    backupCalls,
+    fetchBackupCalls,
+    handleSendBackup,
+    handleCloseBackup,
     meshState,
     selectedAlert,
     setSelectedAlert,

@@ -1,12 +1,14 @@
-// Bluetooth and Location: permission requests, "turn on" actions, and hooks
-// that keep their state current (for the first-run setup screens and the
-// warning banner). The SOS beacon, rescuer scan and GPS code keep their own
-// requests; this module only asks and reports.
+// Bluetooth, Location and notifications: permission requests, "turn on"
+// actions, and hooks that keep their state current (for the first-run setup
+// screens, the warning banner and Settings). The SOS beacon, rescuer scan and
+// GPS code keep their own requests; this module only asks and reports.
 import { useEffect, useMemo, useState } from 'react';
 import { AppState, Linking, PermissionsAndroid, Platform } from 'react-native';
 import type { Permission } from 'react-native';
 import * as Location from 'expo-location';
 import { getBleManager } from './bleManager';
+import { askNotificationPermission, checkNotificationPermission } from './notifications';
+import type { NotificationPermission } from './notificationRules';
 import {
   adapterFromBleState,
   bluetoothPermissionNames,
@@ -44,6 +46,27 @@ export function onPermissionsChanged(listener: () => void): () => void {
   };
 }
 
+// ── One prompt at a time ─────────────────────────────────────────────────────
+// Of two system prompts opened together one is lost. The notification prompt
+// opens by itself, so it waits while anything here asks, and while a citizen is
+// choosing an emergency.
+
+let holds = 0;
+
+/** Keeps the notification prompt away until the returned function is called. */
+export function holdPrompts(): () => void {
+  holds += 1;
+  let held = true;
+  return () => {
+    if (held) holds -= 1;
+    held = false;
+  };
+}
+
+export function promptsHeld(): boolean {
+  return holds > 0;
+}
+
 // ── Bluetooth ────────────────────────────────────────────────────────────────
 
 // Android has no "check" that tells a refusal-for-good apart from not asked
@@ -70,11 +93,14 @@ export async function requestBluetoothPermission(): Promise<RequestResult> {
   if (Platform.OS !== 'android') return 'granted';
   const names = androidBluetoothNames();
   let result: RequestResult = 'denied';
+  const release = holdPrompts();
   try {
     const answers = await PermissionsAndroid.requestMultiple(names);
     result = summarizeResults(answers as Record<string, string>, names);
   } catch {
     result = 'denied';
+  } finally {
+    release();
   }
   bluetoothBlocked = result === 'blocked';
   notifyChanged();
@@ -86,6 +112,7 @@ export async function requestBluetoothPermission(): Promise<RequestResult> {
  * Bluetooth" dialog); if that cannot open, the Bluetooth settings page.
  */
 export async function turnOnBluetooth(): Promise<void> {
+  const release = holdPrompts();
   try {
     if (Platform.OS === 'android') {
       try {
@@ -99,6 +126,7 @@ export async function turnOnBluetooth(): Promise<void> {
   } catch (error) {
     console.warn('[devicePermissions] could not open Bluetooth settings', error);
   } finally {
+    release();
     notifyChanged();
   }
 }
@@ -184,10 +212,13 @@ function locationPermissionFrom(answer: { status: string; canAskAgain?: boolean 
 /** Asks for foreground location (system dialog). */
 export async function requestLocationPermission(): Promise<RequestResult> {
   let result: RequestResult = 'denied';
+  const release = holdPrompts();
   try {
     result = locationPermissionFrom(await Location.requestForegroundPermissionsAsync());
   } catch {
     result = 'denied';
+  } finally {
+    release();
   }
   notifyChanged();
   return result;
@@ -198,6 +229,7 @@ export async function requestLocationPermission(): Promise<RequestResult> {
  * refused, the Location settings page.
  */
 export async function turnOnLocation(): Promise<void> {
+  const release = holdPrompts();
   try {
     if (Platform.OS === 'android') {
       try {
@@ -211,6 +243,7 @@ export async function turnOnLocation(): Promise<void> {
   } catch (error) {
     console.warn('[devicePermissions] could not open Location settings', error);
   } finally {
+    release();
     notifyChanged();
   }
 }
@@ -259,4 +292,72 @@ export function useLocationStatus(): LocationStatus {
   }, []);
 
   return useMemo(() => ({ permission, services }), [permission, services]);
+}
+
+// ── Notifications ────────────────────────────────────────────────────────────
+
+/** 'unknown' while it is read; 'unavailable' on web and in an older APK. */
+export type NotificationStatus = NotificationPermission | 'unknown' | 'unavailable';
+
+/** Asks to show notifications (system dialog on Android 13+). */
+export async function requestNotificationPermission(): Promise<NotificationStatus> {
+  let result: NotificationStatus = 'denied';
+  const release = holdPrompts();
+  try {
+    result = await askNotificationPermission();
+  } catch {
+    result = 'denied';
+  } finally {
+    release();
+  }
+  notifyChanged();
+  return result;
+}
+
+/**
+ * "Turn on" in Settings: the system prompt, or the phone settings when it was
+ * refused for good. Android only says so after asking, so a request it answers
+ * without a prompt (the app never left the screen) opens the settings too.
+ */
+export async function turnOnNotifications(): Promise<void> {
+  if ((await checkNotificationPermission()) === 'blocked') {
+    await openAppSettings();
+    return;
+  }
+  let prompted = false;
+  const appSub = AppState.addEventListener('change', (state) => {
+    if (state !== 'active') prompted = true;
+  });
+  const result = await requestNotificationPermission();
+  appSub.remove();
+  if (result === 'blocked' && !prompted) await openAppSettings();
+}
+
+/** Whether notifications are allowed, kept current while mounted. */
+export function useNotificationStatus(): NotificationStatus {
+  const [status, setStatus] = useState<NotificationStatus>('unknown');
+
+  useEffect(() => {
+    let alive = true;
+    let seq = 0;
+    const refresh = async () => {
+      const mine = ++seq;
+      const next = await checkNotificationPermission();
+      if (alive && mine === seq) setStatus(next);
+    };
+
+    void refresh();
+    const appSub = AppState.addEventListener('change', (state) => {
+      if (state === 'active') void refresh();
+    });
+    const stopListening = onPermissionsChanged(() => void refresh());
+
+    return () => {
+      alive = false;
+      appSub.remove();
+      stopListening();
+    };
+  }, []);
+
+  return status;
 }

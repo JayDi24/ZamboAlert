@@ -14,6 +14,9 @@
  *  - citizen_sos_photos (one optional photo per citizen SOS)
  *  - profile_photos   (one optional profile photo per citizen account)
  *  - broadcasts       (official broadcasts to rescuers, citizens, or both)
+ *  - push_tokens      (phones that receive notifications, per account)
+ *  - backup_calls     (a rescuer asking other rescuers to come and help)
+ *  - backup_responders (who answered or was sent to a backup call)
  *
  * In-memory structures (NOT persisted — reset on restart):
  *  - podTelemetry[]   (LoRa gateway hardware pods — 90s TTL)
@@ -346,6 +349,64 @@ function createTables() {
         created_at DATETIME DEFAULT CURRENT_TIMESTAMP
       )
     `);
+    // Disaster this broadcast warns about (BROADCAST_HAZARDS in index.js);
+    // NULL = general message.
+    db.run('ALTER TABLE broadcasts ADD COLUMN hazard TEXT', () => {});
+
+    // ── Phones that receive notifications ─────────────────────────────────────
+    // Expo push token of each signed-in phone. One phone belongs to one account
+    // (the last one that registered it); an account may have several phones.
+    db.run(`
+      CREATE TABLE IF NOT EXISTS push_tokens (
+        token TEXT PRIMARY KEY,
+        user_id TEXT NOT NULL,
+        platform TEXT,
+        created_at TEXT,
+        updated_at TEXT
+      )
+    `);
+    db.run('CREATE INDEX IF NOT EXISTS idx_push_tokens_user ON push_tokens(user_id)');
+
+    // ── Backup calls (rescuer asks other rescuers to come) ────────────────────
+    // id is made by the phone, so a re-sent call is stored once. rescuer_id is
+    // rescuers.id. lat/lng/located_at are the caller's fix when the call was
+    // made. status is 'open' or 'closed'; closed_by is 'caller', 'expired',
+    // 'removed' (the rescuer lost their account or approval) or the official.
+    db.run(`
+      CREATE TABLE IF NOT EXISTS backup_calls (
+        id TEXT PRIMARY KEY,
+        rescuer_id INTEGER NOT NULL,
+        reason TEXT NOT NULL,
+        people_needed INTEGER NOT NULL,
+        note TEXT,
+        sos_id TEXT,
+        lat REAL,
+        lng REAL,
+        located_at TEXT,
+        status TEXT NOT NULL DEFAULT 'open',
+        created_at TEXT NOT NULL,
+        closed_at TEXT,
+        closed_by TEXT
+      )
+    `);
+    // At most one open call per rescuer.
+    db.run("CREATE UNIQUE INDEX IF NOT EXISTS idx_backup_calls_open ON backup_calls(rescuer_id) WHERE status='open'");
+    // state is 'coming' or 'arrived'; sent_by is the official who sent them
+    // (NULL = they answered themselves). Rows of a closed call are kept. "On at
+    // most one open call" is checked by the statements that write here (see
+    // BACKUP_FACTS_SQL in index.js), because it depends on the call's status.
+    db.run(`
+      CREATE TABLE IF NOT EXISTS backup_responders (
+        call_id TEXT NOT NULL,
+        rescuer_id INTEGER NOT NULL,
+        state TEXT NOT NULL DEFAULT 'coming',
+        sent_by TEXT,
+        joined_at TEXT NOT NULL,
+        arrived_at TEXT,
+        PRIMARY KEY (call_id, rescuer_id)
+      )
+    `);
+    db.run('CREATE INDEX IF NOT EXISTS idx_backup_responders_rescuer ON backup_responders(rescuer_id)');
 
     // Runs after every statement queued above (serialized), then waits for the
     // settings seed, so `ready` means the schema is complete.

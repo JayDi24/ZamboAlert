@@ -45,6 +45,10 @@ export default function DashboardPage() {
         broadcasts={dashboard.broadcasts}
         incidents={dashboard.incidents}
         pods={dashboard.pods}
+        backupCalls={dashboard.backupCalls}
+        fetchBackupCalls={dashboard.fetchBackupCalls}
+        handleSendBackup={dashboard.handleSendBackup}
+        handleCloseBackup={dashboard.handleCloseBackup}
         meshState={dashboard.meshState}
         selectedAlert={dashboard.selectedAlert}
         setSelectedAlert={dashboard.setSelectedAlert}

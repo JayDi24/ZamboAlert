@@ -20,6 +20,7 @@ import SosDetailsCard from '../../components/SosDetailsCard';
 import { helpStage, stageSummary } from '../../services/helpProgress';
 import DeviceWarningBanner from '../../components/DeviceWarningBanner';
 import { useAppState, SosPhotoStatus } from '../../context/AppStateContext';
+import { holdPrompts } from '../../services/devicePermissions';
 import { prepareSosPhoto } from '../../services/sosPhotoResize';
 import type { SosPhoto } from '../../services/sosPhotoUpload';
 import { gpsStatusLabel } from '../../services/phoneLocation';
@@ -79,6 +80,10 @@ export default function SOSScreen({ navigation }: any) {
   const [pendingDisaster, setPendingDisaster] = React.useState<Disaster | null>(null);
   const { scale } = useFontScale();
   const styles = React.useMemo(() => createStyles(scale), [scale]);
+
+  // No notification prompt over the emergency choice.
+  const choosing = pendingDisaster !== null;
+  React.useEffect(() => (choosing ? holdPrompts() : undefined), [choosing]);
 
   // Android: the window may not resize for the keyboard (edge-to-edge), so the
   // details text box and its buttons could stay hidden behind it. Add the

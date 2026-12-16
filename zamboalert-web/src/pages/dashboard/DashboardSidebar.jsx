@@ -73,6 +73,8 @@ export function DashboardSidebar({
                 const isActive = activeTab === tab.id;
                 const badgeCount = Number(tab.badge ?? 0);
                 const itemCount = Number(tab.count ?? 0);
+                const amber = tab.badgeTone === "amber"; // backup calls; the other badges are red
+                const badgeColor = amber ? "bg-amber-500 text-slate-950" : "bg-red-600 text-white";
 
                 return (
                   <button
@@ -96,7 +98,7 @@ export function DashboardSidebar({
                       />
 
                       {isSidebarCollapsed && badgeCount > 0 && (
-                        <span className="absolute -top-1.5 -right-2 min-w-4 h-4 px-1 rounded-full text-[9px] font-mono font-black bg-red-600 text-white flex items-center justify-center ring-2 ring-slate-950 animate-pulse">
+                        <span className={`absolute -top-1.5 -right-2 min-w-4 h-4 px-1 rounded-full text-[9px] font-mono font-black ${badgeColor} flex items-center justify-center ring-2 ring-slate-950 animate-pulse`}>
                           {badgeCount}
                         </span>
                       )}
@@ -109,7 +111,7 @@ export function DashboardSidebar({
                     {!isSidebarCollapsed && badgeCount > 0 && (
                       <span
                         className={`px-2 py-0.5 rounded-full text-[10px] font-mono font-black whitespace-nowrap ${
-                          isActive ? "bg-white text-red-700" : "bg-red-600 text-white animate-pulse"
+                          isActive ? `bg-white ${amber ? "text-amber-700" : "text-red-700"}` : `${badgeColor} animate-pulse`
                         }`}
                       >
                         {badgeCount}
@@ -126,7 +128,7 @@ export function DashboardSidebar({
                       <div className="absolute left-full ml-3 px-3 py-1.5 bg-slate-900 text-slate-100 text-xs font-semibold rounded-lg shadow-xl border border-slate-700/80 whitespace-nowrap opacity-0 pointer-events-none group-hover:opacity-100 transition-all duration-200 z-50 flex items-center gap-2">
                         <span>{tab.label}</span>
                         {badgeCount > 0 && (
-                          <span className="px-1.5 py-0.5 rounded-full text-[10px] font-mono bg-red-600 text-white font-bold">
+                          <span className={`px-1.5 py-0.5 rounded-full text-[10px] font-mono ${badgeColor} font-bold`}>
                             {badgeCount}
                           </span>
                         )}

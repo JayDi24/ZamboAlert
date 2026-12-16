@@ -8,6 +8,7 @@ import {
   Plus,
   RefreshCw,
   Signal,
+  LifeBuoy,
   Compass,
   Box,
   RadioTower,
@@ -46,6 +47,8 @@ import {
   popupLineNode,
 } from "./rescuerMarkers";
 import { pickedSosTargets } from "./rescuerTargets";
+import { backupTargets, picksWithoutBackup } from "./backupCalls";
+import { BACKUP_COLOR, BackupMarkerLayer } from "./backupMarkers";
 import { locatedPodVictims, mergePodVictimsWithAlerts, podVictimAccuracyGeoJSON } from "./podVictims";
 
 // Pod LoRa range rings: a static dashed boundary plus two staggered "ping"
@@ -711,8 +714,12 @@ export function TacticalMap({
   onDispatchToTarget,
   onRequestDispatch,
   onResolve,
+  backupCalls = [],
+  backupFocus = null,
+  onBackupFocused,
   statusSlot,
   actionSlot,
+  backupSlot,
 }) {
   // Everything on the map (markers, range rings, gateway distances) uses the
   // steadied positions so indoor GPS wobble doesn't make pods wander.
@@ -752,6 +759,8 @@ export function TacticalMap({
   const podMarkersRef = useRef([]);
   // Rescuer (and rescuer + pod) markers, kept across polls; see rescuerMarkers.js.
   const rescuerLayerRef = useRef(null);
+  const backupLayerRef = useRef(null); // backup call rings; see backupMarkers.js
+  const backupSlotRef = useRef(null);
   const gatewayMarkersRef = useRef(new Map()); // gatewayId -> { marker, popupContent }
   // Read by setup3DLayers, which runs once on style load, after the pods may
   // already have arrived.
@@ -1246,6 +1255,29 @@ export function TacticalMap({
     }
   }, [selected, selectedCasualtyId, alerts, casualties, is3D]);
 
+  // "Show on map" for a backup call: fly to the caller once, then let go, so
+  // the same call can be shown again after the map was panned.
+  useEffect(() => {
+    const map = mapRef.current;
+    if (!map || !backupFocus) return;
+    // On a narrow map the stacked bars and the backup panel cover the middle:
+    // aim for the free part between the panel and the bottom bar instead.
+    const area = map.getContainer().getBoundingClientRect();
+    const panelBottom = backupSlotRef.current?.getBoundingClientRect().bottom ?? 0;
+    const freeMiddle = (panelBottom + area.bottom - 90) / 2;
+    const offsetY = area.width < 900 && panelBottom ? freeMiddle - (area.top + area.bottom) / 2 : 0;
+    map.flyTo({
+      center: [backupFocus.lng, backupFocus.lat],
+      zoom: 16.5,
+      pitch: is3D ? 60 : 0,
+      speed: 1.2,
+      curve: 1.42,
+      offset: [0, offsetY],
+      essential: true,
+    });
+    onBackupFocused?.();
+  }, [backupFocus]);
+
   const selectedSos = alerts.find((a) => a.id === selected && a.status !== "resolved");
   const sosPopupNode = useSelectionPopup(
     mapRef,
@@ -1507,7 +1539,12 @@ export function TacticalMap({
   // one combined marker (the pod effect below skips that pod). Markers persist
   // per rescuer and glide between fixes, so they are synced, not rebuilt.
   // SOS each rescuer picked on the phone (no dispatch): route line and popup line.
-  const pickedSos = useMemo(() => pickedSosTargets(rescuers, alerts), [rescuers, alerts]);
+  // A rescuer on the way to a backup call is going there instead.
+  const backupRoutes = useMemo(() => backupTargets(backupCalls, rescuers), [backupCalls, rescuers]);
+  const pickedSos = useMemo(
+    () => picksWithoutBackup(pickedSosTargets(rescuers, alerts), backupRoutes),
+    [rescuers, alerts, backupRoutes]
+  );
   const rescuerUnits = useMemo(() => buildRescuerUnits(rescuers, pods, pickedSos), [rescuers, pods, pickedSos]);
 
   useEffect(() => {
@@ -1524,6 +1561,23 @@ export function TacticalMap({
     }
     layer.sync(rescuerUnits);
   }, [rescuerUnits]);
+
+  // Backup call rings. Runs after the rescuer markers above, so a caller's
+  // ring can attach to their marker.
+  useEffect(() => {
+    const map = mapRef.current;
+    if (!map) return;
+    let layer = backupLayerRef.current;
+    if (layer && layer.map !== map) {
+      layer.destroy();
+      layer = null;
+    }
+    if (!layer) {
+      layer = new BackupMarkerLayer(map);
+      backupLayerRef.current = layer;
+    }
+    layer.sync(backupCalls, rescuerUnits, rescuerLayerRef.current);
+  }, [backupCalls, rescuerUnits]);
 
   // Dispatch route lines, from the rescuer's marker to its SOS or victim.
   useEffect(() => {
@@ -1560,13 +1614,20 @@ export function TacticalMap({
     pickedSos.forEach((target, key) => {
       routes.push({ key, lat: target.lat, lng: target.lng, color: "#dc2626" });
     });
+    // Responders on their way to a backup call, to the caller.
+    backupRoutes.forEach((target, key) => {
+      if (target.lat === null) return;
+      routes.push({ key, lat: target.lat, lng: target.lng, color: BACKUP_COLOR });
+    });
     rescuerLayerRef.current?.setRoutes(routes);
-  }, [rescuers, alerts, casualties, rescuerUnits, pickedSos]);
+  }, [rescuers, alerts, casualties, rescuerUnits, pickedSos, backupRoutes]);
 
   useEffect(
     () => () => {
       rescuerLayerRef.current?.destroy();
       rescuerLayerRef.current = null;
+      backupLayerRef.current?.destroy();
+      backupLayerRef.current = null;
     },
     []
   );
@@ -1840,8 +1901,9 @@ export function TacticalMap({
     <div className="@container isolate relative w-full h-full overflow-hidden select-none bg-slate-100">
       <div ref={mapContainerRef} className="w-full h-full" />
 
-      {/* Top bar: view toggles, live status and place search. Stacks on a narrow map. */}
-      <div className="pointer-events-none absolute top-3 inset-x-3 z-[1010] flex flex-col items-start gap-2 @min-[900px]:flex-row @min-[900px]:justify-between">
+      {/* Top bar: view toggles, live status and place search. Stacks on a narrow map.
+          It ends above the zoom buttons, so the backup panel scrolls instead of covering them. */}
+      <div className="pointer-events-none absolute top-3 bottom-[200px] inset-x-3 z-[1010] flex flex-col items-start gap-2 @min-[900px]:flex-row @min-[900px]:justify-between">
         <div className="pointer-events-auto order-3 flex flex-col items-start gap-2 @min-[900px]:order-1">
           <div className="flex bg-white/95 backdrop-blur-md p-1 rounded-xl shadow-md border border-slate-200/80 gap-1">
             <button
@@ -1941,9 +2003,23 @@ export function TacticalMap({
           )}
         </div>
 
-        <div className="pointer-events-auto order-1 w-full @min-[900px]:order-3 @min-[900px]:w-72 @min-[900px]:shrink-0">
+        {/* z-10: its result list opens over the items below it. */}
+        <div className="pointer-events-auto relative z-10 order-1 w-full @min-[900px]:order-3 @min-[900px]:w-72 @min-[900px]:shrink-0">
           <MapPlaceSearch mapRef={mapRef} token={mapboxToken} is3D={is3D} />
         </div>
+
+        {/* Open backup calls: last in the stack on a narrow map (hidden while the
+            legend is open there, which needs the same space), under the search on a wide one. */}
+        {backupSlot && (
+          <div
+            ref={backupSlotRef}
+            className={`order-4 min-h-0 w-full max-w-sm flex-col @min-[900px]:flex @min-[900px]:absolute @min-[900px]:right-0 @min-[900px]:top-[42px] @min-[900px]:w-72 @min-[900px]:max-h-[calc(100%-42px)] ${
+              isLegendOpen ? "hidden" : "flex"
+            }`}
+          >
+            {backupSlot}
+          </div>
+        )}
       </div>
 
       {sosPopupNode &&
@@ -2014,6 +2090,12 @@ export function TacticalMap({
                   POD
                 </span>
                 <span>LoRa Rescuer Pod</span>
+              </div>
+              <div className="flex items-center gap-2">
+                <span className="w-4 h-4 rounded-full bg-amber-500 text-slate-900 flex items-center justify-center">
+                  <LifeBuoy size={11} />
+                </span>
+                <span>Backup Call</span>
               </div>
               <div className="flex items-center gap-2">
                 <span className="relative w-4 h-4 rounded-lg bg-emerald-600 text-white flex items-center justify-center text-[8px] font-bold">

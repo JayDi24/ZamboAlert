@@ -2,8 +2,8 @@
 //
 // Account settings shared by the citizen Settings tab and the rescuer Settings
 // modal: profile photo, name and mobile number (saved to the backend, so the
-// other side sees and calls the right person), text size, password change,
-// and when this phone's sign-in runs out. The session token and IP address
+// other side sees and calls the right person), text size, notifications,
+// password change, and when this phone's sign-in runs out. The session token and IP address
 // are deliberately not shown. The caller draws the header above it.
 import React, { useEffect, useMemo, useState } from 'react';
 import {
@@ -29,6 +29,7 @@ import { InputField, ErrorBox } from '../auth/components/AuthComponents';
 import { useAuth, checkPasswordPolicy, MIN_PASSWORD_SCORE } from '../../context/AuthContext';
 import { createProfileApi, preparePhoto, type ProfileApi, type ProfileRole } from '../../services/profileApi';
 import { isOfflineToken } from '../../services/profilePaths';
+import { turnOnNotifications, useNotificationStatus } from '../../services/devicePermissions';
 import PhotoOptionsModal, { type PhotoOption } from './PhotoOptionsModal';
 import {
   NAME_MAX,
@@ -143,6 +144,8 @@ export default function SettingsContent({
       <PersonalSection api={api} token={session.token} role={role} />
 
       <DisplaySection />
+
+      <NotificationsCard />
 
       <SecuritySection loginTime={session.loginTime} expiresAt={session.expiresAt} />
 
@@ -516,6 +519,50 @@ function DisplaySection() {
         </Text>
       </Card>
     </View>
+  );
+}
+
+// ── Notifications ──────────────────────────────────────────────────────────
+// Whether the phone lets this app show notifications. Hidden where there are
+// none (web, or an APK built before they were added).
+function NotificationsCard() {
+  const styles = useStyles();
+  const status = useNotificationStatus();
+  const [asking, setAsking] = useState(false);
+  if (status === 'unknown' || status === 'unavailable') return null;
+  const on = status === 'granted';
+
+  async function turnOn() {
+    setAsking(true);
+    try {
+      await turnOnNotifications();
+    } finally {
+      setAsking(false);
+    }
+  }
+
+  return (
+    <Card style={styles.listCard}>
+      <View style={styles.row}>
+        <Ionicons name="notifications-outline" size={19} color={colors.textSecondary} style={styles.rowIcon} />
+        <View style={{ flex: 1 }}>
+          <Text style={styles.rowValue}>Notifications</Text>
+          <Text style={styles.meta}>{on ? 'On' : 'You will not get disaster or rescue alerts.'}</Text>
+        </View>
+        {on ? null : (
+          <Pressable
+            onPress={turnOn}
+            disabled={asking}
+            hitSlop={10}
+            accessibilityRole="button"
+            accessibilityLabel="Turn on notifications"
+            style={styles.linkBtn}
+          >
+            <Text style={styles.linkLabel}>Turn on</Text>
+          </Pressable>
+        )}
+      </View>
+    </Card>
   );
 }
 

@@ -40,6 +40,13 @@
         }
       ],
       "expo-location",
+      [
+        "expo-notifications",
+        {
+          "icon": "./src/assets/notification-icon.png",
+          "color": "#b91c1c"
+        }
+      ],
       "expo-status-bar",
       "expo-build-properties",
       "expo-secure-store",
