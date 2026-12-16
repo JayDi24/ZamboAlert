@@ -140,30 +140,37 @@ export default function SosDetailsCard({ disasterType, details, onSend }: SosDet
               accessibilityState={{ checked: selected }}
               accessibilityLabel={chip.label}
             >
-              {selected ? <Ionicons name="checkmark" size={16} color={colors.primary} /> : null}
+              <Ionicons
+                name={selected ? 'checkbox' : 'square-outline'}
+                size={20}
+                color={selected ? colors.primary : colors.textSecondary}
+              />
               <Text style={[styles.chipText, selected && styles.chipTextSelected]}>{chip.label}</Text>
             </Pressable>
           );
         })}
       </View>
 
-      <Text style={styles.inputLabel}>Describe what you need (optional)</Text>
       <TextInput
         value={text}
         onChangeText={setText}
         maxLength={SOS_DESCRIPTION_MAX}
         multiline
+        placeholder="Describe what you need (optional)"
+        placeholderTextColor={colors.textSecondary}
         style={styles.input}
         accessibilityLabel="Describe what you need (optional)"
         accessibilityHint={`Up to ${SOS_DESCRIPTION_MAX} letters`}
       />
-      <Text
-        style={styles.counter}
-        accessibilityLabel={`${text.length} of ${SOS_DESCRIPTION_MAX} letters used`}
-      >
-        {text.length}/{SOS_DESCRIPTION_MAX}
-      </Text>
-      <Text style={styles.meta}>Rescuers and barangay officials can read this.</Text>
+      <View style={styles.inputFooter}>
+        <Text style={[styles.meta, styles.inputNote]}>Rescuers and barangay officials can read this.</Text>
+        <Text
+          style={styles.meta}
+          accessibilityLabel={`${text.length} of ${SOS_DESCRIPTION_MAX} letters used`}
+        >
+          {text.length}/{SOS_DESCRIPTION_MAX}
+        </Text>
+      </View>
 
       <View style={styles.buttons}>
         <Pressable
@@ -198,7 +205,7 @@ export default function SosDetailsCard({ disasterType, details, onSend }: SosDet
 function createStyles(scale: number) {
   const type = scaleTypography(typography, scale);
   return StyleSheet.create({
-    card: { gap: 10 },
+    card: { gap: 14 },
     eyebrow: type.eyebrow,
     meta: { ...type.meta, lineHeight: scaleFont(18, scale) },
     title: {
@@ -206,22 +213,23 @@ function createStyles(scale: number) {
       fontSize: scaleFont(16, scale),
       color: colors.textPrimary,
     },
-    chips: { flexDirection: 'row', flexWrap: 'wrap', gap: 8 },
+    // Two equal columns; an odd last chip fills its row. One column with large text.
+    chips: { flexDirection: 'row', flexWrap: 'wrap', gap: 10 },
     chip: {
+      flexGrow: 1,
+      flexBasis: scale > 1.15 ? '100%' : '46%',
       flexDirection: 'row',
       alignItems: 'center',
-      gap: 6,
-      minHeight: 44,
-      paddingHorizontal: 14,
+      gap: 8,
+      minHeight: 52,
+      paddingHorizontal: 12,
       paddingVertical: 8,
-      borderRadius: 22,
-      borderWidth: 1,
+      borderRadius: 12,
+      borderWidth: 1.5,
       borderColor: colors.border,
-      backgroundColor: colors.inactiveBg,
-      maxWidth: '100%',
+      backgroundColor: colors.surface,
     },
     chipSelected: {
-      borderWidth: 2,
       borderColor: colors.primary,
       backgroundColor: colors.primaryLight,
     },
@@ -232,12 +240,6 @@ function createStyles(scale: number) {
       flexShrink: 1,
     },
     chipTextSelected: { fontFamily: 'Inter_700Bold', color: colors.primary },
-    inputLabel: {
-      fontFamily: 'Inter_600SemiBold',
-      fontSize: scaleFont(14, scale),
-      color: colors.textPrimary,
-      marginTop: 4,
-    },
     input: {
       ...type.body,
       minHeight: 88,
@@ -249,10 +251,10 @@ function createStyles(scale: number) {
       backgroundColor: colors.surface,
       textAlignVertical: 'top',
     },
-    counter: { ...type.meta, alignSelf: 'flex-end' },
-    buttons: { flexDirection: 'row', flexWrap: 'wrap', gap: 10, marginTop: 4 },
+    inputFooter: { flexDirection: 'row', alignItems: 'flex-start', gap: 12 },
+    inputNote: { flex: 1 },
+    buttons: { gap: 4 },
     primaryButton: {
-      flexGrow: 1,
       flexDirection: 'row',
       alignItems: 'center',
       justifyContent: 'center',
@@ -269,15 +271,9 @@ function createStyles(scale: number) {
       flexShrink: 1,
     },
     skipButton: {
-      flexGrow: 1,
       alignItems: 'center',
       justifyContent: 'center',
       minHeight: 48,
-      paddingHorizontal: 16,
-      borderRadius: 12,
-      borderWidth: 1,
-      borderColor: colors.border,
-      backgroundColor: colors.surface,
     },
     skipButtonText: {
       color: colors.textSecondary,

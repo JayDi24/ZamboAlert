@@ -16,9 +16,9 @@
 //   6    danger_rising     high      Danger getting worse
 //   7    other             normal    Other
 //
-// The citizen form shows chips per disaster (needChipsFor). Several chips share
-// a bit ("Children / elderly" and "Can't move" are both cant_move); the free
-// text carries the detail.
+// The citizen form shows chips per disaster (needChipsFor); the free text
+// carries the detail. food_water and other have no chip any more, but older
+// phones still send them, so their bits and labels stay.
 
 export type SosNeedId =
   | 'injured_bleeding'
@@ -150,17 +150,13 @@ const chip = (id: string, label: string, needId: SosNeedId): SosNeedChip =>
 export const COMMON_NEED_CHIPS: readonly SosNeedChip[] = [
   chip('bleeding_injured', 'Bleeding / injured', 'injured_bleeding'),
   chip('cant_move', "Can't move", 'cant_move'),
-  chip('children_elderly', 'Children / elderly', 'cant_move'),
   chip('medicine', 'Medicine', 'medicine'),
-  chip('food_water', 'Food / water', 'food_water'),
-  chip('other', 'Other', 'other'),
 ];
 
 /** Extra chips for each disaster. */
 export const DISASTER_NEED_CHIPS: Readonly<Record<SosNeedsDisaster, readonly SosNeedChip[]>> = {
   flood: [
     chip('rooftop_high_ground', 'Rooftop / high ground', 'evacuation'),
-    chip('boat', 'Boat', 'evacuation'),
     chip('water_rising_fast', 'Water rising fast', 'danger_rising'),
   ],
   earthquake: [

@@ -78,9 +78,9 @@ test('the description is one line of plain text, at most 140 characters', () => 
 
 test('chips per disaster: the common ones, then the disaster extras', () => {
   const ids = (chips) => chips.map((c) => c.id);
-  const common = ['bleeding_injured', 'cant_move', 'children_elderly', 'medicine', 'food_water', 'other'];
+  const common = ['bleeding_injured', 'cant_move', 'medicine'];
   assert.deepEqual(ids(COMMON_NEED_CHIPS), common);
-  assert.deepEqual(ids(needChipsFor('flood')), [...common, 'rooftop_high_ground', 'boat', 'water_rising_fast']);
+  assert.deepEqual(ids(needChipsFor('flood')), [...common, 'rooftop_high_ground', 'water_rising_fast']);
   assert.deepEqual(ids(needChipsFor('EARTHQUAKE')), [...common, 'trapped_under_debris', 'building_damaged', 'gas_smell_fire']);
   assert.deepEqual(ids(needChipsFor('landslide')), [...common, 'buried_trapped', 'road_blocked', 'more_slides_coming']);
   assert.deepEqual(ids(needChipsFor('tsunami')), common);
@@ -90,17 +90,13 @@ test('chips per disaster: the common ones, then the disaster extras', () => {
   assert.equal(new Set(ids(all)).size, all.length);
 });
 
-test('each chip sets its need bit; shared bits OR together', () => {
+test('each chip sets its need bit; bits OR together', () => {
   const bits = (type) => Object.fromEntries(needChipsFor(type).map((c) => [c.label, c.mask]));
   assert.deepEqual(bits('flood'), {
     'Bleeding / injured': 1,
     "Can't move": 4,
-    'Children / elderly': 4,
     Medicine: 8,
-    'Food / water': 32,
-    Other: 128,
     'Rooftop / high ground': 16,
-    Boat: 16,
     'Water rising fast': 64,
   });
   assert.equal(bits('earthquake')['Trapped under debris'], 2);
@@ -110,10 +106,10 @@ test('each chip sets its need bit; shared bits OR together', () => {
   assert.equal(bits('landslide')['Road blocked'], 16);
   assert.equal(bits('landslide')['More slides coming'], 64);
 
-  assert.equal(chipsToNeeds(['cant_move', 'children_elderly']), 4);
-  assert.equal(chipsToNeeds(['bleeding_injured', 'boat', 'water_rising_fast'], 'flood'), 1 | 16 | 64);
+  assert.equal(chipsToNeeds(['cant_move', 'cant_move']), 4);
+  assert.equal(chipsToNeeds(['bleeding_injured', 'rooftop_high_ground', 'water_rising_fast'], 'flood'), 1 | 16 | 64);
   // A chip of another disaster, or an unknown id, adds nothing.
-  assert.equal(chipsToNeeds(['boat', 'nope'], 'earthquake'), 0);
+  assert.equal(chipsToNeeds(['rooftop_high_ground', 'nope'], 'earthquake'), 0);
   assert.equal(chipsToNeeds([]), 0);
   assert.equal(needsLevel(chipsToNeeds(['trapped_under_debris'], 'earthquake')), 'critical');
 });

@@ -21,14 +21,14 @@ import {
 // ─── Card logic ─────────────────────────────────────────────────────────────
 
 test('a chip toggles on and off, keeping the order it was picked in', () => {
-  let s = toggleChip([], 'boat');
+  let s = toggleChip([], 'rooftop_high_ground');
   s = toggleChip(s, 'medicine');
-  assert.deepEqual(s, ['boat', 'medicine']);
-  assert.deepEqual(toggleChip(s, 'boat'), ['medicine']);
+  assert.deepEqual(s, ['rooftop_high_ground', 'medicine']);
+  assert.deepEqual(toggleChip(s, 'rooftop_high_ground'), ['medicine']);
 });
 
 test('changing disaster type keeps chips both show and drops the rest', () => {
-  const picked = ['boat', 'medicine', 'water_rising_fast', 'cant_move'];
+  const picked = ['rooftop_high_ground', 'medicine', 'water_rising_fast', 'cant_move'];
   assert.deepEqual(keepChipsFor(picked, 'earthquake'), ['medicine', 'cant_move']);
   assert.deepEqual(keepChipsFor(picked, 'FLOOD'), picked);
   assert.deepEqual(keepChipsFor(['medicine', 'medicine', 'nope'], null), ['medicine']);
@@ -36,14 +36,14 @@ test('changing disaster type keeps chips both show and drops the rest', () => {
 
 test('the summary lists chips in card order, then the description in quotes', () => {
   assert.equal(
-    detailsSummary(['boat', 'bleeding_injured'], ' Two kids with me ', 'flood'),
-    'Bleeding / injured, Boat · "Two kids with me"',
+    detailsSummary(['rooftop_high_ground', 'bleeding_injured'], ' Two kids with me ', 'flood'),
+    'Bleeding / injured, Rooftop / high ground · "Two kids with me"',
   );
   assert.equal(detailsSummary([], 'Leg stuck', 'flood'), '"Leg stuck"');
   assert.equal(detailsSummary(['medicine'], '', 'landslide'), 'Medicine');
   assert.equal(detailsSummary([], '  ', 'flood'), 'No details');
   // A chip the disaster does not show is not listed.
-  assert.equal(detailsSummary(['boat'], '', 'earthquake'), 'No details');
+  assert.equal(detailsSummary(['rooftop_high_ground'], '', 'earthquake'), 'No details');
 });
 
 test('an empty form can only be sent when it clears details sent before', () => {
@@ -52,7 +52,7 @@ test('an empty form can only be sent when it clears details sent before', () => 
   assert.equal(canSendDraft(empty, 'none'), false);
   assert.equal(canSendDraft(empty, 'sent'), true);
   assert.equal(canSendDraft(empty, 'pending'), true);
-  assert.equal(canSendDraft({ chipIds: ['boat'], description: '' }, 'none'), true);
+  assert.equal(canSendDraft({ chipIds: ['rooftop_high_ground'], description: '' }, 'none'), true);
   assert.equal(canSendDraft({ chipIds: [], description: 'help' }, 'none'), true);
 });
 
@@ -104,7 +104,7 @@ function queue(store, c = clock()) {
 
 const settle = () => new Promise((resolve) => setImmediate(resolve));
 
-const DRAFT = { chipIds: ['boat', 'medicine'], description: 'Two kids\nwith me', needs: 0b11000 };
+const DRAFT = { chipIds: ['rooftop_high_ground', 'medicine'], description: 'Two kids\nwith me', needs: 0b11000 };
 
 test('a new SOS starts with no details', async () => {
   const q = queue(phone());
@@ -192,7 +192,7 @@ test('details written offline are still there after the app restarts', async () 
   const second = queue(store);
   await second.begin(KEY, true);
   assert.equal(second.state().status, 'pending');
-  assert.deepEqual(second.state().chipIds, ['boat', 'medicine']);
+  assert.deepEqual(second.state().chipIds, ['rooftop_high_ground', 'medicine']);
   assert.equal(second.flushDue(), true);
   assert.equal(second.payload().version, 1);
 });
@@ -311,12 +311,12 @@ test('an edit made while restoring wins over what was kept', async () => {
 test('broken stored values are cleaned, not trusted', async () => {
   const store = phone();
   await store.save({
-    v: 1, sosKey: KEY, chipIds: ['boat', 5, ''], description: 'a\u0000b', needs: 999,
+    v: 1, sosKey: KEY, chipIds: ['rooftop_high_ground', 5, ''], description: 'a\u0000b', needs: 999,
     version: 2, editedAt: NOW, sent: 'yes',
   });
   const q = queue(store);
   await q.begin(KEY, true);
-  assert.deepEqual(q.state().chipIds, ['boat']);
+  assert.deepEqual(q.state().chipIds, ['rooftop_high_ground']);
   assert.equal(q.state().description, 'a b');
   assert.equal(q.state().needs, 0);
   assert.equal(q.state().status, 'pending');
