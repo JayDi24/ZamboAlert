@@ -11,6 +11,7 @@ import {
   callsAfterAction,
   callsAfterPoll,
   comingLabel,
+  isRescuerSos,
   openForLabel,
   picksWithoutBackup,
   positionOf,
@@ -85,6 +86,21 @@ test("labels", () => {
   assert.equal(callerName(call({ caller: { rescuerId: 9, name: " " } })), "Rescuer 9");
   assert.equal(comingLabel(call({ responders: [responder(2)] })), "1 of 2 coming");
   assert.equal(comingLabel(call({ responders: [responder(2, { state: "arrived" }), responder(3), responder(4)] })), "3 of 2 coming");
+});
+
+test("rescuer SOS: listed first, no people count, red popup", () => {
+  const sos = call({ id: "sos", kind: "sos", reason: "sos", peopleNeeded: null, note: "", createdAt: "2026-12-16T06:00:00Z" });
+  const next = callsAfterPoll([], { status: 200, body: { calls: [call({ id: "new" }), sos] } });
+  assert.deepEqual(next.map((c) => c.id), ["sos", "new"]);
+  assert.equal(isRescuerSos(sos), true);
+  assert.equal(isRescuerSos(call()), false);
+  assert.equal(reasonLabel("sos"), "Rescuer SOS: trapped or hurt");
+  assert.equal(comingLabel(sos), "Nobody coming yet");
+  assert.equal(comingLabel({ ...sos, responders: [responder(2), responder(3)] }), "2 coming");
+  const lines = backupPopupLines(sos);
+  assert.deepEqual(lines.map((l) => l.text), ["Rescuer SOS: Juan Cruz", "Rescuer SOS: trapped or hurt", "Nobody coming yet"]);
+  assert.match(lines[0].style, /#b91c1c/);
+  assert.match(backupPopupLines(call())[0].style, /#166534/);
 });
 
 test("time open, from ISO and from SQLite's UTC text", () => {

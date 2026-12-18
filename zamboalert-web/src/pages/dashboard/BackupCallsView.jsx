@@ -7,6 +7,7 @@ import {
   LifeBuoy,
   Loader2,
   Navigation,
+  Siren,
   X,
 } from "lucide-react";
 import { RescuerBadge } from "./DashboardMap";
@@ -14,6 +15,7 @@ import {
   backupCandidates,
   callerName,
   comingLabel,
+  isRescuerSos,
   openForLabel,
   positionOf,
   reasonLabel,
@@ -23,22 +25,37 @@ import {
 
 const MAP_PANEL_ROWS = 3;
 
-/** Compact list of open calls over the Tactical Map. Nothing when there is none. */
+/**
+ * Compact list of open calls over the Tactical Map (rescuer SOS first, see
+ * openCalls). Nothing when there is none. With a rescuer SOS open the header
+ * turns red: a rescuer is trapped or hurt.
+ */
 export function BackupMapPanel({ calls, onShowOnMap, onOpenTab }) {
   if (!calls.length) return null;
   const more = calls.length - MAP_PANEL_ROWS;
+  const sosCount = calls.filter(isRescuerSos).length;
   return (
     <section
-      aria-label="Open backup calls"
-      className="pointer-events-auto min-h-0 flex flex-col bg-amber-50/95 backdrop-blur-md rounded-xl border border-amber-300 shadow-md overflow-hidden"
+      aria-label={sosCount ? "Rescuer SOS and backup calls" : "Open backup calls"}
+      className={`pointer-events-auto min-h-0 flex flex-col bg-green-50/95 backdrop-blur-md rounded-xl border shadow-md overflow-hidden ${
+        sosCount ? "border-red-500 border-2" : "border-green-300"
+      }`}
     >
-      <h2 className="shrink-0 px-3 py-1.5 bg-amber-500 text-slate-900 text-[11px] font-bold font-mono uppercase tracking-wider flex items-center gap-1.5">
-        <LifeBuoy size={13} />
-        Backup Calls
-      </h2>
-      <div className="min-h-0 overflow-y-auto custom-scrollbar divide-y divide-amber-200">
+      {sosCount ? (
+        <h2 role="alert" className="shrink-0 px-3 py-1.5 bg-red-600 text-white text-[11px] font-bold font-mono uppercase tracking-wider flex items-center gap-1.5">
+          <Siren size={13} />
+          {sosCount === 1 ? "Rescuer SOS: trapped or hurt" : `${sosCount} rescuer SOS: trapped or hurt`}
+        </h2>
+      ) : (
+        <h2 className="shrink-0 px-3 py-1.5 bg-green-700 text-white text-[11px] font-bold font-mono uppercase tracking-wider flex items-center gap-1.5">
+          <LifeBuoy size={13} />
+          Backup Calls
+        </h2>
+      )}
+      <div className="min-h-0 overflow-y-auto custom-scrollbar divide-y divide-green-200">
         {calls.slice(0, MAP_PANEL_ROWS).map((call) => {
           const located = positionOf(call.caller) !== null;
+          const sos = isRescuerSos(call);
           return (
             <button
               key={call.id}
@@ -46,9 +63,13 @@ export function BackupMapPanel({ calls, onShowOnMap, onOpenTab }) {
               onClick={() => onShowOnMap(call)}
               disabled={!located}
               title={located ? "Show on map" : "The caller has no position yet"}
-              className="block w-full min-h-[48px] px-3 py-1.5 text-left text-slate-900 hover:bg-amber-100 disabled:hover:bg-transparent transition-colors cursor-pointer disabled:cursor-default"
+              className={`block w-full min-h-[48px] px-3 py-1.5 text-left text-slate-900 disabled:hover:bg-transparent transition-colors cursor-pointer disabled:cursor-default ${
+                sos ? "bg-red-50 hover:bg-red-100" : "hover:bg-green-100"
+              }`}
             >
-              <span className="block text-xs font-bold truncate">{callerName(call)}</span>
+              <span className={`block text-xs font-bold truncate ${sos ? "text-red-700" : ""}`}>
+                {sos ? `SOS · ${callerName(call)}` : callerName(call)}
+              </span>
               <span className="block text-[11px] text-slate-600 truncate">
                 {reasonLabel(call.reason)} · {comingLabel(call)}
                 {located ? "" : " · no location"}
@@ -60,7 +81,7 @@ export function BackupMapPanel({ calls, onShowOnMap, onOpenTab }) {
           <button
             type="button"
             onClick={onOpenTab}
-            className="w-full min-h-[48px] @min-[900px]:min-h-[34px] px-3 text-xs font-bold text-amber-800 hover:bg-amber-100 transition-colors cursor-pointer flex items-center justify-between"
+            className="w-full min-h-[48px] @min-[900px]:min-h-[34px] px-3 text-xs font-bold text-green-800 hover:bg-green-100 transition-colors cursor-pointer flex items-center justify-between"
           >
             <span>+{more} more</span>
             <ChevronRight size={14} />
@@ -86,11 +107,21 @@ function ResponderBadge({ state }) {
 
 function BackupCallCard({ call, now, onShowOnMap, onSend, onClose }) {
   const located = positionOf(call.caller) !== null;
+  const sos = isRescuerSos(call);
   return (
-    <div className="bg-white border border-amber-300 rounded-2xl p-5 shadow-xs flex flex-col justify-between space-y-4 hover:shadow-md transition-shadow">
+    <div
+      className={`bg-white rounded-2xl p-5 shadow-xs flex flex-col justify-between space-y-4 hover:shadow-md transition-shadow ${
+        sos ? "border-2 border-red-500" : "border border-green-300"
+      }`}
+    >
       <div className="space-y-2">
         <div className="flex items-center justify-between gap-2">
-          <span className="text-[10px] font-mono font-bold tracking-wider px-2.5 py-0.5 rounded-full uppercase border bg-amber-50 text-amber-700 border-amber-200/80">
+          <span
+            className={`inline-flex items-center gap-1 text-[10px] font-mono font-bold tracking-wider px-2.5 py-0.5 rounded-full uppercase border ${
+              sos ? "bg-red-600 text-white border-red-600" : "bg-green-50 text-green-800 border-green-200/80"
+            }`}
+          >
+            {sos && <Siren size={11} />}
             {reasonLabel(call.reason)}
           </span>
           <span className="text-xs font-mono text-slate-500 whitespace-nowrap">
@@ -129,7 +160,9 @@ function BackupCallCard({ call, now, onShowOnMap, onSend, onClose }) {
         <button
           type="button"
           onClick={() => onSend(call)}
-          className="px-3 py-2 bg-amber-700 hover:bg-amber-800 text-white font-bold text-xs rounded-xl transition-colors cursor-pointer"
+          className={`px-3 py-2 text-white font-bold text-xs rounded-xl transition-colors cursor-pointer ${
+            sos ? "bg-red-600 hover:bg-red-700" : "bg-green-700 hover:bg-green-800"
+          }`}
         >
           Send rescuer
         </button>
@@ -138,7 +171,7 @@ function BackupCallCard({ call, now, onShowOnMap, onSend, onClose }) {
           onClick={() => onClose(call)}
           className="px-3 py-2 border border-slate-200 hover:bg-slate-50 text-slate-600 font-bold text-xs rounded-xl transition-colors cursor-pointer"
         >
-          Close call
+          {sos ? "Close SOS" : "Close call"}
         </button>
       </div>
     </div>
@@ -152,7 +185,7 @@ export function BackupCallsTab({ calls, now, onShowOnMap, onSend, onClose, onOpe
       <div className="flex items-center justify-between gap-3 mb-6">
         <div>
           <h2 className="text-base font-extrabold text-slate-900 tracking-tight">Backup Calls</h2>
-          <p className="text-xs text-slate-500 mt-0.5">Rescuers asking other rescuers to come and help</p>
+          <p className="text-xs text-slate-500 mt-0.5">Rescuers asking other rescuers to come and help. A rescuer SOS (trapped or hurt) comes first.</p>
         </div>
         <button onClick={onOpenMap} className="px-4 py-2 bg-slate-100 hover:bg-slate-200 text-slate-700 text-xs font-bold rounded-xl transition-all cursor-pointer flex items-center gap-2 whitespace-nowrap">
           <Compass size={14} />
@@ -163,7 +196,7 @@ export function BackupCallsTab({ calls, now, onShowOnMap, onSend, onClose, onOpe
       {calls.length === 0 ? (
         <div className="flex flex-col items-center justify-center py-20 text-center gap-3">
           <LifeBuoy size={40} className="text-slate-300" />
-          <span className="text-sm font-bold text-slate-800">No open backup calls.</span>
+          <span className="text-sm font-bold text-slate-800">No open backup calls or rescuer SOS.</span>
         </div>
       ) : (
         <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
@@ -222,12 +255,18 @@ export function SendRescuerModal({ call, calls, rescuers, onRefresh, onSend, onC
       <div className="bg-white border border-slate-200 rounded-2xl w-full max-w-md shadow-2xl overflow-hidden animate-in zoom-in-95 duration-200">
         <div className="flex items-center justify-between px-6 py-4 border-b border-slate-100 bg-slate-50/50">
           <div className="flex items-center gap-2.5">
-            <div className="w-8 h-8 rounded-xl bg-amber-50 flex items-center justify-center text-amber-700">
-              <LifeBuoy size={16} />
+            <div
+              className={`w-8 h-8 rounded-xl flex items-center justify-center ${
+                isRescuerSos(shown) ? "bg-red-50 text-red-700" : "bg-green-50 text-green-700"
+              }`}
+            >
+              {isRescuerSos(shown) ? <Siren size={16} /> : <LifeBuoy size={16} />}
             </div>
             <div>
               <h3 className="text-sm font-bold text-slate-900 uppercase tracking-wide font-mono">Send Rescuer</h3>
-              <p className="text-[11px] text-slate-500">Send a rescuer to this backup call</p>
+              <p className="text-[11px] text-slate-500">
+                {isRescuerSos(shown) ? "Send a rescuer to help this trapped or hurt rescuer" : "Send a rescuer to this backup call"}
+              </p>
             </div>
           </div>
           <button onClick={onClose} aria-label="Close" className="text-slate-400 hover:text-slate-700 p-1 rounded-lg transition-colors cursor-pointer">
@@ -236,11 +275,15 @@ export function SendRescuerModal({ call, calls, rescuers, onRefresh, onSend, onC
         </div>
 
         <div className="p-6 flex flex-col gap-4">
-          <div className="bg-amber-50/60 border border-amber-200 rounded-xl p-4 text-xs space-y-1.5">
+          <div
+            className={`rounded-xl p-4 text-xs space-y-1.5 border ${
+              isRescuerSos(shown) ? "bg-red-50/60 border-red-200" : "bg-green-50/60 border-green-200"
+            }`}
+          >
             <div className="text-sm font-bold text-slate-900 break-words">{callerName(shown)}</div>
             <div className="text-slate-600">{reasonLabel(shown.reason)} · {comingLabel(shown)}</div>
             {shown.note && (
-              <div className="text-slate-700 italic border-t border-amber-200/60 pt-2 mt-2 break-words">“{shown.note}”</div>
+              <div className="text-slate-700 italic border-t border-slate-200/60 pt-2 mt-2 break-words">“{shown.note}”</div>
             )}
           </div>
 
@@ -249,7 +292,7 @@ export function SendRescuerModal({ call, calls, rescuers, onRefresh, onSend, onC
           <div className="flex flex-col gap-2 max-h-64 overflow-y-auto custom-scrollbar pr-1">
             {candidates.length === 0 ? (
               <div className="text-xs text-slate-500 text-center py-6 italic">
-                {call ? "No other approved rescuer to send." : "This backup call is closed."}
+                {call ? "No other approved rescuer to send." : isRescuerSos(shown) ? "This rescuer SOS is closed." : "This backup call is closed."}
               </div>
             ) : (
               candidates.map(({ rescuer, distanceLabel, online, task }) => (
@@ -259,7 +302,7 @@ export function SendRescuerModal({ call, calls, rescuers, onRefresh, onSend, onC
                   onClick={() => setChosen(rescuer.dbId)}
                   aria-pressed={chosen === rescuer.dbId}
                   className={`flex items-center justify-between gap-3 p-3.5 rounded-xl border text-left transition-all cursor-pointer ${
-                    chosen === rescuer.dbId ? "border-amber-500 bg-amber-50/60 shadow-xs" : "border-slate-200/80 hover:border-slate-300 bg-white"
+                    chosen === rescuer.dbId ? "border-green-600 bg-green-50/60 shadow-xs" : "border-slate-200/80 hover:border-slate-300 bg-white"
                   }`}
                 >
                   <div className="min-w-0">
@@ -270,7 +313,7 @@ export function SendRescuerModal({ call, calls, rescuers, onRefresh, onSend, onC
                   <div className="flex items-center gap-3 shrink-0">
                     <RescuerBadge status={online ? rescuer.status : "offline"} />
                     {chosen === rescuer.dbId ? (
-                      <CheckCircle size={16} className="text-amber-700" />
+                      <CheckCircle size={16} className="text-green-700" />
                     ) : (
                       <div className="w-4 h-4 rounded-full border border-slate-300 bg-white" />
                     )}
@@ -286,7 +329,7 @@ export function SendRescuerModal({ call, calls, rescuers, onRefresh, onSend, onC
             type="button"
             onClick={handleSend}
             disabled={!picked || sending}
-            className="w-full flex items-center justify-center gap-2 py-3 bg-amber-700 hover:bg-amber-800 disabled:opacity-40 text-white text-xs font-bold uppercase tracking-wider rounded-xl transition-all shadow-sm cursor-pointer"
+            className="w-full flex items-center justify-center gap-2 py-3 bg-green-700 hover:bg-green-800 disabled:opacity-40 text-white text-xs font-bold uppercase tracking-wider rounded-xl transition-all shadow-sm cursor-pointer"
           >
             <Navigation size={14} />
             {sending ? "SENDING..." : "SEND RESCUER"}
@@ -313,13 +356,15 @@ export function SendRescuerModal({ call, calls, rescuers, onRefresh, onSend, onC
 export function CloseBackupCallModal({ call, onCancel, onConfirm }) {
   return (
     <ConfirmModal
-      title="Close Backup Call"
-      confirmLabel="Yes, Close Call"
+      title={isRescuerSos(call) ? "Close Rescuer SOS" : "Close Backup Call"}
+      confirmLabel={isRescuerSos(call) ? "Yes, Close SOS" : "Yes, Close Call"}
       busyLabel="Closing..."
       onCancel={onCancel}
       onConfirm={onConfirm}
     >
-      <p className="text-sm font-bold text-slate-900 break-words">Close {callerName(call)}'s backup call?</p>
+      <p className="text-sm font-bold text-slate-900 break-words">
+        {isRescuerSos(call) ? `Close ${callerName(call)}'s rescuer SOS? Only do this once they are safe.` : `Close ${callerName(call)}'s backup call?`}
+      </p>
       <p className="text-xs text-slate-600">
         {reasonLabel(call.reason)} · {comingLabel(call)}. The call ends for the caller and for every rescuer on the way.
       </p>
@@ -327,7 +372,7 @@ export function CloseBackupCallModal({ call, onCancel, onConfirm }) {
   );
 }
 
-// Same look and behaviour as ConfirmClearVictimsModal, in the backup colour.
+// Same look and behaviour as ConfirmClearVictimsModal, in the backup colour (green).
 function ConfirmModal({ title, confirmLabel, busyLabel, onCancel, onConfirm, children }) {
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState("");
@@ -400,7 +445,7 @@ function ConfirmModal({ title, confirmLabel, busyLabel, onCancel, onConfirm, chi
             type="button"
             onClick={handleConfirm}
             disabled={submitting}
-            className="flex items-center gap-1.5 px-3 py-1.5 bg-amber-700 hover:bg-amber-800 text-white text-[10px] font-bold uppercase tracking-wider rounded-lg transition-all shadow-xs cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed"
+            className="flex items-center gap-1.5 px-3 py-1.5 bg-green-700 hover:bg-green-800 text-white text-[10px] font-bold uppercase tracking-wider rounded-lg transition-all shadow-xs cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed"
           >
             {submitting && <Loader2 size={10} className="animate-spin" />}
             {submitting ? busyLabel : confirmLabel}

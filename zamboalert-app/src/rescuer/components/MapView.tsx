@@ -30,7 +30,13 @@ import { closeRangeGuide, isCloseRangeTarget } from '../services/closeRange';
 import { OFFLINE_ROUTE_CREDIT } from '../services/offlineRouter';
 import type { BackupButtonState, BackupPin } from '../services/backupRules';
 import { BACKUP_COLORS } from '../theme/backup';
-import { BackupButton } from './BackupButton';
+import { MapActionBar } from './MapActionBar';
+
+/** Space between the bottom card and the button row above it. */
+const ACTION_BAR_GAP = 10;
+/** Where the button row sits with no card, and its height (56 dp buttons). */
+const ACTION_BAR_BOTTOM = 12;
+const ACTION_BAR_HEIGHT = 56;
 
 
 function situationChipColors(situation: string | null | undefined) {
@@ -53,7 +59,9 @@ export function MapView({
   setIsNavigating,
   toast,
   backupState,
+  sosState,
   onOpenBackup,
+  onSos,
   backupPins = [],
   onSelectBackup,
   route = null,
@@ -91,7 +99,11 @@ export function MapView({
   toast: any;
   /** This rescuer's own backup call, on the BACKUP button. */
   backupState: BackupButtonState;
+  /** This rescuer's own SOS (trapped or hurt), on the SOS button. */
+  sosState: BackupButtonState;
   onOpenBackup: () => void;
+  /** SOS pressed: starts the countdown, or shows the SOS that is on. */
+  onSos: () => void;
   /** Other rescuers who called for backup (GPS map only). */
   backupPins?: BackupPin[];
   onSelectBackup?: (id: string) => void;
@@ -246,6 +258,12 @@ export function MapView({
       ? { distance: distanceM(rescuerGps, route.target), bearing: bearingDeg(rescuerGps, route.target) }
       : null;
   const bottomCardShown = isGps ? Boolean(selectedMapVictim || assignmentCard) : Boolean(selectedV);
+  // The BACKUP / SOS row sits just above the bottom card, measured as it lays out.
+  const [cardHeight, setCardHeight] = useState(0);
+  const onCardLayout = (e: any) => setCardHeight(e.nativeEvent.layout.height);
+  const actionBarBottom = bottomCardShown && cardHeight > 0
+    ? ACTION_BAR_BOTTOM + cardHeight + ACTION_BAR_GAP
+    : ACTION_BAR_BOTTOM;
   // The selected live SOS's place in the rescue queue (none for a safe one).
   const selectedQueue =
     selectedMapVictim && selectedMapVictim.isLive ? queueInfo[selectedMapVictim.id] ?? null : null;
@@ -488,13 +506,12 @@ export function MapView({
               );
             })}
 
-            <BackupButton state={backupState} onPress={onOpenBackup} />
-
             <View style={styles.mapCompassHud}>
               <Mono style={styles.mapCompassText}>N</Mono>
             </View>
 
-            <View style={styles.mapScaleHud}>
+            {/* Above the BACKUP / SOS row. */}
+            <View style={[styles.mapScaleHud, { bottom: actionBarBottom + ACTION_BAR_HEIGHT + 8 }]}>
               <View style={styles.mapScaleBar} />
               <Mono style={styles.mapScaleText}>20 m</Mono>
             </View>
@@ -521,12 +538,7 @@ export function MapView({
               onSelectBackup={onSelectBackup}
             />
 
-            {/* HUD over the map */}
-            <BackupButton state={backupState} onPress={onOpenBackup} />
-
-            <View style={styles.mapCompassHud}>
-              <Mono style={styles.mapCompassText}>N</Mono>
-            </View>
+            {/* HUD over the map (the compass is drawn by GpsMap: it turns with the map). */}
             {victimGpsList.length === 0 && backupPins.length === 0 && (
               <View
                 pointerEvents="none"
@@ -551,7 +563,7 @@ export function MapView({
         )}
 
         {(selectedMapVictim || assignmentCard) && (
-          <View style={[styles.navPanel, localStyles.navPanelOverlay]}>
+          <View style={[styles.navPanel, localStyles.navPanelOverlay]} onLayout={onCardLayout}>
             <View>
               <View style={localStyles.navTitleRow}>
                 <Text style={localStyles.navTargetName} numberOfLines={1}>
@@ -653,7 +665,7 @@ export function MapView({
         )}
 
         {!isGps && selectedV && (
-        <View style={[styles.navPanel, localStyles.navPanelOverlay]}>
+        <View style={[styles.navPanel, localStyles.navPanelOverlay]} onLayout={onCardLayout}>
           <View style={styles.navPanelHeader}>
             <View style={localStyles.shrink}>
               <View style={[styles.row, { flexWrap: 'wrap' }]}>
@@ -730,6 +742,14 @@ export function MapView({
           </View>
         </View>
         )}
+
+        <MapActionBar
+          backupState={backupState}
+          sosState={sosState}
+          bottom={actionBarBottom}
+          onBackup={onOpenBackup}
+          onSos={onSos}
+        />
       </View>
     </View>
   );
@@ -861,10 +881,11 @@ function createLocalStyles(scale: number) {
       flex: 1,
       height: undefined,
     },
+    // Top left: the bottom of the map holds the BACKUP / SOS row.
     legendOverlay: {
       position: 'absolute',
       left: 12,
-      bottom: 12,
+      top: 12,
       paddingHorizontal: 10,
       paddingVertical: 6,
       gap: 12,

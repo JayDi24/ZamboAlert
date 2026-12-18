@@ -34,10 +34,15 @@ export interface BackupResponder {
   lng: number | null;
 }
 
+/** backup: more hands needed. sos: the rescuer is trapped or hurt. */
+export type BackupKind = 'backup' | 'sos';
+
 export interface BackupCall {
   id: string;
-  /** people | medical | equipment | transport. */
+  kind: BackupKind;
+  /** people | medical | equipment | transport; 'sos' for a rescuer SOS. */
   reason: string;
+  /** 0 for a rescuer SOS: no head count, nobody is refused as "full". */
   peopleNeeded: number;
   note: string | null;
   sosId: string | null;
@@ -54,6 +59,8 @@ export interface BackupCall {
 /** Body of POST /api/backup-calls. */
 export interface BackupCallBody {
   id: string;
+  /** Sent only for a rescuer SOS; absent = backup. */
+  kind?: 'sos';
   reason: string;
   peopleNeeded: number;
   note?: string;
@@ -121,10 +128,12 @@ export function parseBackupCall(value: unknown): BackupCall | null {
   if (!id || !reason || (raw.status !== 'open' && raw.status !== 'closed')) return null;
   if (!raw.caller || typeof raw.caller !== 'object') return null;
   const caller = raw.caller as Record<string, unknown>;
+  const kind: BackupKind = raw.kind === 'sos' ? 'sos' : 'backup';
   return {
     id,
+    kind,
     reason,
-    peopleNeeded: Math.max(1, finiteOrNull(raw.peopleNeeded) ?? 1),
+    peopleNeeded: kind === 'sos' ? 0 : Math.max(1, finiteOrNull(raw.peopleNeeded) ?? 1),
     note: textOrNull(raw.note),
     sosId: textOrNull(raw.sosId),
     status: raw.status,

@@ -18,6 +18,7 @@ export const going = (rescuerId, extra = {}) => ({
 export function makeCall(id, { caller = {}, ...extra } = {}) {
   return {
     id,
+    kind: 'backup',
     reason: 'equipment',
     peopleNeeded: 2,
     note: null,

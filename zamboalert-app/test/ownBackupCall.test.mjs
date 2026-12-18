@@ -425,3 +425,55 @@ test('damaged storage is skipped; an unknown send counts as sent', () => {
   assert.equal(saved.own.maybeSent, true);
   assert.equal(saved.own.lat, null);
 });
+
+// ── Rescuer SOS ──────────────────────────────────────────────────────────────
+
+const mineSos = (id, extra = {}) => mine(id, { kind: 'sos', reason: 'sos', peopleNeeded: 0, ...extra });
+
+test('rescuer SOS: sent with kind sos, no reason to pick, and shown as an SOS', async () => {
+  const p = phone();
+  await p.start();
+  assert.equal(await p.own.createSos('sos-9'), true);
+  await settle();
+  assert.deepEqual(p.api.last().args[0], {
+    id: 'call-1', kind: 'sos', reason: 'sos', peopleNeeded: 0, sosId: 'sos-9', lat: 6.9, lng: 122.0, ageMs: 4_000,
+  });
+  assert.equal(p.own.view().own.kind, 'sos');
+  await p.api.last().answer(ok(mineSos('call-1')));
+  assert.equal(p.shows(), 'sent');
+  assert.equal(await p.own.createSos(null), false, 'a second SOS is not made');
+  assert.equal(await p.own.create(DRAFT), false, 'nor a backup call while the SOS is on');
+});
+
+test('rescuer SOS replaces the own backup call, and goes out before its close', async () => {
+  const p = await phoneWithCall();
+  await p.api.last().answer(ok(mine('call-1')));
+  await p.own.createSos(null);
+  await settle();
+  assert.deepEqual(p.api.kinds(), ['open call-1', 'open call-2'], 'the SOS is sent first');
+  await p.api.last().answer(ok(mineSos('call-2')));
+  assert.deepEqual(p.api.kinds(), ['open call-1', 'open call-2', 'close call-1'], 'then the backup call is closed');
+  await p.api.last().answer(ok(mine('call-1', { status: 'closed' })));
+  assert.equal(p.own.view().own.kind, 'sos');
+  assert.equal(p.own.view().closePending, false);
+});
+
+test('rescuer SOS survives a restart and keeps its kind', async () => {
+  const p = phone();
+  await p.start();
+  await p.own.createSos(null);
+  await settle();
+  await p.api.last().answer(OFFLINE);
+  await p.start();
+  assert.equal(p.own.view().own.kind, 'sos');
+  await p.flush();
+  assert.equal(p.api.last().args[0].kind, 'sos');
+});
+
+test('a saved call from before rescuer SOS is a backup call', () => {
+  const saved = parseSavedOwnBackup({
+    own: { id: 'call-1', reason: 'people', peopleNeeded: 1, note: '', sosId: null, createdAt: NOW, maybeSent: true, call: null },
+    cancelled: [],
+  });
+  assert.equal(saved.own.kind, 'backup');
+});

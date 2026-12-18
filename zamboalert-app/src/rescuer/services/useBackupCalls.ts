@@ -12,7 +12,7 @@ import {
   shownByPush,
 } from '../../services/notifications';
 import { isOfflineToken } from '../../services/profilePaths';
-import { createBackupApi } from './backupCalls';
+import { createBackupApi, type BackupCall } from './backupCalls';
 import { createBackupSession, EMPTY_BACKUP_STATE, type BackupState } from './backupSession';
 import type { BackupNotice } from './backupRules';
 import { storeKeyFor } from './logOutbox';
@@ -66,7 +66,8 @@ export function useBackupCalls(
         shownByPush,
         post: postNotification,
         dismiss: dismissNotification,
-        vibrate: () => Vibration.vibrate(500),
+        // A rescuer SOS: three long buzzes.
+        vibrate: (urgent) => Vibration.vibrate(urgent ? [0, 800, 300, 800, 300, 800] : 500),
         inFront: isInFront,
       },
       // A live fix only: the phone's cached position has no known age.
@@ -116,8 +117,12 @@ export function useBackupCalls(
     };
   }, [token, userId]);
 
-  // A call that comes in is shown instead of the one picked before.
-  const newest = state.calls[0];
+  // A call that comes in is shown instead of the one picked before. The list
+  // has rescuer SOS first, so the newest is looked for.
+  const newest = state.calls.reduce<BackupCall | undefined>(
+    (best, c) => (!best || (toMs(c.createdAt) ?? 0) > (toMs(best.createdAt) ?? 0) ? c : best),
+    undefined,
+  );
   const newestId = newest?.id ?? null;
   const newestAt = toMs(newest?.createdAt) ?? 0;
   useEffect(() => {
@@ -128,6 +133,9 @@ export function useBackupCalls(
 
   const call = useCallback((draft: BackupDraft) => {
     void sessionRef.current?.call(draft);
+  }, []);
+  const sos = useCallback((sosId: string | null) => {
+    void sessionRef.current?.sos(sosId);
   }, []);
   const cancelOwn = useCallback(() => sessionRef.current?.cancelOwn(), []);
   const join = useCallback(async (id: string) => (await sessionRef.current?.join(id)) ?? false, []);
@@ -142,5 +150,5 @@ export function useBackupCalls(
     setSelectedId(null);
   }, []);
 
-  return { state, selectedId, select: setSelectedId, call, cancelOwn, join, arrived, leave, notNow };
+  return { state, selectedId, select: setSelectedId, call, sos, cancelOwn, join, arrived, leave, notNow };
 }

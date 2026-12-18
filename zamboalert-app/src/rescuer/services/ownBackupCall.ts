@@ -14,8 +14,12 @@ import {
   type BackupApi,
   type BackupCall,
   type BackupCallBody,
+  type BackupKind,
   type BackupResult,
 } from './backupCalls';
+
+/** What a rescuer SOS is stored with: no reason to pick, no head count. */
+export const RESCUER_SOS_REASON = 'sos';
 
 /** A call that could not be sent for this long is dropped. */
 export const UNSENT_MAX_AGE_MS = 12 * 60 * 60 * 1000;
@@ -46,6 +50,8 @@ export interface BackupFix {
 /** The own call as kept on the phone. */
 interface OwnCall extends BackupDraft {
   id: string;
+  /** Saved before rescuer SOS existed: backup. */
+  kind: BackupKind;
   lat: number | null;
   lng: number | null;
   /** When the position was fixed (phone clock); null without a position. */
@@ -77,6 +83,7 @@ export interface SavedOwnBackup {
 /** What the screens show. */
 export interface OwnBackupView {
   own: {
+    kind: BackupKind;
     reason: string;
     note: string;
     peopleNeeded: number;
@@ -91,14 +98,16 @@ export interface OwnBackupView {
   closePending: boolean;
 }
 
-export type OwnBackupEvent =
+/** `about`: whether the call is a backup call or a rescuer SOS. */
+export type OwnBackupEvent = { about: BackupKind } & (
   | { kind: 'sent' }
   /** Closed by an official or after 12 h, not by this rescuer. */
   | { kind: 'closed' }
   /** Another open call of this rescuer was already on the server: shown instead of the new one. */
   | { kind: 'adopted' }
   | { kind: 'refused'; message: string }
-  | { kind: 'expired' };
+  | { kind: 'expired' }
+);
 
 export interface OwnBackupDeps {
   load: () => Promise<unknown>;
@@ -131,6 +140,7 @@ function parseOwn(value: unknown): OwnCall | null {
   const located = finite(raw.lat) && finite(raw.lng) && finite(raw.fixAt);
   return {
     id: raw.id,
+    kind: raw.kind === 'sos' ? 'sos' : 'backup',
     reason: raw.reason,
     peopleNeeded: raw.peopleNeeded,
     note: typeof raw.note === 'string' ? raw.note : '',
@@ -162,6 +172,7 @@ export function parseSavedOwnBackup(value: unknown): SavedOwnBackup {
 export function backupCallBody(own: OwnCall, now: number): BackupCallBody {
   return {
     id: own.id,
+    ...(own.kind === 'sos' ? { kind: 'sos' as const } : {}),
     reason: own.reason,
     peopleNeeded: own.peopleNeeded,
     ...(own.note ? { note: own.note } : {}),
@@ -233,6 +244,7 @@ export function createOwnBackupCall(deps: OwnBackupDeps) {
   function adopt(call: BackupCall): OwnCall {
     return {
       id: call.id,
+      kind: call.kind,
       reason: call.reason,
       peopleNeeded: call.peopleNeeded,
       note: call.note ?? '',
@@ -289,11 +301,11 @@ export function createOwnBackupCall(deps: OwnBackupDeps) {
       case 'ok':
         if (result.call.status !== 'open') {
           update({ own: null });
-          deps.onEvent({ kind: 'closed' });
+          deps.onEvent({ kind: 'closed', about: current.kind });
           return false;
         }
         update({ own: { ...current, call: result.call } });
-        if (!current.call) deps.onEvent({ kind: 'sent' });
+        if (!current.call) deps.onEvent({ kind: 'sent', about: current.kind });
         return false;
       case 'conflict':
         // Another rescuer's call has this id: the same call under a new one.
@@ -306,7 +318,7 @@ export function createOwnBackupCall(deps: OwnBackupDeps) {
           if (!isCancelled(open.id)) {
             // This one was refused; if an earlier try of it turns up late after all, it is closed.
             update({ own: adopt(open), cancelled: withCancelled(current.id, true) });
-            deps.onEvent({ kind: 'adopted' });
+            deps.onEvent({ kind: 'adopted', about: open.kind });
             return false;
           }
           // The call this rescuer ended is still open there: close it first.
@@ -338,7 +350,7 @@ export function createOwnBackupCall(deps: OwnBackupDeps) {
 
   function refuse(own: OwnCall, maybeSentBefore: boolean, message: string) {
     update({ own: null, cancelled: maybeSentBefore ? withCancelled(own.id, false) : state.cancelled });
-    deps.onEvent({ kind: 'refused', message });
+    deps.onEvent({ kind: 'refused', message, about: own.kind });
   }
 
   /** Closes what was ended, then sends what is unsent. */
@@ -348,7 +360,7 @@ export function createOwnBackupCall(deps: OwnBackupDeps) {
     const { own } = state;
     if (own && !own.call && now() - own.createdAt > UNSENT_MAX_AGE_MS) {
       drop();
-      deps.onEvent({ kind: 'expired' });
+      deps.onEvent({ kind: 'expired', about: own.kind });
     }
     if (state.cancelled.some((c) => now() - c.at > CANCELLED_KEEP_MS)) {
       update({ cancelled: state.cancelled.filter((c) => now() - c.at <= CANCELLED_KEEP_MS) });
@@ -357,7 +369,20 @@ export function createOwnBackupCall(deps: OwnBackupDeps) {
     if (!api) return;
 
     const closesTried = new Set<string>();
+    // The SOS was tried at the start of this round and needs no second try in it.
+    let sosDone = false;
     for (let step = 0; step < MAX_STEPS; step++) {
+      // An unsent SOS goes out before any close: the server closes the backup
+      // call it replaces by itself. The closes still follow in this round. Only
+      // first: if it was refused because an ended call is still open there,
+      // that close must go before the next try.
+      const urgent = state.own && !state.own.call && state.own.kind === 'sos';
+      if (step === 0 && urgent) {
+        const tryAgain = await send(api, closesTried);
+        if (stopped || blocked) return;
+        sosDone = !tryAgain;
+        continue;
+      }
       const waiting = state.cancelled.find((c) => !c.settled && !closesTried.has(c.id));
       if (waiting) {
         closesTried.add(waiting.id);
@@ -379,9 +404,33 @@ export function createOwnBackupCall(deps: OwnBackupDeps) {
         }
         continue;
       }
-      if (!state.own || state.own.call) return;
+      if (!state.own || state.own.call || sosDone) return;
       if (!(await send(api, closesTried))) return;
     }
+  }
+
+  /** Stores a new own call, then sends it. */
+  async function start(kind: BackupKind, draft: BackupDraft) {
+    const fix = deps.getFix();
+    problem = deps.api ? null : 'offline';
+    update({
+      own: {
+        id: newId(),
+        kind,
+        reason: draft.reason,
+        peopleNeeded: draft.peopleNeeded,
+        note: sanitizeDescription(draft.note),
+        sosId: normalizeTargetSosId(draft.sosId),
+        lat: fix ? fix.lat : null,
+        lng: fix ? fix.lng : null,
+        fixAt: fix ? fix.at : null,
+        createdAt: now(),
+        maybeSent: false,
+        call: null,
+      },
+    });
+    await saving;
+    void flush();
   }
 
   /** Sends what waits: one round at a time, and one more if asked during it. */
@@ -411,6 +460,7 @@ export function createOwnBackupCall(deps: OwnBackupDeps) {
       const { own } = state;
       return {
         own: own && {
+          kind: own.kind,
           reason: own.reason,
           note: own.note,
           peopleNeeded: own.peopleNeeded,
@@ -426,25 +476,20 @@ export function createOwnBackupCall(deps: OwnBackupDeps) {
     async create(draft: BackupDraft): Promise<boolean> {
       await ready;
       if (stopped || state.own) return false;
-      const fix = deps.getFix();
-      problem = deps.api ? null : 'offline';
-      update({
-        own: {
-          id: newId(),
-          reason: draft.reason,
-          peopleNeeded: draft.peopleNeeded,
-          note: sanitizeDescription(draft.note),
-          sosId: normalizeTargetSosId(draft.sosId),
-          lat: fix ? fix.lat : null,
-          lng: fix ? fix.lng : null,
-          fixAt: fix ? fix.at : null,
-          createdAt: now(),
-          maybeSent: false,
-          call: null,
-        },
-      });
-      await saving;
-      void flush();
+      await start('backup', draft);
+      return true;
+    },
+
+    /**
+     * Rescuer SOS: kept on the phone and sent like a call, ahead of anything
+     * waiting. An own backup call ends (the server closes it too). False when
+     * an SOS is on already.
+     */
+    async createSos(sosId: string | null): Promise<boolean> {
+      await ready;
+      if (stopped || state.own?.kind === 'sos') return false;
+      if (state.own) drop();
+      await start('sos', { reason: RESCUER_SOS_REASON, peopleNeeded: 0, note: '', sosId });
       return true;
     },
 
@@ -468,7 +513,7 @@ export function createOwnBackupCall(deps: OwnBackupDeps) {
       if (own?.call) {
         if (!current) {
           update({ own: null });
-          deps.onEvent({ kind: 'closed' });
+          deps.onEvent({ kind: 'closed', about: own.kind });
         } else {
           update({ own: current.id === own.id ? { ...own, call: current } : adopt(current) });
         }
@@ -478,7 +523,7 @@ export function createOwnBackupCall(deps: OwnBackupDeps) {
         if (current && current.id === own.id) {
           problem = null;
           update({ own: { ...own, call: current } });
-          deps.onEvent({ kind: 'sent' });
+          deps.onEvent({ kind: 'sent', about: own.kind });
         }
       } else if (current) {
         update({ own: adopt(current) });

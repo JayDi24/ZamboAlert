@@ -125,7 +125,7 @@ test('an old database gets the backup tables and indexes and keeps its rescuers'
   const cols = table => new Promise((resolve, reject) =>
     h.app.db.all(`PRAGMA table_info(${table})`, [], (err, rows) => (err ? reject(err) : resolve(rows.map(r => r.name)))));
   assert.deepEqual(await cols('backup_calls'), ['id', 'rescuer_id', 'reason', 'people_needed', 'note', 'sos_id', 'lat', 'lng',
-    'located_at', 'status', 'created_at', 'closed_at', 'closed_by']);
+    'located_at', 'status', 'created_at', 'closed_at', 'closed_by', 'kind']);
   assert.deepEqual(await cols('backup_responders'), ['call_id', 'rescuer_id', 'state', 'sent_by', 'joined_at', 'arrived_at']);
   for (const name of ['idx_backup_calls_open', 'idx_backup_responders_rescuer']) {
     assert.ok(await h.dbGet("SELECT 1 FROM sqlite_master WHERE type='index' AND name=?", [name]), name);
@@ -141,7 +141,7 @@ test('opening a call: the whole object, for the caller, another rescuer and an o
     lat: 6.9, lng: 122.07, ageMs: 60000 });
   assert.equal(r.status, 201, r.text);
   const { createdAt, caller: { locatedAt, ...caller }, ...call } = r.body.call;
-  assert.deepEqual(call, { id, reason: 'equipment', peopleNeeded: 2, note: 'Need rope and boat', sosId: 'SOS-1',
+  assert.deepEqual(call, { id, kind: 'backup', reason: 'equipment', peopleNeeded: 2, note: 'Need rope and boat', sosId: 'SOS-1',
     status: 'open', closedAt: null, responders: [], mine: true, myState: null });
   assert.deepEqual(caller, { rescuerId: A.rescuerId, name: 'Alma Santos', lat: 6.9, lng: 122.07, accuracy: null, online: false });
   assert.ok(Math.abs(Date.parse(createdAt) - sentAt) < 5000);
@@ -370,6 +370,77 @@ test('a call older than 12 h closes by itself and blocks nothing', async () => {
   const late = await open(A);
   await age(late, 13 * HOUR);
   refused(await send(late, C), 'closed');
+});
+
+// ── Rescuer SOS ───────────────────────────────────────────────────────────────
+const openRescuerSos = async (r, body = {}) => {
+  const res = await post(r, { id: newId(), kind: 'sos', ...body });
+  assert.equal(res.status, 201, res.text);
+  return res.body.call;
+};
+
+test('a rescuer SOS needs no reason or head count and is shown as kind sos', async () => {
+  const call = await openRescuerSos(A, { reason: 'people', peopleNeeded: 3, note: 'Leg stuck', lat: 6.9, lng: 122.07 });
+  assert.deepEqual([call.kind, call.reason, call.peopleNeeded, call.note], ['sos', 'sos', null, 'Leg stuck']);
+  assert.deepEqual([call.caller.lat, call.caller.lng], [6.9, 122.07]);
+  assert.equal((await callRow(call.id)).people_needed, 0);
+  for (const kind of ['SOS', 'urgent', 1]) {
+    assert.equal((await post(B, { id: newId(), kind, reason: 'people', peopleNeeded: 1 })).status, 400, String(kind));
+  }
+  assert.equal((await post(B, { id: newId(), kind: 'backup' })).status, 400, 'a backup call still needs a reason');
+  assert.equal((await post(B, { id: newId(), kind: null, reason: 'people', peopleNeeded: 1 })).status, 201);
+});
+
+test('a rescuer SOS is listed before newer backup calls, and is never full', async () => {
+  const sos = await openRescuerSos(A);
+  const backup = await open(B, { peopleNeeded: 1 });
+  assert.deepEqual((await list(D)).map(c => c.id), [sos.id, backup]);
+  await ok(act(C, sos.id, 'join'));
+  await ok(act(D, sos.id, 'join'));
+  assert.deepEqual(ids(await ok(act(D, sos.id, 'arrived'))), [C.rescuerId, D.rescuerId]);
+});
+
+test('a rescuer SOS replaces their open backup call; a backup call never replaces an SOS', async () => {
+  const backup = await open(A);
+  await ok(act(B, backup, 'join'));
+  const sos = await openRescuerSos(A);
+  const row = await callRow(backup);
+  assert.deepEqual([row.status, row.closed_by], ['closed', 'sos']);
+  assert.deepEqual((await list(C)).map(c => c.id), [sos.id]);
+  assert.equal(await openCallsOf(B), 0, 'the responder of the closed call is free');
+
+  const refusedBackup = await post(A, { id: newId(), reason: 'people', peopleNeeded: 1 });
+  refused(refusedBackup, 'already_open');
+  assert.equal(refusedBackup.body.call.id, sos.id);
+  const secondSos = await post(A, { id: newId(), kind: 'sos' });
+  refused(secondSos, 'already_open');
+  assert.equal(secondSos.body.call.id, sos.id);
+});
+
+test('re-sending an old SOS id does not close the backup call opened after it', async () => {
+  const sos = await openRescuerSos(A);
+  await ok(act('official', sos.id, 'close'));
+  const backup = await open(A);
+  const again = await ok(post(A, { id: sos.id, kind: 'sos' }));
+  assert.equal(again.status, 'closed');
+  assert.equal((await callRow(backup)).status, 'open');
+});
+
+test('a rescuer SOS does not close after 12 h; the caller or an official closes it', async () => {
+  const sos = await openRescuerSos(A);
+  await h.dbRun('UPDATE backup_calls SET created_at=? WHERE id=?', [new Date(Date.now() - 48 * 3600 * 1000).toISOString(), sos.id]);
+  assert.deepEqual((await list('official')).map(c => c.id), [sos.id]);
+  assert.equal((await ok(act(A, sos.id, 'close'))).status, 'closed');
+});
+
+test('a rescuer SOS pushes its own text to the other rescuers, without names or places', async () => {
+  const sos = await openRescuerSos(A, { note: 'secret note', lat: 6.9123, lng: 122.0712 });
+  const got = await pushes();
+  assert.deepEqual(got.map(m => m.to).sort(), [tok(B), tok(C), tok(D)].sort());
+  for (const { to, ...m } of got) {
+    assert.deepEqual(m, { title: 'Rescuer SOS', body: 'A rescuer is trapped or hurt and needs help now.', sound: 'default',
+      priority: 'high', channelId: 'backup', data: { type: 'backup', callId: sos.id } });
+  }
 });
 
 // ── Send ──────────────────────────────────────────────────────────────────────

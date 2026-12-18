@@ -243,6 +243,8 @@ export function createBackupSession(deps: BackupSessionDeps) {
     /** Sends the own call, or its end, if one of them waits. */
     retry: () => own.flush(),
     call: (draft: BackupDraft) => own.create(draft),
+    /** Rescuer SOS; `sosId` is the citizen SOS they were on, if any. */
+    sos: (sosId: string | null) => own.createSos(sosId),
     cancelOwn: () => own.cancel(),
     join: (id: string) => act(id, 'join'),
     arrived: (id: string) => act(id, 'arrived'),

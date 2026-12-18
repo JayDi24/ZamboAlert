@@ -111,3 +111,24 @@ test('nextConeAngle: crosses 359 -> 0 forward, not back round', () => {
   assert.equal(nextConeAngle(370, 340), 340);
   assert.equal(nextConeAngle(10, 340), -20);
 });
+
+test('facing-up map: turns on the first heading, then on 8 degrees or more, at most every 0.5 s', async () => {
+  const { facingTurnDecision } = await import('../src/rescuer/services/mapFollow.ts');
+  assert.equal(facingTurnDecision({ now: 0, heading: null, lastBearing: null, lastAt: 0 }), false);
+  assert.equal(facingTurnDecision({ now: 0, heading: 90, lastBearing: null, lastAt: 0 }), true);
+  assert.equal(facingTurnDecision({ now: 10_000, heading: 95, lastBearing: 90, lastAt: 0 }), false, 'under 8 degrees');
+  assert.equal(facingTurnDecision({ now: 300, heading: 120, lastBearing: 90, lastAt: 0 }), false, 'too soon');
+  assert.equal(facingTurnDecision({ now: 600, heading: 120, lastBearing: 90, lastAt: 0 }), true);
+  assert.equal(facingTurnDecision({ now: 600, heading: 2, lastBearing: 355, lastAt: 0 }), false, '7 degrees across north');
+  assert.equal(facingTurnDecision({ now: 600, heading: 5, lastBearing: 355, lastAt: 0 }), true, '10 degrees across north');
+});
+
+test('cone on the screen: the heading minus the map bearing', async () => {
+  const { coneScreenAngle } = await import('../src/rescuer/services/mapFollow.ts');
+  assert.equal(coneScreenAngle(null, 0), null);
+  assert.equal(coneScreenAngle(90, 0), 90);
+  assert.equal(coneScreenAngle(90, 90), 0, 'facing up: the cone points up');
+  assert.equal(coneScreenAngle(10, 350), 20);
+  assert.equal(coneScreenAngle(350, 10), 340);
+  assert.equal(coneScreenAngle(45, NaN), 45);
+});

@@ -1,7 +1,7 @@
 import React from 'react';
 import { Text, TouchableOpacity, View } from 'react-native';
 import type { BackupCall } from '../services/backupCalls';
-import { callerDistanceText, comingText, reasonLabel } from '../services/backupRules';
+import { callerDistanceText, comingText, isRescuerSos, reasonLabel } from '../services/backupRules';
 import type { LatLng } from '../services/navigation';
 import { useBackupStyles } from '../theme/backup';
 import { BackupSheetFrame } from './BackupSheetFrame';
@@ -20,7 +20,7 @@ export function BackupListSheet({
 }) {
   const s = useBackupStyles();
   return (
-    <BackupSheetFrame title="Backup calls" onClose={onClose}>
+    <BackupSheetFrame title="Calls for help" onClose={onClose}>
       <View>
         {calls.map((call) => (
           <TouchableOpacity
@@ -28,10 +28,10 @@ export function BackupListSheet({
             onPress={() => onPick(call.id)}
             style={s.listRow}
             accessibilityRole="button"
-            accessibilityHint="Shows this backup call"
+            accessibilityHint={isRescuerSos(call) ? 'Shows this rescuer SOS' : 'Shows this backup call'}
           >
             <View style={s.cardTitleRow}>
-              <Text style={s.listTitle}>{call.caller.name}</Text>
+              <Text style={[s.listTitle, isRescuerSos(call) ? s.cardTitleSos : null]}>{call.caller.name}</Text>
               <Text style={s.cardDistance}>{callerDistanceText(me, call)}</Text>
             </View>
             <Text style={s.cardLine}>

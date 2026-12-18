@@ -2749,6 +2749,9 @@ const BACKUP_REASONS = new Map([
   ['equipment', 'Equipment'],
   ['transport', 'Transport'],
 ]);
+// A rescuer SOS (kind 'sos'): the rescuer is trapped or hurt. Stored with this
+// reason and no head count (people_needed 0): nobody is ever refused as "full".
+const RESCUER_SOS_REASON = 'sos';
 const BACKUP_ID_RE = /^[A-Za-z0-9-]{8,64}$/;
 const BACKUP_CALL_NOT_FOUND_MSG = 'Backup call not found.';
 // Refusals (409): `code` for the app, `message` for the person.
@@ -2793,7 +2796,7 @@ const BACKUP_FACTS_SQL = `
     EXISTS (SELECT 1 FROM backup_calls o WHERE o.rescuer_id=q.rescuer_id AND o.status='open') AS has_open_call,
     EXISTS (SELECT 1 FROM backup_responders o WHERE o.rescuer_id=q.rescuer_id AND o.call_id<>q.call_id
       AND o.call_id IN ${OPEN_BACKUP_IDS_SQL}) AS on_other_call,
-    (SELECT COUNT(*) FROM backup_responders o WHERE o.call_id=q.call_id) >= c.people_needed AS full,
+    (c.kind IS NOT 'sos' AND (SELECT COUNT(*) FROM backup_responders o WHERE o.call_id=q.call_id) >= c.people_needed) AS full,
     (SELECT o.state FROM backup_responders o WHERE o.call_id=q.call_id AND o.rescuer_id=q.rescuer_id) AS my_state
   FROM (SELECT ? AS call_id, ? AS rescuer_id) q
   LEFT JOIN backup_calls c ON c.id=q.call_id
@@ -2838,10 +2841,13 @@ async function removeFromBackup(rescuerId) {
   await leaveBackupCalls(rescuerId);
 }
 
-/** Closes calls older than BACKUP_CALL_TTL_MS. Every route runs it first. */
+/**
+ * Closes calls older than BACKUP_CALL_TTL_MS. Every route runs it first. A
+ * rescuer SOS stays open until the rescuer or an official closes it.
+ */
 function expireBackupCalls() {
   const now = Date.now();
-  return dbRun("UPDATE backup_calls SET status='closed', closed_at=?, closed_by='expired' WHERE status='open' AND created_at < ?",
+  return dbRun("UPDATE backup_calls SET status='closed', closed_at=?, closed_by='expired' WHERE status='open' AND kind<>'sos' AND created_at < ?",
     [new Date(now).toISOString(), new Date(now - BACKUP_CALL_TTL_MS).toISOString()]);
 }
 
@@ -2883,13 +2889,14 @@ function backupResponderObject(row, now) {
 }
 
 /**
- * Calls matching `where` (on backup_calls `c`), newest first, as the API shows
- * them. `viewerId` is the asking rescuer's rescuers.id, null for an official.
+ * Calls matching `where` (on backup_calls `c`) as the API shows them: rescuer
+ * SOS first, then newest first. `viewerId` is the asking rescuer's
+ * rescuers.id, null for an official.
  */
 async function listBackupCalls(where, params, viewerId) {
   const calls = await dbAll(
     `SELECT c.*, ${BACKUP_RESCUER_COLS} FROM backup_calls c LEFT JOIN rescuers r ON r.id=c.rescuer_id
-     WHERE ${where} ORDER BY c.created_at DESC, c.rowid DESC`, params);
+     WHERE ${where} ORDER BY c.kind='sos' DESC, c.created_at DESC, c.rowid DESC`, params);
   const responders = await dbAll(
     `SELECT b.*, ${BACKUP_RESCUER_COLS} FROM backup_responders b LEFT JOIN rescuers r ON r.id=b.rescuer_id
      WHERE b.call_id IN (SELECT c.id FROM backup_calls c WHERE ${where}) ORDER BY b.joined_at, b.rowid`, params);
@@ -2897,10 +2904,13 @@ async function listBackupCalls(where, params, viewerId) {
   return calls.map(c => {
     const going = responders.filter(b => b.call_id === c.id).map(b => backupResponderObject(b, now));
     const me = viewerId === null ? undefined : going.find(b => b.rescuerId === viewerId);
+    const sos = c.kind === 'sos';
     return {
       id: c.id,
+      kind: sos ? 'sos' : 'backup',
       reason: c.reason,
-      peopleNeeded: c.people_needed,
+      // A rescuer SOS has no head count.
+      peopleNeeded: sos ? null : c.people_needed,
       note: c.note || null,
       sosId: c.sos_id || null,
       status: c.status,
@@ -2924,19 +2934,28 @@ async function getBackupCall(id, viewerId) {
   return (await listBackupCalls('c.id=?', [id], viewerId))[0] || null;
 }
 
-// POST /api/backup-calls — a rescuer asks for backup. Body { id, reason,
+// POST /api/backup-calls — a rescuer asks for backup. Body { id, kind?, reason,
 // peopleNeeded, note?, sosId?, lat?, lng?, ageMs? }. The phone makes the id, so
 // re-sending after a lost answer gives the stored call (200) and notifies nobody
 // again. sosId is only shown, not checked against citizen_sos.
+// kind 'sos' (absent = 'backup'): the rescuer is trapped or hurt. No reason or
+// peopleNeeded needed (both ignored); it closes the rescuer's open backup call
+// (closed_by 'sos') and takes its place. An open SOS refuses a new call
+// (already_open), so a backup call never replaces an SOS.
 app.post('/api/backup-calls', requireRescuer, async (req, res) => {
   const body = req.body || {};
   if (typeof body.id !== 'string' || !BACKUP_ID_RE.test(body.id)) {
     return res.status(400).json({ message: 'id must be 8 to 64 letters, digits or dashes.' });
   }
-  if (!BACKUP_REASONS.has(body.reason)) return res.status(400).json({ message: 'Invalid backup reason.' });
-  if (!Number.isInteger(body.peopleNeeded) || !validNumber(body.peopleNeeded, 1, 10)) {
+  const kind = body.kind === undefined || body.kind === null ? 'backup' : body.kind;
+  if (kind !== 'backup' && kind !== 'sos') return res.status(400).json({ message: "kind must be 'backup' or 'sos'." });
+  const isSos = kind === 'sos';
+  if (!isSos && !BACKUP_REASONS.has(body.reason)) return res.status(400).json({ message: 'Invalid backup reason.' });
+  if (!isSos && (!Number.isInteger(body.peopleNeeded) || !validNumber(body.peopleNeeded, 1, 10))) {
     return res.status(400).json({ message: 'peopleNeeded must be a whole number from 1 to 10.' });
   }
+  const reason = isSos ? RESCUER_SOS_REASON : body.reason;
+  const peopleNeeded = isSos ? 0 : body.peopleNeeded;
   let sosId = null;
   if (body.sosId !== undefined && body.sosId !== null) {
     if (typeof body.sosId !== 'string' || body.sosId.trim().length > TARGET_SOS_ID_MAX_LEN) {
@@ -2958,22 +2977,37 @@ app.post('/api/backup-calls', requireRescuer, async (req, res) => {
     for (let attempt = 0; attempt < 3; attempt++) {
       const now = Date.now();
       const locatedAt = loc.lat === null ? null : new Date(now - (ageMs.value ?? 0)).toISOString();
+      // An SOS takes the place of the rescuer's open backup call. Not on a
+      // re-send of a stored id: that call may be long closed, and the backup
+      // call opened after it must stay.
+      if (isSos && !(await dbGet('SELECT 1 FROM backup_calls WHERE id=?', [body.id]))) {
+        await dbRun(
+          "UPDATE backup_calls SET status='closed', closed_at=?, closed_by='sos' WHERE rescuer_id=? AND status='open' AND kind<>'sos'",
+          [new Date(now).toISOString(), rescuer.id]
+        );
+      }
       // Nothing is stored when the id exists, the rescuer has an open call
       // (unique index), or the account was removed a moment ago.
       const created = await dbRun(
-        `INSERT INTO backup_calls (id, rescuer_id, reason, people_needed, note, sos_id, lat, lng, located_at, status, created_at)
-         SELECT ?, r.id, ?, ?, ?, ?, ?, ?, ?, 'open', ? FROM rescuers r
+        `INSERT INTO backup_calls (id, rescuer_id, kind, reason, people_needed, note, sos_id, lat, lng, located_at, status, created_at)
+         SELECT ?, r.id, ?, ?, ?, ?, ?, ?, ?, ?, 'open', ? FROM rescuers r
          WHERE r.id=? AND EXISTS (SELECT 1 FROM users u WHERE u.id=? AND u.is_rescuer_verified=1)
          ON CONFLICT DO NOTHING`,
-        [body.id, body.reason, body.peopleNeeded, note, sosId, loc.lat, loc.lng, locatedAt, new Date(now).toISOString(),
+        [body.id, kind, reason, peopleNeeded, note, sosId, loc.lat, loc.lng, locatedAt, new Date(now).toISOString(),
           rescuer.id, String(req.mobileUser.userId)]
       );
       if (created.changes) {
         // With the call stored they cannot join another, so this is final.
         await leaveBackupCalls(rescuer.id);
-        pushToAudience('rescuer', {
+        // No name or position in the text: it passes through Expo and Google.
+        pushToAudience('rescuer', isSos ? {
+          title: 'Rescuer SOS',
+          body: 'A rescuer is trapped or hurt and needs help now.',
+          channelId: 'backup',
+          data: { type: 'backup', callId: body.id },
+        } : {
           title: 'Backup needed',
-          body: `A rescuer needs help: ${BACKUP_REASONS.get(body.reason)}.`,
+          body: `A rescuer needs help: ${BACKUP_REASONS.get(reason)}.`,
           channelId: 'backup',
           data: { type: 'backup', callId: body.id },
         }, { exceptUserId: req.mobileUser.userId });

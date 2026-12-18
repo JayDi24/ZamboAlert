@@ -501,7 +501,7 @@ export function useDashboardData() {
           { id: "map", label: "Tactical Map", icon: Compass },
           { id: "mesh", label: "Mesh Network", icon: Network },
           { id: "alerts", label: "SOS Stream", icon: AlertTriangle, badge: unassignedAlerts.length },
-          { id: "backup", label: "Backup Calls", icon: LifeBuoy, badge: backupCalls.length, badgeTone: "amber" },
+          { id: "backup", label: "Backup Calls", icon: LifeBuoy, badge: backupCalls.length, badgeTone: backupCalls.some((c) => c.kind === "sos") ? "red" : "green" },
           { id: "victims", label: "Victims DB", icon: ClipboardList, count: victimUpdateCount + casualtyLogs.length },
         ],
       },

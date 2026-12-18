@@ -8,6 +8,7 @@ import {
   cardButtons,
   cardTitle,
   comingText,
+  isRescuerSos,
   joinBlock,
   reasonLabel,
   type CardButton,
@@ -49,17 +50,21 @@ export function BackupCard({
   const going = call.myState !== null;
   const blocked = going ? null : joinBlock(call, situation);
   const offline = callerOfflineText(call, Date.now());
+  const sos = isRescuerSos(call);
+  const what = sos ? 'rescuer SOS' : 'backup call';
 
   return (
-    <View style={s.card}>
+    <View style={[s.card, sos ? s.cardSos : null]}>
       <View style={s.cardTitleRow}>
-        <Text style={s.cardTitle} accessibilityRole="header" accessibilityLiveRegion="polite">
+        <Text style={[s.cardTitle, sos ? s.cardTitleSos : null]} accessibilityRole="header" accessibilityLiveRegion="polite">
           {cardTitle(call)}
         </Text>
         <Text style={s.cardDistance}>{callerDistanceText(me, call)}</Text>
       </View>
       <Text style={s.cardLine}>
-        {call.caller.name} · {reasonLabel(call.reason)} · {comingText(call)}
+        {sos
+          ? `${call.caller.name} is trapped or hurt · ${comingText(call)}`
+          : `${call.caller.name} · ${reasonLabel(call.reason)} · ${comingText(call)}`}
       </Text>
       {call.note ? <Text style={s.cardNote} numberOfLines={2}>{`“${call.note}”`}</Text> : null}
       {offline ? <Text style={s.cardSmall}>{offline}</Text> : null}
@@ -77,13 +82,20 @@ export function BackupCard({
               key={button}
               onPress={() => onButton(button, call)}
               disabled={disabled}
-              style={[s.btn, s.grow, primary ? s.btnPrimary : s.btnOutline, disabled ? s.disabled : null]}
+              style={[
+                s.btn,
+                s.grow,
+                primary ? (sos ? s.btnSos : s.btnPrimary) : s.btnOutline,
+                disabled ? s.disabled : null,
+              ]}
               accessibilityRole="button"
-              accessibilityLabel={`${label}, backup call from ${call.caller.name}`}
+              accessibilityLabel={`${label}, ${what} from ${call.caller.name}`}
               accessibilityState={{ disabled, busy: sending }}
             >
-              {sending ? <ActivityIndicator size="small" color={BACKUP_COLORS.ink} /> : null}
-              <Text style={s.btnText}>{label}</Text>
+              {sending ? (
+                <ActivityIndicator size="small" color={primary ? BACKUP_COLORS.onFill : BACKUP_COLORS.ink} />
+              ) : null}
+              <Text style={[s.btnText, primary ? s.btnTextOnFill : null]}>{label}</Text>
             </TouchableOpacity>
           );
         })}
@@ -92,7 +104,7 @@ export function BackupCard({
             onPress={onShowMore}
             style={[s.btn, s.btnOutline]}
             accessibilityRole="button"
-            accessibilityLabel={`${moreCount} more backup ${moreCount === 1 ? 'call' : 'calls'}`}
+            accessibilityLabel={`${moreCount} more ${moreCount === 1 ? 'call' : 'calls'} for help`}
           >
             <Text style={s.btnText}>+{moreCount} more</Text>
           </TouchableOpacity>

@@ -335,29 +335,70 @@ export interface HeadingInput {
   fix: LatLng & { heading?: number | null; speed?: number | null };
   /** The fix the last movement bearing was measured from, if any. */
   lastFix?: LatLng | null;
-  /** Compass heading (degrees), used when the GPS speed is too low. */
+  /** Compass heading (degrees): where the phone points. */
   compass?: number | null;
   /** Heading shown before this fix. */
   previous?: number | null;
 }
 
 /**
- * Which way the rescuer is heading, in degrees, or null when unknown:
+ * Which way the rescuer faces, in degrees, or null when unknown. Like the
+ * Google Maps beam, the phone's compass wins at any speed: standing, walking
+ * or navigating, the cone turns as the phone turns. Without a compass:
  * 1. the GPS heading while moving at 0.7 m/s or more,
- * 2. else the compass, when given,
- * 3. else the bearing from `lastFix` when it is 3 m or more away,
- * 4. else the previous heading.
+ * 2. else the bearing from `lastFix` when it is 3 m or more away,
+ * 3. else the previous heading.
  */
 export function pickHeading({ fix, lastFix, compass, previous }: HeadingInput): number | null {
+  if (isHeading(compass)) return normalizeDeg(compass);
   const speed = fix.speed;
   if (typeof speed === 'number' && Number.isFinite(speed) && speed >= HEADING_MIN_SPEED_MPS && isHeading(fix.heading)) {
     return normalizeDeg(fix.heading);
   }
-  if (isHeading(compass)) return normalizeDeg(compass);
   if (lastFix && isValidLatLng(lastFix) && distanceM(lastFix, fix) >= HEADING_MIN_MOVE_M) {
     return bearingDeg(lastFix, fix);
   }
   return isHeading(previous) ? normalizeDeg(previous) : null;
+}
+
+/** How much of each new compass reading is taken (0-1): lower is calmer, higher follows faster. */
+export const COMPASS_SMOOTHING = 0.25;
+
+/**
+ * The next smoothed compass heading: moves `factor` of the way from `previous`
+ * to `reading`, the short way round (350 -> 10 passes through 0, never back
+ * through 180), so a shaking hand does not shake the cone. Null previous:
+ * the reading itself.
+ */
+export function smoothHeading(previous: number | null, reading: number, factor: number = COMPASS_SMOOTHING): number {
+  const target = normalizeDeg(reading);
+  if (previous === null || !Number.isFinite(previous)) return target;
+  const from = normalizeDeg(previous);
+  let delta = target - from;
+  if (delta > 180) delta -= 360;
+  else if (delta < -180) delta += 360;
+  return normalizeDeg(from + delta * factor);
+}
+
+/** Phone compass calibration 0-3 (Expo's scale, both platforms): 1 or less is too rough to trust. */
+export function compassNeedsCalibration(accuracy: number | null | undefined): boolean {
+  return typeof accuracy === 'number' && Number.isFinite(accuracy) && accuracy <= 1;
+}
+
+/** GPS accuracy worse than this shows "Weak GPS". */
+export const WEAK_GPS_M = 30;
+
+/** The GPS chip on the map: "GPS ±8 m", "Weak GPS ±45 m", or "Waiting for GPS". */
+export function gpsAccuracyChip(
+  accuracyM: number | null | undefined,
+  hasFix: boolean,
+): { text: string; tone: 'good' | 'weak' | 'none' } {
+  if (!hasFix) return { text: 'Waiting for GPS', tone: 'none' };
+  if (typeof accuracyM !== 'number' || !Number.isFinite(accuracyM) || accuracyM <= 0) {
+    return { text: 'GPS on', tone: 'good' };
+  }
+  const m = Math.max(1, Math.round(accuracyM));
+  return accuracyM > WEAK_GPS_M ? { text: `Weak GPS ±${m} m`, tone: 'weak' } : { text: `GPS ±${m} m`, tone: 'good' };
 }
 
 export interface RerouteInput {

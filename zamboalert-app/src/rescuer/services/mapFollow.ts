@@ -21,6 +21,50 @@ export const APPROACH_RESET_M = 250;
 export const APPROACH_MIN_ZOOM = 17;
 /** Heading changes smaller than this do not turn the cone. */
 export const HEADING_MIN_CHANGE_DEG = 5;
+/** The cone on the live map turns on smaller changes: the compass readings are smoothed first. */
+export const CONE_MIN_CHANGE_DEG = 2;
+
+// Facing-up map (navigation, or the compass button): the map turns so the
+// rescuer's facing points up the screen, tilted for a look ahead.
+/** Map tilt while facing up (degrees from straight down). */
+export const FACING_PITCH = 45;
+/** The map turns when the facing changed at least this much... */
+export const FACING_MIN_TURN_DEG = 8;
+/** ...and not more often than this, so it does not swim with every reading. */
+export const FACING_MIN_INTERVAL_MS = 500;
+/** One map turn's duration (0 when the OS asks for reduced motion). */
+export const FACING_TURN_MS = 450;
+
+export type MapOrientation = 'north' | 'facing';
+
+/** Whether the facing-up map should turn to `heading` now. */
+export function facingTurnDecision({
+  now,
+  heading,
+  lastBearing,
+  lastAt,
+}: {
+  now: number;
+  heading: number | null | undefined;
+  /** The bearing the map was last turned to; null: not turned yet. */
+  lastBearing: number | null;
+  lastAt: number;
+}): boolean {
+  if (typeof heading !== 'number' || !Number.isFinite(heading)) return false;
+  if (lastBearing === null) return true;
+  if (Math.abs(shortestAngleDelta(lastBearing, heading)) < FACING_MIN_TURN_DEG) return false;
+  return now - lastAt >= FACING_MIN_INTERVAL_MS;
+}
+
+/**
+ * The cone's angle on the screen: map markers stay upright while the map
+ * turns, so a map turned to `mapBearing` takes that off the compass heading.
+ */
+export function coneScreenAngle(heading: number | null | undefined, mapBearing: number): number | null {
+  if (typeof heading !== 'number' || !Number.isFinite(heading)) return null;
+  const b = Number.isFinite(mapBearing) ? mapBearing : 0;
+  return (((heading - b) % 360) + 360) % 360;
+}
 
 /** The last follow camera move: when, and where it centred. */
 export interface FollowMove {

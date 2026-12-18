@@ -73,8 +73,9 @@ export function DashboardSidebar({
                 const isActive = activeTab === tab.id;
                 const badgeCount = Number(tab.badge ?? 0);
                 const itemCount = Number(tab.count ?? 0);
-                const amber = tab.badgeTone === "amber"; // backup calls; the other badges are red
-                const badgeColor = amber ? "bg-amber-500 text-slate-950" : "bg-red-600 text-white";
+                // Backup calls green (red while a rescuer SOS is open); the other badges are red.
+                const green = tab.badgeTone === "green";
+                const badgeColor = green ? "bg-green-700 text-white" : "bg-red-600 text-white";
 
                 return (
                   <button

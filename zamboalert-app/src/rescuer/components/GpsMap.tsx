@@ -1,6 +1,6 @@
 // Rescuer GPS map: MapLibre Native with the Zamboanga City street map saved on
 // the phone (offlineMapPack), so streets, pins and routes all draw offline.
-import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import React, { useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
 import {
   AccessibilityInfo,
   Animated,
@@ -12,7 +12,7 @@ import {
   type NativeSyntheticEvent,
 } from 'react-native';
 import Svg, { Defs, LinearGradient, Polygon, Stop } from 'react-native-svg';
-import { Crosshair, LifeBuoy, Minus, Plus, X } from 'lucide-react-native';
+import { Crosshair, LifeBuoy, Minus, Navigation2, Plus, Siren, X } from 'lucide-react-native';
 import {
   Camera,
   GeoJSONSource,
@@ -26,16 +26,23 @@ import {
   type ViewStateChangeEvent,
 } from '@maplibre/maplibre-react-native';
 import { DISASTERS, disasterKey } from '../../theme/disasters';
-import { buildRouteLine, distanceM, isTargetFixStale, isValidLatLng } from '../services/navigation';
+import { buildRouteLine, distanceM, gpsAccuracyChip, isTargetFixStale, isValidLatLng } from '../services/navigation';
 import {
+  CONE_MIN_CHANGE_DEG,
+  FACING_PITCH,
+  FACING_TURN_MS,
   FOLLOW_EASE_MS,
   FOLLOW_RESUME_MS,
   ROUTE_FIT_MS,
   approachZoom,
+  coneScreenAngle,
+  facingTurnDecision,
   followDecision,
   nextConeAngle,
   type FollowMove,
+  type MapOrientation,
 } from '../services/mapFollow';
+import { rescuerHeading, type HeadingSnapshot } from '../services/headingStore';
 import type { MapOwnPod, MapPodEntry } from '../services/podOwnership';
 import { subscribeOfflineMap } from '../services/offlineMapPack';
 import {
@@ -51,7 +58,7 @@ import {
 } from '../services/offlineMapRegion';
 import { closeRingRadiusExpression } from '../services/closeRange';
 import type { BackupPin } from '../services/backupRules';
-import { BACKUP_COLORS } from '../theme/backup';
+import { BACKUP_COLORS, RESCUER_SOS_COLORS } from '../theme/backup';
 
 /** One SOS pin, as MapView builds it. */
 export interface GpsMapVictim {
@@ -240,11 +247,17 @@ function PodBadge({ left, top }: { left: number; top: number }) {
   );
 }
 
-const CONE_TURN_MS = 250;
+// Short: compass updates come about 12 times a second.
+const CONE_TURN_MS = 120;
+
+/** Which way the phone points, live from the compass (see headingStore). */
+function useLiveHeading(): HeadingSnapshot {
+  return useSyncExternalStore(rescuerHeading.subscribe, rescuerHeading.get);
+}
 
 /**
  * Angle the heading cone is drawn at, turning smoothly the short way round
- * (never spinning back across 359 -> 0) and ignoring changes under 5 degrees.
+ * (never spinning back across 359 -> 0) and ignoring changes under 2 degrees.
  * Null while there is no heading (plain dot).
  */
 function useConeRotation(heading: number | null): { shown: boolean; rotate: Animated.AnimatedInterpolation<string> } {
@@ -260,7 +273,7 @@ function useConeRotation(heading: number | null): { shown: boolean; rotate: Anim
   // Layout effect: a cone that reappears is set to its angle before it paints.
   useLayoutEffect(() => {
     const prev = angle.current;
-    const next = nextConeAngle(prev, heading);
+    const next = nextConeAngle(prev, heading, CONE_MIN_CHANGE_DEG);
     angle.current = next;
     if (next === null || next === prev) return;
     anim.current?.stop();
@@ -277,10 +290,24 @@ function useConeRotation(heading: number | null): { shown: boolean; rotate: Anim
   return { shown: initial !== null, rotate };
 }
 
-/** Blue dot with heading cone, pulse, and the own pod's badge / SOS ring. */
-function RescuerPin({ heading, ownPod }: { heading: number | null; ownPod: MapOwnPod | null }) {
+/**
+ * Blue dot with heading cone, pulse, and the own pod's badge / SOS ring. The
+ * cone follows the live compass (`fixHeading` until it has one) and points
+ * where the rescuer faces on the turned map: markers stay upright, so the
+ * map's bearing is taken off. Only this pin re-renders on compass readings.
+ */
+function RescuerPin({
+  fixHeading,
+  mapBearing,
+  ownPod,
+}: {
+  fixHeading: number | null;
+  mapBearing: number;
+  ownPod: MapOwnPod | null;
+}) {
   const t = useLoop(1800);
-  const cone = useConeRotation(heading);
+  const live = useLiveHeading().heading;
+  const cone = useConeRotation(coneScreenAngle(live ?? fixHeading, mapBearing));
   return (
     <View style={pinStyles.rescuerBox}>
       {ownPod?.isAlert ? <SosRing left={-7.5} top={-7.5} /> : null}
@@ -316,6 +343,41 @@ function RescuerPin({ heading, ownPod }: { heading: number | null; ownPod: MapOw
   );
 }
 
+/**
+ * Top left of the map: how exact the rescuer's GPS is ("GPS ±8 m", amber
+ * "Weak GPS ±45 m" over 30 m), and while the phone calls its compass rough,
+ * how to fix the cone. Its own component: it listens to the compass store.
+ */
+function GpsStatusChips({ accuracy, hasFix }: { accuracy: number | null; hasFix: boolean }) {
+  const { needsCalibration } = useLiveHeading();
+  const chip = gpsAccuracyChip(accuracy, hasFix);
+  return (
+    <View pointerEvents="none" style={pinStyles.statusColumn}>
+      <View
+        style={[pinStyles.gpsChip, chip.tone === 'weak' ? pinStyles.gpsChipWeak : null]}
+        accessible
+        accessibilityLiveRegion="polite"
+        accessibilityLabel={chip.tone === 'good' ? `Your GPS: ${chip.text.replace('±', 'within ')}` : chip.text}
+      >
+        <View
+          style={[
+            pinStyles.gpsDot,
+            { backgroundColor: chip.tone === 'good' ? BLUE : chip.tone === 'weak' ? '#d97706' : '#9ca3af' },
+          ]}
+        />
+        <Text style={[pinStyles.gpsChipText, chip.tone === 'weak' ? pinStyles.gpsChipTextWeak : null]}>{chip.text}</Text>
+      </View>
+      {needsCalibration ? (
+        <View style={pinStyles.calibrateHint} accessible accessibilityLiveRegion="polite">
+          <Text style={pinStyles.calibrateText}>
+            Arrow may point wrong: move your phone in a figure 8 to fix the compass.
+          </Text>
+        </View>
+      ) : null}
+    </View>
+  );
+}
+
 function PodPin({ isAlert }: { isAlert: boolean }) {
   return (
     <View style={[pinStyles.square, { backgroundColor: isAlert ? '#dc2626' : '#334155' }]}>
@@ -341,22 +403,36 @@ function OwnerMarker({ pod, onPress }: { pod: MapPodEntry; onPress: (id: string)
 }
 
 /**
- * Another rescuer's backup call: an amber label with their name, its tip at
- * their position, gliding as they move. A label, so it is not taken for an SOS
- * (round and numbered), also without seeing the colour.
+ * Another rescuer's backup call: a green label with their name, its tip at
+ * their position, gliding as they move. A label, so it is not taken for a
+ * citizen SOS (round and numbered), also without seeing the colour. A rescuer
+ * SOS is the same label in red with "SOS" before the name and a pulsing ring.
  */
 function BackupMarker({ pin, onPress }: { pin: BackupPin; onPress: (id: string) => void }) {
   const drawn = useGlidedPosition({ lat: pin.lat, lng: pin.lng }) ?? { lat: pin.lat, lng: pin.lng };
+  const Icon = pin.sos ? Siren : LifeBuoy;
   return (
     <Marker id={`backup-${pin.id}`} lngLat={lngLat(drawn)} anchor="bottom" onPress={() => onPress(pin.id)}>
       <View style={pinStyles.backupBox} accessible accessibilityRole="button" accessibilityLabel={pin.label}>
-        <View style={[pinStyles.backupLabel, pin.selected ? pinStyles.backupLabelSelected : null]}>
-          <LifeBuoy size={14} color={BACKUP_COLORS.ink} />
+        {pin.sos ? (
+          // Centred on the tip (the caller's position).
+          <View pointerEvents="none" style={pinStyles.backupSosRing}>
+            <SosRing left={0} top={0} />
+          </View>
+        ) : null}
+        <View
+          style={[
+            pinStyles.backupLabel,
+            pin.sos ? pinStyles.backupLabelSos : null,
+            pin.selected ? pinStyles.backupLabelSelected : null,
+          ]}
+        >
+          <Icon size={14} color={BACKUP_COLORS.onFill} />
           <Text style={pinStyles.backupText} numberOfLines={1}>
-            {pin.name}
+            {pin.sos ? `SOS · ${pin.name}` : pin.name}
           </Text>
         </View>
-        <View style={pinStyles.backupStem} />
+        <View style={[pinStyles.backupStem, pin.sos ? pinStyles.backupStemSos : null]} />
       </View>
     </Marker>
   );
@@ -552,10 +628,20 @@ export function GpsMap({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [mapReady, victims]);
 
-  // ── Follow (while a route is up) ──────────────────────────────────────
+  // ── Orientation ───────────────────────────────────────────────────────
+  // North up, or facing up (the map turns so the rescuer's facing points up
+  // the screen, tilted). Like Google Maps: a route turns the map to face
+  // ahead, its end turns it back to north; the compass button switches.
+  const [orientation, setOrientation] = useState<MapOrientation>('north');
+  // The map's bearing as last turned or reported: the cone takes it off.
+  const [mapBearing, setMapBearing] = useState(0);
+  const facing = orientation === 'facing';
+
+  // ── Follow (while a route is up, or facing up) ────────────────────────
   // The camera keeps the rescuer centred as they walk; a hand gesture pauses
   // it (recenter button, or 10 s quiet, resumes). Bookkeeping lives in refs so
   // camera moves never re-render the map; only the button's visibility is state.
+  const followOn = route !== null || facing;
   const [followPaused, setFollowPaused] = useState(false);
   const follow = useRef({
     paused: false,
@@ -623,7 +709,13 @@ export function GpsMap({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
-  // Each new route session starts following; no route: timers cleared, no follow.
+  // A new route faces ahead; no route: north up again.
+  useEffect(() => {
+    setOrientation(routeId !== null ? 'facing' : 'north');
+  }, [routeId]);
+
+  // Each new route session, or a change of orientation, starts following;
+  // nothing to follow: timers cleared.
   useEffect(() => {
     const f = follow.current;
     clearFollowTimers();
@@ -632,7 +724,10 @@ export function GpsMap({
     f.approachApplied = false;
     setFollowPaused(false);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [routeId]);
+  }, [routeId, orientation]);
+
+  // The facing-up turn: the bearing the map was last turned to, and when.
+  const turn = useRef({ bearing: null as number | null, at: 0 });
 
   /** Ease the camera centre to the dot, keeping the zoom (zoom >= 17 once near the target). */
   const followMoveTo = (pos: LatLng, target: LatLng | null) => {
@@ -642,10 +737,18 @@ export function GpsMap({
     f.approachApplied = approach.applied;
     f.lastMove = { at: Date.now(), pos };
     const duration = reduceMotion.current ? 0 : FOLLOW_EASE_MS;
+    // Facing up: the same move keeps the map turned (one camera move at a
+    // time, so a turn and a follow never cut each other short).
+    const heading = facing ? rescuerHeading.get().heading : null;
+    if (heading !== null) {
+      turn.current = { bearing: heading, at: Date.now() };
+      setMapBearing(heading);
+    }
     camera((cam) =>
       cam.easeTo({
         center: lngLat(pos),
         ...(approach.zoom !== null ? { zoom: approach.zoom } : {}),
+        ...(heading !== null ? { bearing: heading, pitch: FACING_PITCH } : {}),
         duration,
         easing: 'linear',
       }),
@@ -658,10 +761,10 @@ export function GpsMap({
   const tickNow = () => {
     const f = follow.current;
     if (!mounted.current || f.waitTimer !== null) return;
-    if (!mapReady || !route || f.paused || !dot || !isValidLatLng(dot)) return;
+    if (!mapReady || !followOn || f.paused || !dot || !isValidLatLng(dot)) return;
     const decision = followDecision({ now: Date.now(), pos: dot, lastMove: f.lastMove, notBefore: f.notBefore });
     if (decision.kind === 'move') {
-      followMoveTo(dot, route.target);
+      followMoveTo(dot, route ? route.target : null);
     } else if (decision.kind === 'wait') {
       f.waitTimer = setTimeout(() => {
         follow.current.waitTimer = null;
@@ -678,12 +781,12 @@ export function GpsMap({
     if (!mounted.current) return;
     f.paused = false;
     setFollowPaused(false);
-    if (mapReady && route && dot && isValidLatLng(dot)) followMoveTo(dot, route.target);
+    if (mapReady && followOn && dot && isValidLatLng(dot)) followMoveTo(dot, route ? route.target : null);
   };
 
   /** A hand gesture on the map (not an app camera move): pause, resume after 10 s quiet. */
   const onUserGesture = () => {
-    if (!route) return;
+    if (!followOn) return;
     const f = follow.current;
     if (f.waitTimer !== null) clearTimeout(f.waitTimer);
     f.waitTimer = null;
@@ -706,8 +809,58 @@ export function GpsMap({
   const onRegionDidChange = (e: NativeSyntheticEvent<ViewStateChangeEvent>) => {
     const zoom = e.nativeEvent?.zoom;
     if (typeof zoom === 'number' && Number.isFinite(zoom)) follow.current.zoom = zoom;
+    const bearing = e.nativeEvent?.bearing;
+    if (typeof bearing === 'number' && Number.isFinite(bearing)) {
+      setMapBearing((b) => (Math.abs(b - bearing) > 0.5 ? bearing : b));
+    }
     if (e.nativeEvent?.userInteraction) onUserGesture();
   };
+
+  // Facing up, following: the map turns with the compass (8 degrees or more,
+  // at most every 0.5 s), centred on the dot. Read from the heading store, so
+  // compass readings never re-render the map; only a turn does (mapBearing).
+  const dotRef = useRef<LatLng | null>(null);
+  dotRef.current = dot;
+  const turnToHeading = useRef<(heading: number | null, force: boolean) => void>(() => undefined);
+  useLayoutEffect(() => {
+    turnToHeading.current = (heading, force) => {
+      const f = follow.current;
+      if (!mapReady || !facing || f.paused || heading === null) return;
+      const now = Date.now();
+      if (now < f.notBefore) return;
+      if (!force && !facingTurnDecision({ now, heading, lastBearing: turn.current.bearing, lastAt: turn.current.at })) return;
+      turn.current = { bearing: heading, at: now };
+      setMapBearing(heading);
+      const center = dotRef.current;
+      const duration = reduceMotion.current ? 0 : FACING_TURN_MS;
+      camera((cam) =>
+        center && isValidLatLng(center)
+          ? cam.easeTo({ center: lngLat(center), bearing: heading, pitch: FACING_PITCH, duration, easing: 'linear' })
+          : cam.setStop({ bearing: heading, pitch: FACING_PITCH, duration, easing: 'linear' }),
+      );
+    };
+  });
+  useEffect(() => rescuerHeading.subscribe((s) => turnToHeading.current(s.heading, false)), []);
+
+  // Switching orientation: facing turns to the heading at once; north turns
+  // back and lays the map flat.
+  useEffect(() => {
+    if (!mapReady) return;
+    turn.current = { bearing: null, at: 0 };
+    if (facing) {
+      turnToHeading.current(rescuerHeading.get().heading, true);
+    } else {
+      setMapBearing(0);
+      camera((cam) => cam.setStop({ bearing: 0, pitch: 0, duration: reduceMotion.current ? 0 : FACING_TURN_MS }));
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [orientation, mapReady]);
+
+  // After the recenter button: back to the current facing at once.
+  useEffect(() => {
+    if (!followPaused && facing) turnToHeading.current(rescuerHeading.get().heading, true);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [followPaused]);
 
   useLayoutEffect(() => {
     followTick.current = tickNow;
@@ -995,7 +1148,7 @@ export function GpsMap({
 
         {rescuerDrawn ? (
           <Marker id="rescuer-me" lngLat={lngLat(rescuerDrawn)} onPress={() => setPopup({ kind: 'me', id: 'me' })}>
-            <RescuerPin heading={rescuer?.heading ?? null} ownPod={ownPod} />
+            <RescuerPin fixHeading={rescuer?.heading ?? null} mapBearing={mapBearing} ownPod={ownPod} />
           </Marker>
         ) : null}
       </MapLibreMap>
@@ -1019,12 +1172,27 @@ export function GpsMap({
         </TouchableOpacity>
       </View>
 
-      {route && followPaused ? (
+      {/* Compass: the N needle turns with the map; tap switches north up / facing up. */}
+      <TouchableOpacity
+        style={[pinStyles.compassBtn, facing ? pinStyles.compassBtnOn : null]}
+        onPress={() => setOrientation(facing ? 'north' : 'facing')}
+        accessibilityRole="button"
+        accessibilityLabel={facing ? 'Map turns with you. Tap for north up' : 'North up. Tap to turn the map with you'}
+      >
+        <View style={{ alignItems: 'center', transform: [{ rotate: `${-mapBearing}deg` }] }}>
+          <Navigation2 size={16} color="#dc2626" fill="#dc2626" />
+          <Text style={pinStyles.compassN}>N</Text>
+        </View>
+      </TouchableOpacity>
+
+      <GpsStatusChips accuracy={rescuer?.accuracy ?? null} hasFix={rescuer !== null} />
+
+      {followOn && followPaused ? (
         <TouchableOpacity
           style={pinStyles.recenterBtn}
           onPress={() => resumeFollow.current()}
           accessibilityRole="button"
-          accessibilityLabel="Follow my position"
+          accessibilityLabel="Re-centre: follow my position"
         >
           <Crosshair size={20} color="#111827" />
         </TouchableOpacity>
@@ -1123,6 +1291,7 @@ const pinStyles = StyleSheet.create({
     minHeight: 48,
     alignItems: 'center',
     justifyContent: 'flex-end',
+    overflow: 'visible',
   },
   backupLabel: {
     flexDirection: 'row',
@@ -1134,22 +1303,35 @@ const pinStyles = StyleSheet.create({
     borderRadius: 8,
     borderWidth: 2,
     borderColor: '#ffffff',
-    backgroundColor: BACKUP_COLORS.amber,
+    backgroundColor: BACKUP_COLORS.fill,
     elevation: 4,
+  },
+  backupLabelSos: {
+    backgroundColor: RESCUER_SOS_COLORS.fill,
+  },
+  backupSosRing: {
+    position: 'absolute',
+    bottom: -19,
+    alignSelf: 'center',
+    width: 38,
+    height: 38,
   },
   backupLabelSelected: {
     borderColor: '#000000',
   },
   backupText: {
     flexShrink: 1,
-    color: BACKUP_COLORS.ink,
+    color: BACKUP_COLORS.onFill,
     fontSize: 11,
     fontWeight: 'bold',
   },
   backupStem: {
     width: 3,
     height: 10,
-    backgroundColor: BACKUP_COLORS.ink,
+    backgroundColor: BACKUP_COLORS.fill,
+  },
+  backupStemSos: {
+    backgroundColor: RESCUER_SOS_COLORS.fill,
   },
   podBadge: {
     position: 'absolute',
@@ -1216,10 +1398,90 @@ const pinStyles = StyleSheet.create({
     borderWidth: 2.5,
     borderColor: '#ffffff',
   },
+  // Top right: the compass button, the zoom buttons below it, then recenter.
+  compassBtn: {
+    position: 'absolute',
+    right: 12,
+    top: 12,
+    width: 44,
+    height: 44,
+    borderRadius: 22,
+    backgroundColor: '#ffffff',
+    borderWidth: 1,
+    borderColor: 'rgba(0,0,0,0.1)',
+    alignItems: 'center',
+    justifyContent: 'center',
+    elevation: 3,
+    shadowColor: '#000',
+    shadowOffset: { width: 0, height: 1 },
+    shadowOpacity: 0.2,
+    shadowRadius: 2,
+  },
+  compassBtnOn: {
+    borderColor: BLUE,
+    borderWidth: 2,
+  },
+  compassN: {
+    marginTop: -2,
+    fontSize: 10,
+    fontWeight: 'bold',
+    color: '#111827',
+  },
+  // Top left, below the map legend.
+  statusColumn: {
+    position: 'absolute',
+    left: 12,
+    right: 72,
+    top: 52,
+    alignItems: 'flex-start',
+    gap: 6,
+  },
+  gpsChip: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 6,
+    paddingHorizontal: 10,
+    paddingVertical: 5,
+    borderRadius: 9999,
+    backgroundColor: 'rgba(255,255,255,0.95)',
+    borderWidth: 1,
+    borderColor: 'rgba(0,0,0,0.08)',
+    elevation: 2,
+  },
+  gpsChipWeak: {
+    backgroundColor: '#fffbeb',
+    borderColor: '#d97706',
+  },
+  gpsDot: {
+    width: 8,
+    height: 8,
+    borderRadius: 4,
+  },
+  gpsChipText: {
+    fontSize: 12,
+    fontWeight: '600',
+    color: '#111827',
+  },
+  gpsChipTextWeak: {
+    color: '#92400e',
+  },
+  calibrateHint: {
+    paddingHorizontal: 10,
+    paddingVertical: 6,
+    borderRadius: 8,
+    backgroundColor: '#fffbeb',
+    borderWidth: 1,
+    borderColor: '#d97706',
+  },
+  calibrateText: {
+    fontSize: 12,
+    fontWeight: '600',
+    color: '#92400e',
+  },
   zoomColumn: {
     position: 'absolute',
     right: 16,
-    top: 56,
+    top: 64,
     borderRadius: 8,
     backgroundColor: '#ffffff',
     elevation: 3,
@@ -1244,7 +1506,7 @@ const pinStyles = StyleSheet.create({
   recenterBtn: {
     position: 'absolute',
     right: 12,
-    top: 140,
+    top: 148,
     width: 44,
     height: 44,
     borderRadius: 22,

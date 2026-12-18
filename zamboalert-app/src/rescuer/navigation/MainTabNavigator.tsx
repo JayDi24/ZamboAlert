@@ -31,6 +31,7 @@ import { MapView } from "../components/MapView";
 import { BackupCard } from "../components/BackupCard";
 import { BackupListSheet } from "../components/BackupListSheet";
 import { BackupSheet } from "../components/BackupSheet";
+import { RescuerSosCountdown } from "../components/RescuerSosCountdown";
 import { isNavigableVictim } from "../services/navigation";
 import { liveVictims as podVictimsInRange } from "../services/podVictims";
 import { SosRouteTarget, useSosRoute } from "../utils/useSosRoute";
@@ -76,6 +77,7 @@ import {
   chooseCard,
   goingCall,
   newestFirst,
+  sosButtonState,
   staleText,
 } from "../services/backupRules";
 import { uploadFixFrom } from "../services/rescuerLocation";
@@ -189,6 +191,8 @@ export function MainTabNavigator() {
   const [backupRouteId, setBackupRouteId] = useState<string | null>(null);
   // "Call for backup" (the form or the own call), or the list behind "+2 more".
   const [backupSheet, setBackupSheet] = useState<"own" | "list" | null>(null);
+  // The 3 s countdown after SOS was pressed on the map.
+  const [sosCountdown, setSosCountdown] = useState(false);
 
   const [victimsList, setVictimsList] = useState<any[]>([]);
   const [logs, setLogs] = useState<any[]>([]);
@@ -206,11 +210,12 @@ export function MainTabNavigator() {
   const [assignmentEnRoute, setAssignmentEnRoute] = useState(false);
   // True while a route to an SOS is on the map (set below, once the route is known).
   const [routeNavigating, setRouteNavigating] = useState(false);
+  // Navigation or the Map tab: precise fixes every second and the compass (facing cone).
   const rescuerCoords = useRescuerGps(isRescuerSession, () => {
     toast.error("Location permission denied", {
       description: "Your position will not be shown on the map or shared.",
     });
-  }, assignmentEnRoute || routeNavigating);
+  }, assignmentEnRoute || routeNavigating, tab === "map");
   // Load the offline street graph (offline road routes) once, a few seconds
   // after the rescuer screen and GPS have started: it is one block of work.
   // (InteractionManager is gone from react-native, so a plain delay.)
@@ -1256,7 +1261,10 @@ export function MainTabNavigator() {
             setIsNavigating={setIsNavigating}
             toast={toast}
             backupState={backupButtonState(backup.state)}
+            sosState={sosButtonState(backup.state)}
             onOpenBackup={() => setBackupSheet("own")}
+            // Off: the countdown. On: the SOS, with "I'm safe now".
+            onSos={() => (backup.state.own?.kind === "sos" ? setBackupSheet("own") : setSosCountdown(true))}
             backupPins={backupPins(backup.state.calls, backup.selectedId)}
             onSelectBackup={backup.select}
             route={sosRoute}
@@ -1434,6 +1442,22 @@ export function MainTabNavigator() {
             backup.cancelOwn();
           }}
           onClose={() => setBackupSheet(null)}
+        />
+      )}
+      {sosCountdown && (
+        <RescuerSosCountdown
+          hasGps={uploadFixFrom(rescuerCoords) !== null}
+          onSend={() => {
+            setSosCountdown(false);
+            setBackupSheet(null);
+            // The citizen SOS this rescuer was on, if any (shown to others; it stays assigned).
+            backup.sos(
+              assignment && assignment.targetType === "alert"
+                ? String(assignment.targetId)
+                : selectedEntry?.serverSosId ?? null,
+            );
+          }}
+          onCancel={() => setSosCountdown(false)}
         />
       )}
       {backupSheet === "list" && backupCard && (

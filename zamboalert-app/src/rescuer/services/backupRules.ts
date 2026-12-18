@@ -25,16 +25,24 @@ export function clampPeople(n: number): number {
 }
 
 export function reasonLabel(reason: string): string {
+  if (reason === 'sos') return 'Rescuer SOS';
   return BACKUP_REASONS.find((r) => r.value === reason)?.label ?? 'Backup';
 }
+
+export const isRescuerSos = (call: Pick<BackupCall, 'kind'>): boolean => call.kind === 'sos';
 
 export const NO_GPS_TEXT = 'No GPS yet: others will see your call but not where you are.';
 
 // ── Texts ────────────────────────────────────────────────────────────────────
 
-/** "1 of 2 coming": everyone who answered, also those who have arrived. */
-export function comingText(call: Pick<BackupCall, 'responders' | 'peopleNeeded'>): string {
-  return `${call.responders.length} of ${call.peopleNeeded} coming`;
+/**
+ * "1 of 2 coming": everyone who answered, also those who have arrived. A
+ * rescuer SOS has no head count: "2 coming", or "Nobody coming yet".
+ */
+export function comingText(call: Pick<BackupCall, 'responders' | 'peopleNeeded' | 'kind'>): string {
+  const n = call.responders.length;
+  if (call.kind === 'sos') return n === 0 ? 'Nobody coming yet' : `${n} coming`;
+  return `${n} of ${call.peopleNeeded} coming`;
 }
 
 export function firstName(name: string): string {
@@ -89,8 +97,15 @@ export function staleText(online: boolean, syncedAt: number | null, now: number)
 
 export type BackupButtonState = 'off' | 'unsent' | 'on';
 
+/** The BACKUP button: off while the own call is a rescuer SOS (the SOS button shows that). */
 export function backupButtonState(view: OwnBackupView): BackupButtonState {
-  if (!view.own) return 'off';
+  if (!view.own || view.own.kind === 'sos') return 'off';
+  return view.own.call ? 'on' : 'unsent';
+}
+
+/** The SOS button: on only for an own rescuer SOS. */
+export function sosButtonState(view: OwnBackupView): BackupButtonState {
+  if (!view.own || view.own.kind !== 'sos') return 'off';
   return view.own.call ? 'on' : 'unsent';
 }
 
@@ -100,11 +115,23 @@ export const BACKUP_BUTTON_TEXT: Record<BackupButtonState, string> = {
   on: 'BACKUP ON',
 };
 
+export const SOS_BUTTON_TEXT: Record<BackupButtonState, string> = {
+  off: 'SOS',
+  unsent: 'SOS NOT SENT',
+  on: 'SOS ON',
+};
+
+/** Seconds of the countdown after SOS is pressed, during which Cancel stops it. */
+export const RESCUER_SOS_COUNTDOWN_S = 3;
+
 // ── The card ─────────────────────────────────────────────────────────────────
 
-/** Newest first. */
+/** Rescuer SOS first, then newest first. */
 export function newestFirst(calls: BackupCall[]): BackupCall[] {
-  return [...calls].sort((a, b) => (toMs(b.createdAt) ?? 0) - (toMs(a.createdAt) ?? 0));
+  return [...calls].sort(
+    (a, b) =>
+      Number(isRescuerSos(b)) - Number(isRescuerSos(a)) || (toMs(b.createdAt) ?? 0) - (toMs(a.createdAt) ?? 0),
+  );
 }
 
 /** The call this rescuer is going to (or has reached). */
@@ -145,7 +172,7 @@ export function joinBlock(call: BackupCall, s: JoinSituation): string | null {
   if (s.assigned) return 'You are assigned to a citizen. The barangay can reassign you.';
   if (s.ownOpen) return 'You have an open backup call. Close it before going to another one.';
   if (s.goingId !== null && s.goingId !== call.id) return 'You are already going to another backup call.';
-  if (call.responders.length >= call.peopleNeeded) return 'Enough rescuers are already coming.';
+  if (!isRescuerSos(call) && call.responders.length >= call.peopleNeeded) return 'Enough rescuers are already coming.';
   return null;
 }
 
@@ -175,6 +202,11 @@ export function cardButtonLabel(button: CardButton, call: BackupCall): string {
 
 export function cardTitle(call: BackupCall): string {
   const who = firstName(call.caller.name).toUpperCase();
+  if (isRescuerSos(call)) {
+    if (call.myState === 'coming') return `YOU ARE GOING TO HELP ${who}`;
+    if (call.myState === 'arrived') return `YOU ARE HELPING ${who}`;
+    return `RESCUER SOS · ${who} NEEDS HELP`;
+  }
   if (call.myState === 'coming') return `YOU ARE GOING TO BACK UP ${who}`;
   if (call.myState === 'arrived') return `YOU ARE BACKING UP ${who}`;
   return 'BACKUP NEEDED';
@@ -189,6 +221,8 @@ export interface BackupPin {
   name: string;
   selected: boolean;
   label: string;
+  /** A rescuer SOS: drawn red. */
+  sos: boolean;
 }
 
 /** A pin for every call with a position, also those hidden with "Not now". */
@@ -196,12 +230,16 @@ export function backupPins(calls: BackupCall[], selectedId: string | null): Back
   return calls.flatMap((c) => {
     const at = spot(c.caller);
     if (!at) return [];
+    const sos = isRescuerSos(c);
     return [{
       id: c.id,
       ...at,
       name: c.caller.name,
       selected: c.id === selectedId,
-      label: `Backup call from ${c.caller.name}, ${reasonLabel(c.reason)}, ${comingText(c)}`,
+      label: sos
+        ? `Rescuer SOS from ${c.caller.name}, ${comingText(c)}`
+        : `Backup call from ${c.caller.name}, ${reasonLabel(c.reason)}, ${comingText(c)}`,
+      sos,
     }];
   });
 }
@@ -221,10 +259,11 @@ export function backupNotificationId(callId: string): string {
 
 // The same texts as the backend's pushes.
 export function newCallNotification(call: BackupCall): AppNotification {
+  const sos = isRescuerSos(call);
   return {
     id: backupNotificationId(call.id),
-    title: 'Backup needed',
-    body: `A rescuer needs help: ${reasonLabel(call.reason)}.`,
+    title: sos ? 'Rescuer SOS' : 'Backup needed',
+    body: sos ? 'A rescuer is trapped or hurt and needs help now.' : `A rescuer needs help: ${reasonLabel(call.reason)}.`,
     channel: 'backup',
     data: { type: 'backup', callId: call.id },
   };
@@ -274,6 +313,7 @@ export function goingNotice(event: GoingEvent): BackupNotice {
 }
 
 export function ownCallNotice(event: OwnBackupEvent): BackupNotice {
+  if (event.about === 'sos') return ownSosNotice(event);
   switch (event.kind) {
     case 'sent':
       return { tone: 'success', title: 'Backup call sent', description: 'Other rescuers and the barangay can see it.' };
@@ -291,6 +331,25 @@ export function ownCallNotice(event: OwnBackupEvent): BackupNotice {
       return {
         tone: 'error',
         title: 'Backup call not sent',
+        description: 'There was no connection for 12 hours, so it was removed.',
+      };
+  }
+}
+
+function ownSosNotice(event: OwnBackupEvent): BackupNotice {
+  switch (event.kind) {
+    case 'sent':
+      return { tone: 'success', title: 'SOS sent', description: 'Other rescuers and the barangay can see where you are.' };
+    case 'closed':
+      return { tone: 'info', title: 'Your SOS was closed' };
+    case 'adopted':
+      return { tone: 'info', title: 'Your SOS is already on', description: 'It is shown now.' };
+    case 'refused':
+      return { tone: 'error', title: 'SOS not sent', description: event.message };
+    case 'expired':
+      return {
+        tone: 'error',
+        title: 'SOS not sent',
         description: 'There was no connection for 12 hours, so it was removed.',
       };
   }

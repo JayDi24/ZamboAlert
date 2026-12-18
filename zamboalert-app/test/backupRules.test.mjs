@@ -18,10 +18,13 @@ import {
   goingNotice,
   joinBlock,
   newCallNotification,
+  newestFirst,
   ownCallNotice,
   ownStateText,
+  reasonLabel,
   responderText,
   sentAsBackupNotification,
+  sosButtonState,
   staleText,
 } from '../src/rescuer/services/backupRules.ts';
 import { NOW, going, iso, makeCall } from './support/backup.mjs';
@@ -154,8 +157,44 @@ test('pins for every call with a position', () => {
   const pins = backupPins([NEW, makeCall('b', { caller: { lat: null, lng: null } })], 'new');
   assert.deepEqual(pins, [{
     id: 'new', lat: 6.91, lng: 122.07, name: 'Juan Cruz', selected: true,
-    label: 'Backup call from Juan Cruz, Equipment, 0 of 2 coming',
+    label: 'Backup call from Juan Cruz, Equipment, 0 of 2 coming', sos: false,
   }]);
+  const [sosPin] = backupPins([makeCall('s', { kind: 'sos', reason: 'sos', peopleNeeded: 0, responders: [going(2)] })], null);
+  assert.deepEqual([sosPin.sos, sosPin.label], [true, 'Rescuer SOS from Juan Cruz, 1 coming']);
+});
+
+// ── Rescuer SOS ──────────────────────────────────────────────────────────────
+
+const SOS = makeCall('sos-1', { kind: 'sos', reason: 'sos', peopleNeeded: 0, createdAt: iso(NOW - 3_600_000) });
+
+test('rescuer SOS: listed first, never full, its own titles and texts', () => {
+  assert.deepEqual(newestFirst([NEW, SOS]).map((c) => c.id), ['sos-1', 'new']);
+  const crowded = { ...SOS, responders: [going(2), going(3), going(4)] };
+  assert.equal(joinBlock(crowded, { assigned: false, ownOpen: false, goingId: null }), null);
+  assert.deepEqual(cardButtons(crowded, { assigned: false, ownOpen: false, goingId: null }), ['join', 'notNow']);
+  assert.equal(comingText(SOS), 'Nobody coming yet');
+  assert.equal(comingText(crowded), '3 coming');
+  assert.equal(cardTitle(SOS), 'RESCUER SOS · JUAN NEEDS HELP');
+  assert.equal(cardTitle({ ...SOS, myState: 'coming' }), 'YOU ARE GOING TO HELP JUAN');
+  assert.equal(cardTitle({ ...SOS, myState: 'arrived' }), 'YOU ARE HELPING JUAN');
+  assert.equal(reasonLabel('sos'), 'Rescuer SOS');
+  const n = newCallNotification(SOS);
+  assert.deepEqual([n.title, n.body, n.channel], ['Rescuer SOS', 'A rescuer is trapped or hurt and needs help now.', 'backup']);
+});
+
+test('rescuer SOS: the two map buttons each show their own call', () => {
+  const view = (kind, call) => ({ own: { kind, reason: kind, note: '', peopleNeeded: 0, hasPosition: true, call, problem: null }, closePending: false });
+  assert.deepEqual([backupButtonState(view('sos', SOS)), sosButtonState(view('sos', SOS))], ['off', 'on']);
+  assert.deepEqual([backupButtonState(view('sos', null)), sosButtonState(view('sos', null))], ['off', 'unsent']);
+  assert.deepEqual([backupButtonState(view('backup', NEW)), sosButtonState(view('backup', NEW))], ['on', 'off']);
+  assert.deepEqual([backupButtonState({ own: null, closePending: false }), sosButtonState({ own: null, closePending: false })], ['off', 'off']);
+});
+
+test('rescuer SOS: own notices say SOS, not backup', () => {
+  assert.equal(ownCallNotice({ kind: 'sent', about: 'sos' }).title, 'SOS sent');
+  assert.equal(ownCallNotice({ kind: 'closed', about: 'sos' }).title, 'Your SOS was closed');
+  assert.equal(ownCallNotice({ kind: 'refused', message: 'm', about: 'sos' }).description, 'm');
+  assert.equal(ownCallNotice({ kind: 'sent', about: 'backup' }).title, 'Backup call sent');
 });
 
 test('the route goes to where the caller is now, with the age of that position', () => {

@@ -7,7 +7,10 @@ import {
   CLOSE_DIRECT_M,
   CLOSE_ROAD_M,
   compassLabel,
+  compassNeedsCalibration,
   distanceM,
+  gpsAccuracyChip,
+  smoothHeading,
   distanceToPolylineM,
   formatDistance,
   formatEta,
@@ -197,15 +200,39 @@ test('driving fallback: the car duration becomes a walking time for the distance
   assert.equal(withWalkingEta({ ...driving, distanceM: 0 }).durationS, 0);
 });
 
-test('heading: GPS heading when moving fast enough', () => {
-  assert.equal(pickHeading({ fix: { ...A, heading: 123, speed: 1.2 }, compass: 10, previous: 50 }), 123);
-  assert.equal(pickHeading({ fix: { ...A, heading: 370, speed: 0.7 } }), 10);
-});
-
-test('heading: compass when the GPS speed is too low or its heading invalid', () => {
+test('heading: the compass wins at any speed, like the Google Maps beam', () => {
+  assert.equal(pickHeading({ fix: { ...A, heading: 123, speed: 1.2 }, compass: 10, previous: 50 }), 10);
+  assert.equal(pickHeading({ fix: { ...A, heading: 123, speed: 15 }, compass: 370 }), 10);
   assert.equal(pickHeading({ fix: { ...A, heading: 123, speed: 0.5 }, compass: 200 }), 200);
   assert.equal(pickHeading({ fix: { ...A, heading: -1, speed: 2 }, compass: 200 }), 200);
   assert.equal(pickHeading({ fix: { ...A, heading: null, speed: null }, compass: 200, lastFix: NORTH }), 200);
+});
+
+test('heading: no compass: GPS heading when moving fast enough', () => {
+  assert.equal(pickHeading({ fix: { ...A, heading: 123, speed: 1.2 }, previous: 50 }), 123);
+  assert.equal(pickHeading({ fix: { ...A, heading: 370, speed: 0.7 }, compass: null }), 10);
+  assert.equal(pickHeading({ fix: { ...A, heading: 123, speed: 0.5 }, compass: -1, previous: 50 }), 50);
+});
+
+test('compass smoothing: part of the way, the short way round', () => {
+  assert.equal(smoothHeading(null, 370), 10);
+  assert.equal(smoothHeading(0, 100, 0.5), 50);
+  near(smoothHeading(350, 10, 0.5), 0, 1e-9, '350 -> 10 passes 0');
+  near(smoothHeading(10, 350, 0.5), 0, 1e-9, '10 -> 350 passes 0');
+  near(smoothHeading(90, 270, 0.25), 135, 1e-9, 'half turn: one way, consistently');
+  let h = 0;
+  for (let i = 0; i < 40; i++) h = smoothHeading(h, 180 + (i % 2 ? 3 : -3));
+  near(h, 180, 3, 'a shaking hand settles on the middle');
+});
+
+test('compass calibration and the GPS chip', () => {
+  assert.deepEqual([0, 1, 2, 3, null, undefined].map(compassNeedsCalibration), [true, true, false, false, false, false]);
+  assert.deepEqual(gpsAccuracyChip(null, false), { text: 'Waiting for GPS', tone: 'none' });
+  assert.deepEqual(gpsAccuracyChip(null, true), { text: 'GPS on', tone: 'good' });
+  assert.deepEqual(gpsAccuracyChip(7.6, true), { text: 'GPS ±8 m', tone: 'good' });
+  assert.deepEqual(gpsAccuracyChip(30, true), { text: 'GPS ±30 m', tone: 'good' });
+  assert.deepEqual(gpsAccuracyChip(45.2, true), { text: 'Weak GPS ±45 m', tone: 'weak' });
+  assert.deepEqual(gpsAccuracyChip(0.3, true), { text: 'GPS ±1 m', tone: 'good' });
 });
 
 test('heading: bearing between the last two fixes when moved 3 m or more', () => {

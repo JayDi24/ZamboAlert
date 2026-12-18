@@ -17,7 +17,15 @@ import {
 } from '../services/rescuerLocation';
 import { FilterFix, acceptFix } from '../services/fixFilter';
 import { LAST_KNOWN_MAX_AGE_MS } from '../../services/phoneLocation';
-import { HEADING_MIN_MOVE_M, HeadingInput, distanceM, pickHeading } from '../services/navigation';
+import {
+  HEADING_MIN_MOVE_M,
+  HeadingInput,
+  compassNeedsCalibration,
+  distanceM,
+  pickHeading,
+  smoothHeading,
+} from '../services/navigation';
+import { rescuerHeading } from '../services/headingStore';
 import {
   Assignment,
   AssignmentRequestError,
@@ -61,10 +69,14 @@ export function useAnimatedValue(target: number, speed = 0.08) {
   return val;
 }
 
-// Compass readings arrive many times a second: pass on a change only when it
-// turned this much, and not more often than this.
-const COMPASS_MIN_CHANGE_DEG = 5;
-const COMPASS_MIN_INTERVAL_MS = 200;
+// Compass readings arrive many times a second: after smoothing, the cone is
+// told about a change only when it turned this much, and not more often than
+// this (about 12 times a second).
+const COMPASS_MIN_CHANGE_DEG = 2;
+const COMPASS_MIN_INTERVAL_MS = 80;
+// The phone must call its compass rough this long before the map asks for a
+// figure 8, so one bad reading does not flash the hint.
+const COMPASS_CALIBRATION_HINT_MS = 2000;
 
 const finiteOrNull = (value: unknown): number | null =>
   typeof value === 'number' && Number.isFinite(value) ? value : null;
@@ -111,20 +123,30 @@ function toGpsPosition(pos: Location.LocationObject): GpsPosition | null {
  * A watch that could not start is tried again every 10 s and when the app
  * comes back to the front (Location turned on, permission granted in Settings).
  * `onPermissionDenied` is called at most once per mount.
- * While `navigating`, fixes come faster and more precise (BestForNavigation,
- * every 1 s; otherwise every 3 s) and the compass fills in the
- * heading when the rescuer moves too slowly for the GPS heading.
+ * While `navigating` or `mapShown`, fixes come faster and more precise
+ * (BestForNavigation, every 1 s; otherwise High, every 2 s) and the compass
+ * runs: like the Google Maps beam, it gives the heading at any speed. Its
+ * smoothed readings go to `rescuerHeading` (the map cone, ~12 times a second);
+ * the returned coords take the heading at each fix only, so the screen
+ * re-renders once a fix. The compass stops while the app is in the background.
  */
-export function useRescuerGps(enabled: boolean, onPermissionDenied?: () => void, navigating = false) {
+export function useRescuerGps(
+  enabled: boolean,
+  onPermissionDenied?: () => void,
+  navigating = false,
+  mapShown = false,
+) {
   const [coords, setCoords] = useState<RescuerCoords | null>(null);
   const deniedRef = useRef(onPermissionDenied);
   deniedRef.current = onPermissionDenied;
   const deniedNotifiedRef = useRef(false);
-  const navigatingRef = useRef(navigating);
-  navigatingRef.current = navigating;
+  // Fast, precise fixes and the compass: on the way to a target, or while the map is on the screen.
+  const precise = navigating || mapShown;
+  const navigatingRef = useRef(precise);
+  navigatingRef.current = precise;
   const watchRef = useRef<RescuerGpsWatch | null>(null);
   // Latest fix, the fix the last movement bearing was measured from, the
-  // heading shown, and the latest compass reading (navigation only).
+  // heading shown, and the latest smoothed compass reading (null while the compass is off).
   const coordsRef = useRef<RescuerCoords | null>(null);
   const fixRef = useRef<HeadingInput['fix'] | null>(null);
   const anchorRef = useRef<{ lat: number; lng: number } | null>(null);
@@ -141,6 +163,7 @@ export function useRescuerGps(enabled: boolean, onPermissionDenied?: () => void,
       fixRef.current = null;
       anchorRef.current = null;
       headingRef.current = null;
+      rescuerHeading.reset();
       setCoords(null);
       return;
     }
@@ -167,16 +190,18 @@ export function useRescuerGps(enabled: boolean, onPermissionDenied?: () => void,
       const fix = { lat: pos.lat, lng: pos.lng, heading: pos.heading, speed: pos.speed };
       fixRef.current = fix;
       const anchor = anchorRef.current;
+      // compassRef is null whenever the compass is not running.
       const nextHeading = pickHeading({
         fix,
         lastFix: anchor,
-        compass: navigatingRef.current ? compassRef.current : null,
+        compass: compassRef.current,
         previous: headingRef.current,
       });
       if (!anchor || distanceM(anchor, fix) >= HEADING_MIN_MOVE_M) {
         anchorRef.current = { lat: pos.lat, lng: pos.lng };
       }
       headingRef.current = nextHeading;
+      rescuerHeading.setHeading(nextHeading);
       const next: RescuerCoords = {
         lat: pos.lat,
         lng: pos.lng,
@@ -250,59 +275,82 @@ export function useRescuerGps(enabled: boolean, onPermissionDenied?: () => void,
     };
   }, [enabled]);
 
-  // Navigation asks for faster fixes; the position shown is kept meanwhile.
+  // Navigation or the map on the screen asks for faster fixes; the position shown is kept meanwhile.
   useEffect(() => {
-    watchRef.current?.setMode(navigating ? 'navigating' : 'normal');
-  }, [navigating]);
+    watchRef.current?.setMode(precise ? 'navigating' : 'normal');
+  }, [precise]);
 
-  // Compass: only while navigating; used when the GPS speed gives no heading.
+  // Compass: while navigating or while the map is on the screen, and only with
+  // the app in front. Its smoothed heading wins at any speed (pickHeading).
   useEffect(() => {
     compassRef.current = null;
-    if (!enabled || !navigating || Platform.OS === 'web') return;
+    if (!enabled || !precise || Platform.OS === 'web') return;
 
     let cancelled = false;
     let subscription: Location.LocationSubscription | null = null;
+    let starting = false;
+    // Smoothed reading, and since when the phone has called its compass rough.
+    let smoothed: number | null = null;
+    let roughSince: number | null = null;
 
-    (async () => {
-      try {
-        const sub = await Location.watchHeadingAsync((reading) => {
-          if (cancelled) return;
-          const raw = reading.trueHeading >= 0 ? reading.trueHeading : reading.magHeading;
-          if (typeof raw !== 'number' || !Number.isFinite(raw) || raw < 0) return;
-          compassRef.current = raw;
-          const current = coordsRef.current;
-          const fix = fixRef.current;
-          if (!current || !fix) return;
-          // Same rule as for a fix: a fast-enough GPS heading still wins.
-          const nextHeading = pickHeading({ fix, compass: raw, previous: headingRef.current });
-          const shown = headingRef.current;
-          if (nextHeading === null) return;
-          if (shown !== null && angleDiff(shown, nextHeading) < COMPASS_MIN_CHANGE_DEG) return;
-          const now = Date.now();
-          if (now - compassAppliedAtRef.current < COMPASS_MIN_INTERVAL_MS) return;
-          compassAppliedAtRef.current = now;
-          headingRef.current = nextHeading;
-          const next = { ...current, heading: nextHeading };
-          coordsRef.current = next;
-          setCoords(next);
-        });
-        if (cancelled) {
-          sub.remove();
-        } else {
-          subscription = sub;
-        }
-      } catch (error) {
-        console.warn('Compass watch failed', error);
-      }
-    })();
-
-    return () => {
-      cancelled = true;
+    const stop = () => {
       subscription?.remove();
       subscription = null;
       compassRef.current = null;
+      smoothed = null;
+      roughSince = null;
+      rescuerHeading.setNeedsCalibration(false);
     };
-  }, [enabled, navigating]);
+
+    const start = async () => {
+      if (cancelled || subscription || starting) return;
+      starting = true;
+      try {
+        const sub = await Location.watchHeadingAsync((reading) => {
+          if (cancelled) return;
+          const now = Date.now();
+          // 0-3 on both platforms; low for a while: ask for a figure 8.
+          if (compassNeedsCalibration(reading.accuracy)) {
+            roughSince ??= now;
+            if (now - roughSince >= COMPASS_CALIBRATION_HINT_MS) rescuerHeading.setNeedsCalibration(true);
+          } else {
+            roughSince = null;
+            rescuerHeading.setNeedsCalibration(false);
+          }
+          // True north (corrected with the GPS position) when the phone knows it.
+          const raw = reading.trueHeading >= 0 ? reading.trueHeading : reading.magHeading;
+          if (typeof raw !== 'number' || !Number.isFinite(raw) || raw < 0) return;
+          smoothed = smoothHeading(smoothed, raw);
+          compassRef.current = smoothed;
+          const shown = headingRef.current;
+          if (shown !== null && angleDiff(shown, smoothed) < COMPASS_MIN_CHANGE_DEG) return;
+          if (now - compassAppliedAtRef.current < COMPASS_MIN_INTERVAL_MS) return;
+          compassAppliedAtRef.current = now;
+          headingRef.current = smoothed;
+          // Only the cone hears this; the coords take it at the next fix.
+          rescuerHeading.setHeading(smoothed);
+        });
+        if (cancelled || AppState.currentState !== 'active') sub.remove();
+        else subscription = sub;
+      } catch (error) {
+        console.warn('Compass watch failed', error);
+      } finally {
+        starting = false;
+      }
+    };
+
+    if (AppState.currentState === 'active') void start();
+    const appStateSub = AppState.addEventListener('change', (state) => {
+      if (state === 'active') void start();
+      else stop();
+    });
+
+    return () => {
+      cancelled = true;
+      appStateSub.remove();
+      stop();
+    };
+  }, [enabled, precise]);
 
   return coords;
 }

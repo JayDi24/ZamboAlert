@@ -57,7 +57,8 @@ export interface BackupAlertsDeps {
   /** Shows the notification; false when it could not be shown. */
   post: (n: AppNotification) => Promise<boolean>;
   dismiss: (id: string) => Promise<unknown>;
-  vibrate: () => void;
+  /** `urgent`: a rescuer SOS, which buzzes longer. */
+  vibrate: (urgent?: boolean) => void;
   inFront: () => boolean;
   onNotice: (notice: BackupNotice) => void;
   onChange: () => void;
@@ -184,7 +185,7 @@ export function createBackupAlerts(deps: BackupAlertsDeps) {
       return;
     }
     if (deps.inFront() && !marks.buzzed.includes(call.id)) {
-      deps.vibrate();
+      deps.vibrate(call.kind === 'sos');
       update({ buzzed: plus(marks.buzzed, call.id) });
     }
     // Without the permission it stays untold, but it does not vibrate again.

@@ -371,7 +371,8 @@ function createTables() {
     // id is made by the phone, so a re-sent call is stored once. rescuer_id is
     // rescuers.id. lat/lng/located_at are the caller's fix when the call was
     // made. status is 'open' or 'closed'; closed_by is 'caller', 'expired',
-    // 'removed' (the rescuer lost their account or approval) or the official.
+    // 'removed' (the rescuer lost their account or approval), 'sos' (the same
+    // rescuer sent an SOS, which replaces it) or the official.
     db.run(`
       CREATE TABLE IF NOT EXISTS backup_calls (
         id TEXT PRIMARY KEY,
@@ -389,6 +390,9 @@ function createTables() {
         closed_by TEXT
       )
     `);
+    // kind: 'backup' (needs more hands) or 'sos' (the rescuer is trapped or
+    // hurt: no reason or head count, never closed after 12 h, listed first).
+    db.run("ALTER TABLE backup_calls ADD COLUMN kind TEXT NOT NULL DEFAULT 'backup'", () => {});
     // At most one open call per rescuer.
     db.run("CREATE UNIQUE INDEX IF NOT EXISTS idx_backup_calls_open ON backup_calls(rescuer_id) WHERE status='open'");
     // state is 'coming' or 'arrived'; sent_by is the official who sent them

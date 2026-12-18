@@ -1,5 +1,7 @@
 // Backup calls: a rescuer asking other rescuers to come and help
-// (GET /api/backup-calls). Everything the dashboard decides about them that
+// (GET /api/backup-calls). A call of kind "sos" is a rescuer SOS: the rescuer
+// is trapped or hurt; it has no people count, never fills up and comes first.
+// Everything the dashboard decides about them that
 // needs no browser: merging poll results, labels, the order of the "Send
 // rescuer" picker, and where a responder's route line goes.
 //
@@ -38,12 +40,19 @@ export function positionOf(source, latKey = "lat", lngKey = "lng") {
 
 const isOpenCall = (call) => Boolean(call && call.id && call.caller && call.status !== "closed");
 
-/** Open calls of a server answer, newest first; anything malformed is left out. */
+/** A rescuer SOS (trapped or hurt), not a call for backup. */
+export const isRescuerSos = (call) => call?.kind === "sos";
+
+/** Open calls of a server answer, rescuer SOS first, then newest first; anything malformed is left out. */
 export function openCalls(calls) {
   return (Array.isArray(calls) ? calls : [])
     .filter(isOpenCall)
     .map((call) => ({ ...call, responders: Array.isArray(call.responders) ? call.responders : [] }))
-    .sort((a, b) => (reportTimeMs(b.createdAt) || 0) - (reportTimeMs(a.createdAt) || 0));
+    .sort(
+      (a, b) =>
+        Number(isRescuerSos(b)) - Number(isRescuerSos(a)) ||
+        (reportTimeMs(b.createdAt) || 0) - (reportTimeMs(a.createdAt) || 0),
+    );
 }
 
 const keepIfSame = (previous, next) => (JSON.stringify(previous) === JSON.stringify(next) ? previous : next);
@@ -90,12 +99,18 @@ export function responderName(responder) {
 }
 
 export function reasonLabel(reason) {
+  if (reason === "sos") return "Rescuer SOS: trapped or hurt";
   return BACKUP_REASONS[reason] || String(reason || "Reason not given");
 }
 
-/** "1 of 2 coming": everyone who answered, also those who have already arrived. */
+/**
+ * "1 of 2 coming": everyone who answered, also those who have already arrived.
+ * A rescuer SOS has no count: "Nobody coming yet", "2 coming".
+ */
 export function comingLabel(call) {
-  return `${call?.responders?.length ?? 0} of ${call?.peopleNeeded ?? 1} coming`;
+  const coming = call?.responders?.length ?? 0;
+  if (isRescuerSos(call)) return coming ? `${coming} coming` : "Nobody coming yet";
+  return `${coming} of ${call?.peopleNeeded ?? 1} coming`;
 }
 
 /** "open 6 min", "open 1 h 5 min". */
@@ -119,7 +134,9 @@ const clock = (iso) => {
 export function backupPopupLines(call) {
   const small = "font-size:9px;opacity:0.8";
   const lines = [
-    { text: `Backup: ${callerName(call)}`, strong: true, style: "color:#b45309" },
+    isRescuerSos(call)
+      ? { text: `Rescuer SOS: ${callerName(call)}`, strong: true, style: "color:#b91c1c" }
+      : { text: `Backup: ${callerName(call)}`, strong: true, style: "color:#166534" },
     { text: reasonLabel(call.reason) },
   ];
   if (call.note) lines.push({ text: `“${call.note}”`, style: "font-style:italic;max-width:220px;overflow-wrap:anywhere" });

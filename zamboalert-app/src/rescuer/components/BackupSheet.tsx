@@ -14,7 +14,7 @@ import {
 } from '../services/backupRules';
 import type { LatLng } from '../services/navigation';
 import { BACKUP_NOTE_MAX, type BackupDraft, type OwnBackupView } from '../services/ownBackupCall';
-import { BACKUP_COLORS, useBackupStyles } from '../theme/backup';
+import { BACKUP_COLORS, RESCUER_SOS_COLORS, useBackupStyles } from '../theme/backup';
 import { BackupSheetFrame } from './BackupSheetFrame';
 
 type OwnCall = NonNullable<OwnBackupView['own']>;
@@ -110,7 +110,7 @@ function BackupForm({
           accessibilityState={{ disabled: !reason }}
           accessibilityHint={reason ? undefined : 'Pick why you need help first'}
         >
-          <Text style={s.btnText}>SEND BACKUP CALL</Text>
+          <Text style={[s.btnText, s.btnTextOnFill]}>SEND BACKUP CALL</Text>
         </TouchableOpacity>
       }
     >
@@ -133,8 +133,8 @@ function BackupForm({
               accessibilityLabel={label}
               accessibilityState={{ checked: selected }}
             >
-              {selected ? <Check size={16} color={BACKUP_COLORS.ink} /> : null}
-              <Text style={s.btnText}>{label}</Text>
+              {selected ? <Check size={16} color={BACKUP_COLORS.onFill} /> : null}
+              <Text style={[s.btnText, selected ? s.btnTextOnFill : null]}>{label}</Text>
             </TouchableOpacity>
           );
         })}
@@ -189,11 +189,12 @@ function OwnCallSheet({
   const s = useBackupStyles();
   const [confirming, setConfirming] = useState(false);
   const { call } = own;
+  const sos = own.kind === 'sos';
 
   if (confirming) {
     return (
       <BackupSheetFrame
-        title="End your backup call?"
+        title={sos ? 'Are you safe now?' : 'End your backup call?'}
         onClose={onClose}
         footer={
           <View style={s.cardButtons}>
@@ -202,21 +203,21 @@ function OwnCallSheet({
               style={[s.btn, s.btnOutline, s.grow]}
               accessibilityRole="button"
             >
-              <Text style={s.btnText}>Back</Text>
+              <Text style={s.btnText}>{sos ? 'No, keep SOS on' : 'Back'}</Text>
             </TouchableOpacity>
             <TouchableOpacity
               onPress={onEnd}
-              style={[s.btn, s.btnPrimary, s.grow]}
+              style={[s.btn, sos ? s.btnSos : s.btnPrimary, s.grow]}
               accessibilityRole="button"
             >
-              <Text style={s.btnText}>End backup call</Text>
+              <Text style={[s.btnText, s.btnTextOnFill]}>{sos ? "Yes, I'm safe: end SOS" : 'End backup call'}</Text>
             </TouchableOpacity>
           </View>
         }
       >
         <Text style={s.text}>
           {call
-            ? 'It closes for the other rescuers and the barangay.'
+            ? `${sos ? 'Your SOS' : 'It'} closes for the other rescuers and the barangay.`
             : 'It was not confirmed as sent. It will be removed.'}
         </Text>
       </BackupSheetFrame>
@@ -225,7 +226,7 @@ function OwnCallSheet({
 
   return (
     <BackupSheetFrame
-      title="Your backup call"
+      title={sos ? 'Your SOS' : 'Your backup call'}
       onClose={onClose}
       footer={
         <TouchableOpacity
@@ -233,17 +234,19 @@ function OwnCallSheet({
           style={[s.btn, s.btnOutline]}
           accessibilityRole="button"
         >
-          <Text style={s.btnText}>BACKUP NO LONGER NEEDED</Text>
+          <Text style={s.btnText}>{sos ? "I'M SAFE NOW · END SOS" : 'BACKUP NO LONGER NEEDED'}</Text>
         </TouchableOpacity>
       }
     >
-      <View style={call ? s.row : s.warning} accessibilityLiveRegion="polite">
-        {call ? <Check size={18} color={BACKUP_COLORS.done} /> : <Clock size={18} color={BACKUP_COLORS.text} />}
-        <Text style={call ? s.sentText : s.warningText}>{ownStateText(own)}</Text>
+      <View style={call ? s.row : [s.warning, sos ? s.warningSos : null]} accessibilityLiveRegion="polite">
+        {call ? <Check size={18} color={BACKUP_COLORS.done} /> : <Clock size={18} color={sos ? RESCUER_SOS_COLORS.text : BACKUP_COLORS.text} />}
+        <Text style={call ? s.sentText : [s.warningText, sos ? s.cardTitleSos : null]}>{ownStateText(own)}</Text>
       </View>
       {own.hasPosition || me ? null : <Warning text={NO_GPS_TEXT} />}
       <Text style={s.cardLine}>
-        {reasonLabel(own.reason)} · {own.peopleNeeded} {own.peopleNeeded === 1 ? 'rescuer' : 'rescuers'} needed
+        {sos
+          ? 'Other rescuers and the barangay see where you are. Stay where you are if it is safe.'
+          : `${reasonLabel(own.reason)} · ${own.peopleNeeded} ${own.peopleNeeded === 1 ? 'rescuer' : 'rescuers'} needed`}
       </Text>
       {own.note ? <Text style={s.cardNote}>{`“${own.note}”`}</Text> : null}
       {call ? (
